@@ -675,7 +675,7 @@ const goBack = () => {
 
       <!-- ITDog Results -->
       <div class="section-card" v-if="report.itdog">
-        <span class="section-title">ITDog</span>
+        <span class="section-title">去程情况</span>
 
         <div v-if="report.itdog.ping" class="subsection">
           <h3>全国 Ping</h3>
