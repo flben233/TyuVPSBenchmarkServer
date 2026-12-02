@@ -1,6 +1,11 @@
+x-watchtower-labels: &watchtower-labels
+  com.centurylinklabs.watchtower.enable: "true"
+  com.centurylinklabs.watchtower.scope: ${COMPOSE_PROJECT_NAME:-lolicon-vps}
+
 services:
   backend:
-    image: ghcr.io/flben233/lolicon-vps/server:latest
+    image: ${SERVER_IMAGE:-ghcr.io/flben233/lolicon-vps/server:latest}
+    labels: *watchtower-labels
     restart: unless-stopped
     ports:
       - "12345:12345"
@@ -9,8 +14,6 @@ services:
       - type: bind
         source: ./config.json
         target: /app/config.json
-    labels:
-      - "com.centurylinklabs.watchtower.enable=true"
     environment:
       - GIN_MODE=release
       - TZ=Asia/Shanghai
@@ -73,7 +76,8 @@ services:
     command: redis-server /etc/redis/redis.conf
 
   llm:
-    image: ghcr.io/flben233/lolicon-vps/llm:latest
+    image: ${LLM_IMAGE:-ghcr.io/flben233/lolicon-vps/llm:latest}
+    labels: *watchtower-labels
     restart: unless-stopped
     ports:
       - "127.0.0.1:18000:18000"
@@ -88,11 +92,10 @@ services:
       - TZ=Asia/Shanghai
     depends_on:
       - redis
-    labels:
-      - "com.centurylinklabs.watchtower.enable=true"
 
   frontend:
-    image: ghcr.io/flben233/lolicon-vps/frontend:latest
+    image: ${FRONTEND_IMAGE:-ghcr.io/flben233/lolicon-vps/frontend:latest}
+    labels: *watchtower-labels
     restart: unless-stopped
     ports:
       - "3000:3000"
@@ -100,11 +103,11 @@ services:
       - NUXT_SITE_URL=https://vps.lolicon.llc
       - NUXT_SITE_NAME=Lolicon VPS
       - NUXT_BACKEND_URL=http://backend:12345/api
-    labels:
-      - "com.centurylinklabs.watchtower.enable=true"
+      - NUXT_PUBLIC_GITHUB_CLIENT_ID=${NUXT_PUBLIC_GITHUB_CLIENT_ID:-}
 
   souin:
-    image: "ghcr.io/flben233/souin:latest"
+    image: ${SOUIN_IMAGE:-ghcr.io/flben233/lolicon-vps/souin:latest}
+    labels: *watchtower-labels
     restart: unless-stopped
     ports:
       - "3010:3010"
@@ -112,15 +115,14 @@ services:
 
   watchtower:
     image: "containrrr/watchtower:latest-dev"
+    labels:
+      com.centurylinklabs.watchtower.scope: ${COMPOSE_PROJECT_NAME:-lolicon-vps}
     volumes:
-      - "/root/.docker/config.json:/config.json"
       - "/var/run/docker.sock:/var/run/docker.sock"
     command: --interval 60
     restart: unless-stopped
     environment:
+      DOCKER_API_VERSION: ${WATCHTOWER_DOCKER_API_VERSION:-1.44}
       WATCHTOWER_CLEANUP: "true"
       WATCHTOWER_LABEL_ENABLE: "true"
-      WATCHTOWER_NOTIFICATION_URL: "generic+http://"
-      WATCHTOWER_NOTIFICATION_LOG_STDOUT: "true"
-      WATCHTOWER_NOTIFICATION_REPORT: "true"
-      WATCHTOWER_NOTIFICATIONS: "shoutrrr"
+      WATCHTOWER_SCOPE: ${COMPOSE_PROJECT_NAME:-lolicon-vps}

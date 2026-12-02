@@ -8,6 +8,9 @@ export default defineNuxtConfig({
   devtools: { enabled: true },
   runtimeConfig: {
     backendUrl: "",
+    public: {
+      githubClientId: "",
+    },
   },
   app: {
     head: {

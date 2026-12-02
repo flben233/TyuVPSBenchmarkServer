@@ -4,6 +4,8 @@
 
 Lolicon VPS 是一个自动化的云服务器测试与监控平台，官网地址：[https://vps.lolicon.llc/](https://vps.lolicon.llc/)。
 
+开发测试站使用 `dev.lolicon.llc`。服务器配置、分支发布流程和回滚命令见[部署文档](deploy/README.md)。
+
 ## Lolicon Monitor 使用说明
 
 我们的监控点位于腾讯云上海服务器，使用Ping检测延迟和在线情况。

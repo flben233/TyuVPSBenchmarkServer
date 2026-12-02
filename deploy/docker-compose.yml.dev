@@ -1,0 +1,88 @@
+services:
+  backend:
+    image: ${SERVER_IMAGE:-ghcr.io/flben233/lolicon-vps/server:dev}
+    ports: !reset []
+    environment:
+      QUESTDB_HOST: questdb
+      QUESTDB_HTTP_PORT: "9000"
+      QUESTDB_PG_PORT: "8812"
+      QUESTDB_USER: ${DEV_QUESTDB_USER:?set DEV_QUESTDB_USER}
+      QUESTDB_PASSWORD: ${DEV_QUESTDB_PASSWORD:?set DEV_QUESTDB_PASSWORD}
+    depends_on:
+      questdb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+
+  apprise:
+    ports: !reset []
+
+  rabbitmq:
+    hostname: rabbitmq
+    ports: !reset []
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: ${DEV_RABBITMQ_USER:?set DEV_RABBITMQ_USER}
+      RABBITMQ_DEFAULT_PASS: ${DEV_RABBITMQ_PASSWORD:?set DEV_RABBITMQ_PASSWORD}
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  questdb:
+    ports: !reset []
+    environment:
+      QDB_PG_USER: ${DEV_QUESTDB_USER:?set DEV_QUESTDB_USER}
+      QDB_PG_PASSWORD: ${DEV_QUESTDB_PASSWORD:?set DEV_QUESTDB_PASSWORD}
+      QDB_HTTP_USER: ${DEV_QUESTDB_USER:?set DEV_QUESTDB_USER}
+      QDB_HTTP_PASSWORD: ${DEV_QUESTDB_PASSWORD:?set DEV_QUESTDB_PASSWORD}
+    healthcheck:
+      test: ["CMD", "bash", "-c", "(: < /dev/tcp/127.0.0.1/8812) && (: < /dev/tcp/127.0.0.1/9000)"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    ports: !reset []
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -Eq '^(PONG|NOAUTH)'"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  llm:
+    image: ${LLM_IMAGE:-ghcr.io/flben233/lolicon-vps/llm:dev}
+    ports: !reset []
+    environment:
+      MCP_SERVER_URL: http://backend:12346/mcp
+      REDIS_URL: ${DEV_REDIS_URL:?set DEV_REDIS_URL}
+
+  frontend:
+    image: ${FRONTEND_IMAGE:-ghcr.io/flben233/lolicon-vps/frontend:dev}
+    ports: !reset []
+    environment:
+      NUXT_SITE_URL: https://dev.lolicon.llc
+      NUXT_SITE_NAME: Lolicon VPS Dev
+      NUXT_PUBLIC_GITHUB_CLIENT_ID: ${NUXT_PUBLIC_GITHUB_CLIENT_ID:?set the dev OAuth Client ID}
+
+  souin:
+    image: ${SOUIN_IMAGE:-ghcr.io/flben233/lolicon-vps/souin:dev}
+    ports: !reset []
+
+  gateway:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile.dev:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+
+volumes:
+  rabbitmq-data:
+  caddy-data:

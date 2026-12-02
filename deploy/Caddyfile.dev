@@ -1,0 +1,11 @@
+dev.lolicon.llc {
+	header X-Robots-Tag "noindex, nofollow"
+
+	handle /api/* {
+		reverse_proxy backend:12345
+	}
+
+	handle {
+		reverse_proxy souin:3010
+	}
+}

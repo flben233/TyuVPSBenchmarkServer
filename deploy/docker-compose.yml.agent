@@ -1,13 +1,13 @@
 services:
   agent:
-    image: ghcr.io/flben233/lolicon-vps/agent:latest
+    image: ${AGENT_IMAGE:-ghcr.io/flben233/lolicon-vps/agent:latest}
     restart: unless-stopped
     # The agent reports host traffic; host networking avoids container-only NIC stats.
     network_mode: host
     environment:
-      INSPECTOR_HOST_ID: "1"
-      INSPECTOR_SERVER_URL: "https://vps.lolicon.llc"
-      INSPECTOR_NETWORK_IFACE: "eth0"
+      INSPECTOR_HOST_ID: ${INSPECTOR_HOST_ID:-1}
+      INSPECTOR_SERVER_URL: ${INSPECTOR_SERVER_URL:-https://vps.lolicon.llc}
+      INSPECTOR_NETWORK_IFACE: ${INSPECTOR_NETWORK_IFACE:-eth0}
       HOST_PROC: /host/proc
       HOST_SYS: /host/sys
       HOST_ETC: /host/etc
