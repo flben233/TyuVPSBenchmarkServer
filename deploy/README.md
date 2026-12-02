@@ -11,7 +11,7 @@ GitHub Actions 只把镜像发到 GHCR。服务器上的 Watchtower 每 60 秒�
 
 ## GitHub 配置
 
-- 给仓库 Actions 授予 `ghcr.io/flben233/lolicon-vps/*` 现有包的写权限。正式 `production` Environment 可限制为 `master` 并设置审批人；不需要服务器 SSH Secrets 或 `DEPLOY_*` 变量。
+- 镜像发布优先使用仓库已有的 `GHCR_TOKEN`（有对应包的写权限）。若移除该 Secret，流水线会改用 `GITHUB_TOKEN`，此时需要在现有 GHCR 包的 **Manage Actions access** 中授予本仓库写权限。正式 `production` Environment 可限制为 `master` 并设置审批人；不需要服务器 SSH Secrets 或 `DEPLOY_*` 变量。
 - 若镜像为私有，在服务器上用负责运行 Compose 的账号登录 GHCR，使用仅有拉取权限的凭据，再将该账号的 Docker 配置挂载给 Watchtower（例如 `~/.docker/config.json:/config.json:ro`）。公开镜像可直接拉取。应用容器镜像为 `linux/amd64`，正式 Agent 二进制仍提供原有多架构资产。
 
 ## 测试服务器
