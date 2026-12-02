@@ -3,12 +3,9 @@ name: Publish images
 on:
   push:
     branches: [dev]
-  workflow_dispatch:
-    inputs:
-      dev_run_id:
-        description: "Dev image run ID whose version was verified on dev.lolicon.llc"
-        required: true
-        type: string
+  pull_request:
+    branches: [master]
+    types: [closed]
 
 permissions:
   contents: read
@@ -121,7 +118,12 @@ jobs:
           if-no-files-found: error
 
   release-production:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.ref == 'refs/heads/master' &&
+      github.event.pull_request.merged == true &&
+      github.event.pull_request.head.ref == 'dev' &&
+      github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment:
@@ -134,35 +136,32 @@ jobs:
       actions: read
       contents: write
       packages: write
+    env:
+      RELEASE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ env.RELEASE_SHA }}
           persist-credentials: false
-      - name: Verify the dev run matches this release
+      - name: Find published dev images for the merged PR
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          DEV_RUN_ID: ${{ inputs.dev_run_id }}
+          DEV_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          if [[ ! "$DEV_RUN_ID" =~ ^[0-9]+$ ]]; then
-            echo "Enter the numeric run ID from the successful dev image publication." >&2
-            exit 1
-          fi
-          workflow_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/deploy.yml" --jq .id)
-          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$DEV_RUN_ID")
-          if ! jq -e --argjson id "$workflow_id" '
-            .workflow_id == $id and .head_branch == "dev" and
-            .event == "push" and .conclusion == "success"
-          ' <<< "$run" > /dev/null; then
-            echo "Run $DEV_RUN_ID did not successfully publish dev images." >&2
-            exit 1
-          fi
-          dev_sha=$(jq -r .head_sha <<< "$run")
-          dev_tree=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$dev_sha" --jq .tree.sha)
+          dev_tree=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$DEV_SHA" --jq .tree.sha)
           if [[ "$dev_tree" != "$(git rev-parse 'HEAD^{tree}')" ]]; then
-            echo "The master and verified dev code differ; deploy and verify the merged code on dev first." >&2
+            echo "The merge changed the tested code. Sync master back to dev, verify the new dev build, and merge a new PR." >&2
             exit 1
           fi
-          gh run download "$DEV_RUN_ID" --repo "$GITHUB_REPOSITORY" --name published-images
+          dev_run_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/deploy.yml/runs" \
+            --method GET -f branch=dev -f event=push -f head_sha="$DEV_SHA" -f status=success \
+            -F per_page=1 --jq '.workflow_runs[0].id // empty')
+          if [[ ! "$dev_run_id" =~ ^[0-9]+$ ]]; then
+            echo "No successful dev image publication found for $DEV_SHA." >&2
+            exit 1
+          fi
+          echo "Using images from dev run $dev_run_id ($DEV_SHA)."
+          gh run download "$dev_run_id" --repo "$GITHUB_REPOSITORY" --name published-images
           for service in agent exporter frontend llm server souin; do
             image=$(sed -n "s/^${service^^}_IMAGE=//p" images.env)
             [[ "${image%@*}" == "$IMAGE_ROOT/$service" && "${image##*@}" =~ ^sha256:[a-f0-9]{64}$ ]]
@@ -193,15 +192,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/master" --jq .object.sha)
-          if [[ "$head" != "$GITHUB_SHA" ]]; then
-            echo "master advanced to $head. Start a release from its current HEAD." >&2
+          if [[ "$head" != "$RELEASE_SHA" ]]; then
+            echo "master advanced to $head; this merge is no longer the current release." >&2
             exit 1
           fi
           for service in agent exporter frontend llm server souin; do
             image=$(sed -n "s/^${service^^}_IMAGE=//p" images.env)
             repository="$IMAGE_ROOT/$service"
             docker buildx imagetools create --prefer-index=false \
-              --tag "$repository:prod-$GITHUB_SHA" --tag "$repository:latest" "$image"
+              --tag "$repository:prod-$RELEASE_SHA" --tag "$repository:latest" "$image"
           done
       - name: Publish official Agent Release
         env:
@@ -212,7 +211,7 @@ jobs:
           if draft=$(gh release view "$tag" --json isDraft --jq .isDraft); then
             [[ "$draft" == true ]] || exit 0
           else
-            gh release create "$tag" --draft --target "$GITHUB_SHA" --title "Release $tag" --notes "Commit: $GITHUB_SHA"
+            gh release create "$tag" --draft --target "$RELEASE_SHA" --title "Release $tag" --notes "Commit: $RELEASE_SHA"
           fi
           gh release upload "$tag" dist/* --clobber
           gh release edit "$tag" --draft=false --latest

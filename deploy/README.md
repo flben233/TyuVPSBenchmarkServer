@@ -3,15 +3,15 @@
 | 分支 | 地址 | Watchtower 跟踪标签 |
 | --- | --- | --- |
 | `dev` | `https://dev.lolicon.llc` | `:dev`，推送 `dev` 后自动发布 |
-| `master` | `https://vps.lolicon.llc` | `:latest`，验收后从 `master` 手动发布 |
+| `master` | `https://vps.lolicon.llc` | `:latest`，合并 `dev → master` 的 PR 后自动发布 |
 
 GitHub Actions 只把镜像发到 GHCR。服务器上的 Watchtower 每 60 秒检查一次，只更新带有当前 Compose 项目标签的应用容器；数据库和代理入口不参与更新。流水线成功表示镜像已发布，容器更新结果在服务器上确认。
 
-日常开发从 `dev` 切分支，PR 合回 `dev`。在 GitHub 为两个分支开启 PR 保护，要求通过 `CI` 的 Go、Nuxt、Python、Deployment config 检查。`dev → master` 使用 merge commit；正式热修后把 `master` 合回 `dev`。启用新流程前先部署下面的服务器模板，旧 workflow 会在这次改造合入 `master` 后被移除。
+日常开发从 `dev` 切分支，PR 合回 `dev`。在 GitHub 为两个分支开启 PR 保护，要求通过 `CI` 的 Go、Nuxt、Python、Deployment config 检查。`dev → master` 使用 merge commit。正式热修也先合入 `dev`，再随发布 PR 合入 `master`。旧 workflow 会在这次改造合入 `master` 后被移除。
 
 ## GitHub 配置
 
-- 镜像发布优先使用仓库已有的 `GHCR_TOKEN`（有对应包的写权限）。若移除该 Secret，流水线会改用 `GITHUB_TOKEN`，此时需要在现有 GHCR 包的 **Manage Actions access** 中授予本仓库写权限。正式 `production` Environment 可限制为 `master` 并设置审批人；不需要服务器 SSH Secrets 或 `DEPLOY_*` 变量。
+- 镜像发布优先使用仓库已有的 `GHCR_TOKEN`（有对应包的写权限）。若移除该 Secret，流水线会改用 `GITHUB_TOKEN`，此时需要在现有 GHCR 包的 **Manage Actions access** 中授予本仓库写权限。正式 `production` Environment 可限制为 `master`；如之前配置了 **Required reviewers**，移除该规则才能在合并后自动发布。不需要服务器 SSH Secrets 或 `DEPLOY_*` 变量。
 - 若镜像为私有，在服务器上用负责运行 Compose 的账号登录 GHCR，使用仅有拉取权限的凭据，再将该账号的 Docker 配置挂载给 Watchtower（例如 `~/.docker/config.json:/config.json:ro`）。公开镜像可直接拉取。应用容器镜像为 `linux/amd64`，正式 Agent 二进制仍提供原有多架构资产。
 
 ## 测试服务器
@@ -30,7 +30,7 @@ docker compose -f docker-compose.yml.server -f docker-compose.yml.dev up -d --pu
 docker compose -f docker-compose.yml.server -f docker-compose.yml.dev logs --tail 30 watchtower
 ```
 
-验收时记录 `Publish images` 的运行 ID。从服务器确认运行中的应用镜像 `org.opencontainers.image.revision` 标签等于该次 CI 的提交 SHA，再访问首页和 `/api/report/data/list`。版本标签可用 `docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' <正在运行容器的镜像 ID>` 查看。
+验收时从服务器确认运行中的应用镜像 `org.opencontainers.image.revision` 标签等于计划合入 `master` 的 `dev` 提交 SHA，再访问首页和 `/api/report/data/list`。版本标签可用 `docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' <正在运行容器的镜像 ID>` 查看。
 
 用测试 GitHub 账号登录、创建测试主机。下载相应 Actions 运行的 `published-images` artifact，把其中的 `images.env` 和 Agent 的 Compose 模板放到测试探针服务器。为 **测试主机** 设置下面的变量（使用实际 ID 与网卡），然后检查探针页面是否显示上报：
 
@@ -45,8 +45,8 @@ docker compose --env-file images.env -f docker-compose.yml.agent up -d
 
 ## 正式切换和发布
 
-1. 保留生产现有的 Compose 项目名、Watchtower、代理路由、配置和数据挂载。将 `NUXT_PUBLIC_GITHUB_CLIENT_ID` 设置为生产 `config.json` 里的 `clientId`，并确保该变量传入前端容器。检查各服务实际跟踪的 `:latest` 镜像地址；本流程将 Souin 发布到 `ghcr.io/flben233/lolicon-vps/souin`。
-2. 记录验收通过的 `dev` Actions run ID（运行 URL 末尾的数字），合并 `dev → master`，在 GitHub Actions 手动运行 `Publish images`，分支选 `master`，填入 `dev_run_id`。流程校验 `dev` 镜像发布成功且代码树一致，给验收过的镜像添加 `prod-<master SHA>` 和 `latest` 标签，再发布正式 Agent Release。
+1. **首次合并前**，保留生产现有的 Compose 项目名、Watchtower、代理路由、配置和数据挂载。将 `NUXT_PUBLIC_GITHUB_CLIENT_ID` 设置为生产 `config.json` 里的 `clientId`，重建前端容器以应用该变量。检查各服务实际跟踪的 `:latest` 镜像地址；本流程将 Souin 发布到 `ghcr.io/flben233/lolicon-vps/souin`。
+2. 确认 `dev` 镜像发布成功，并在测试站验收该版本，再合并 `dev → master` 的 PR。流程根据 PR 的 `dev` 提交 SHA 自动查找已发布的镜像清单，校验合并结果与该提交的代码树一致，然后添加 `prod-<master SHA>` 和 `latest` 标签并发布正式 Agent Release。找不到成功构建、清单缺失或代码树不一致时，发布失败且不会更新正式标签。
 3. 等正式 Watchtower 拉取后，检查站点、API、GitHub 登录和探针上报。Watchtower 更新以容器为单位，多个镜像标签也不是原子切换；验收前应确认各服务都已更新。单独部署的 exporter 和容器 Agent 可按当前正式方案更新。
 
 ## 恢复和回滚
