@@ -6,7 +6,7 @@
     "jwtSecret": "",
     "accessTokenExp": 900,
     "refreshTokenExp": 2592000,
-    "adminId": ,
+    "adminId": 0,
     "frontendUrl": "http://souin:3010",
     "githubHttpsProxy": "http://127.0.0.1:10808",
     "exporterUrl": "",

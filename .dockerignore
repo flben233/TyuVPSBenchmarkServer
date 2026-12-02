@@ -1,0 +1,9 @@
+.git
+**/.env
+**/.env.*
+**/config.json
+**/node_modules
+**/__pycache__
+**/.nuxt
+**/.output
+llm/apis.json

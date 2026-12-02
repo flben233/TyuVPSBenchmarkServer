@@ -1,0 +1,223 @@
+name: Deploy
+
+on:
+  push:
+    branches: [dev]
+  workflow_dispatch:
+    inputs:
+      dev_run_id:
+        description: "Successful, manually verified dev deployment's Actions run ID"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  IMAGE_ROOT: ghcr.io/flben233/lolicon-vps
+
+jobs:
+  check-dev:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
+    uses: ./.github/workflows/ci.yml
+
+  build-dev:
+    needs: check-dev
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        include:
+          - { image: server, context: ".", dockerfile: Dockerfile.server }
+          - { image: agent, context: ".", dockerfile: Dockerfile.agent }
+          - { image: exporter, context: ".", dockerfile: Dockerfile.exporter }
+          - { image: llm, context: ".", dockerfile: Dockerfile.llm }
+          - { image: frontend, context: web/lolicon-vps, dockerfile: web/lolicon-vps/Dockerfile }
+          - { image: souin, context: web/lolicon-vps, dockerfile: web/lolicon-vps/Dockerfile.souin }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        id: build
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.IMAGE_ROOT }}/${{ matrix.image }}:dev-${{ github.sha }}
+          cache-from: type=gha,scope=${{ matrix.image }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}
+      - name: Record image digest
+        env:
+          SERVICE: ${{ matrix.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: printf '%s_IMAGE=%s/%s@%s\n' "${SERVICE^^}" "$IMAGE_ROOT" "$SERVICE" "$DIGEST" > "$SERVICE.env"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dev-image-${{ matrix.image }}
+          path: ${{ matrix.image }}.env
+          overwrite: true
+          if-no-files-found: error
+
+  deploy-dev:
+    needs: build-dev
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment:
+      name: dev
+      url: https://dev.lolicon.llc
+    concurrency:
+      group: deploy-dev
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dev-image-*
+          path: digests
+          merge-multiple: true
+      - name: Deploy the latest dev commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
+          DEPLOY_PORT: ${{ vars.DEPLOY_PORT }}
+          DEPLOY_USER: ${{ vars.DEPLOY_USER }}
+          DEPLOY_DIR: ${{ vars.DEPLOY_DIR }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+        run: |
+          head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/dev" --jq .object.sha)
+          if [[ "$head" != "$GITHUB_SHA" ]]; then
+            echo "This run was superseded by dev commit $head." >&2
+            exit 1
+          fi
+          cat digests/{agent,exporter,frontend,llm,server,souin}.env > images.env
+          bash deploy/remote-release.sh dev images.env
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deployed-images
+          path: images.env
+          overwrite: true
+          if-no-files-found: error
+
+  release-production:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment:
+      name: production
+      url: https://vps.lolicon.llc
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify the dev run matches this release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DEV_RUN_ID: ${{ inputs.dev_run_id }}
+        run: |
+          if [[ ! "$DEV_RUN_ID" =~ ^[0-9]+$ ]]; then
+            echo "Enter the numeric run ID from the successful dev deployment." >&2
+            exit 1
+          fi
+          workflow_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/deploy.yml" --jq .id)
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$DEV_RUN_ID")
+          if ! jq -e --argjson id "$workflow_id" '
+            .workflow_id == $id and .head_branch == "dev" and
+            .event == "push" and .conclusion == "success"
+          ' <<< "$run" > /dev/null; then
+            echo "Run $DEV_RUN_ID is not a successful dev deployment." >&2
+            exit 1
+          fi
+          dev_sha=$(jq -r .head_sha <<< "$run")
+          dev_tree=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$dev_sha" --jq .tree.sha)
+          if [[ "$dev_tree" != "$(git rev-parse 'HEAD^{tree}')" ]]; then
+            echo "The master and verified dev code differ; deploy and verify the merged code on dev first." >&2
+            exit 1
+          fi
+          gh run download "$DEV_RUN_ID" --repo "$GITHUB_REPOSITORY" --name deployed-images
+          for service in agent exporter frontend llm server souin; do
+            image=$(sed -n "s/^${service^^}_IMAGE=//p" images.env)
+            [[ "${image%@*}" == "$IMAGE_ROOT/$service" && "${image##*@}" =~ ^sha256:[a-f0-9]{64}$ ]]
+          done
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build official Agent binaries
+        run: |
+          mkdir -p dist
+          for platform in linux/amd64 linux/arm64 linux/mips64le linux/loong64 windows/amd64 windows/arm64 darwin/amd64 darwin/arm64; do
+            os=${platform%/*}
+            arch=${platform#*/}
+            output="dist/lolicon-monitor-agent-$os-$arch"
+            if [[ "$os" == windows ]]; then
+              output+=.exe
+            fi
+            GOOS=$os GOARCH=$arch CGO_ENABLED=0 go build -o "$output" ./cmd/agent
+          done
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/setup-buildx-action@v3
+      - name: Deploy the verified image digests
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
+          DEPLOY_PORT: ${{ vars.DEPLOY_PORT }}
+          DEPLOY_USER: ${{ vars.DEPLOY_USER }}
+          DEPLOY_DIR: ${{ vars.DEPLOY_DIR }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+        run: |
+          head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/master" --jq .object.sha)
+          if [[ "$head" != "$GITHUB_SHA" ]]; then
+            echo "master advanced to $head. Start a release from its current HEAD." >&2
+            exit 1
+          fi
+          bash deploy/remote-release.sh production images.env
+      - name: Publish production image tags
+        run: |
+          for service in agent exporter frontend llm server souin; do
+            image=$(sed -n "s/^${service^^}_IMAGE=//p" images.env)
+            repository="$IMAGE_ROOT/$service"
+            docker buildx imagetools create --prefer-index=false \
+              --tag "$repository:prod-$GITHUB_SHA" --tag "$repository:latest" "$image"
+          done
+      - name: Publish official Agent Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          created=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .created_at)
+          tag="v$(date -u -d "$created" +'%Y%m%d-%H%M%S')-$GITHUB_RUN_ID"
+          if draft=$(gh release view "$tag" --json isDraft --jq .isDraft); then
+            [[ "$draft" == true ]] || exit 0
+          else
+            gh release create "$tag" --draft --target "$GITHUB_SHA" --title "Release $tag" --notes "Commit: $GITHUB_SHA"
+          fi
+          gh release upload "$tag" dist/* --clobber
+          gh release edit "$tag" --draft=false --latest

@@ -10,6 +10,7 @@ import {
 
 const mode = ref("vertical");
 const { userInfo, logout } = useAuth();
+const { githubClientId } = useRuntimeConfig().public;
 const avatarUrl = ref(null);
 const activePath = computed(() => {
   return useRoute().path;
@@ -70,8 +71,7 @@ onUnmounted(() => {
 
 const avatarNav = (command) => {
   if (command === "login") {
-    const { clientId } = useAppConfig();
-    window.location.href = "https://github.com/login/oauth/authorize?client_id=" + clientId;
+    window.location.href = "https://github.com/login/oauth/authorize?client_id=" + githubClientId;
   } else if (command === "logout") {
     logout();
   } else if (command === "center") {
