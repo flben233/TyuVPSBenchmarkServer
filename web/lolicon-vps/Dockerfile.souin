@@ -1,7 +1,7 @@
 FROM caddy:2.11.2-builder-alpine AS builder
 
-RUN xcaddy build \
-    --with github.com/darkweak/souin/plugins/caddy
+RUN xcaddy build v2.11.2 \
+    --with github.com/darkweak/souin/plugins/caddy@v1.7.9
 
 FROM caddy:2.11.2-alpine
 
