@@ -52,3 +52,4 @@ AGENT.md
 AGENTS.md
 
 config.json
+/llm/apis.json
