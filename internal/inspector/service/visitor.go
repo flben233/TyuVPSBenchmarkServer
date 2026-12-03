@@ -53,13 +53,10 @@ func GetVisitorPage(ownerID, start, end int64, interval string) (*response.Visit
 		if _, ok := allowedHostSet[host.ID]; !ok {
 			continue
 		}
-		withLossPoints := (end - start) <= 24*3600*1000000000
-		rawPingPoints, err := store.QueryPingPoints(host.ID, start, end, interval, withLossPoints)
+		pingPoints, statusPoints, err := buildHostSeries(host.ID, start, end, interval)
 		if err != nil {
 			return nil, err
 		}
-
-		pingPoints := util.ConvertToPointVO(rawPingPoints)
 
 		recv, sent, err := store.QueryTrafficSum(host.ID, start, end)
 		if err != nil {
@@ -73,9 +70,14 @@ func GetVisitorPage(ownerID, start, end int64, interval string) (*response.Visit
 		if err != nil {
 			return nil, err
 		}
+		returnPing, err := queryVisitorReturnPing(host.ID, start, end, interval)
+		if err != nil {
+			return nil, err
+		}
 
 		visitorHosts = append(visitorHosts, response.VisitorHostData{
 			Ping:         pingPoints,
+			Status:       statusPoints,
 			Loss:         lossRate,
 			Sent:         sent,
 			Recv:         recv,
@@ -84,6 +86,7 @@ func GetVisitorPage(ownerID, start, end int64, interval string) (*response.Visit
 			Tags:         host.Tags,
 			LatestPing:   latestPing,
 			LastUpdate:   host.LastUpdate,
+			ReturnPing:   returnPing,
 			ServerStatus: host.ServerStatus,
 		})
 	}

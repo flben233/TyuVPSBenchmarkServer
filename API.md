@@ -175,7 +175,9 @@
   - `start`: 开始时间 (纳秒时间戳)
   - `end`: 结束时间 (纳秒时间戳)
   - `interval`: 聚合间隔 (如 `1h`, `30m`)
-- **返回:** `[]response.HostData` (包含一段时间内的 Ping/TCPing/HTTPing 趋势；接入 Agent 的主机同时包含流量与资源数据)
+- **返回:** `[]response.HostData` (包含一段时间内的 Ping/TCPing/HTTPing 趋势；接入 Agent 的主机同时包含流量、资源与状态历史数据)
+  - `status`: 状态历史点列表，每项 `{ "cpu", "mem", "upload", "download", "time" }` (CPU/内存使用率 %，实时网络速率 Mbps)
+  - `return_ping`: Agent 发起的三网 ICMP 趋势，每项 `{ "isp", "target", "time", "rtt_ms", "sent", "received" }`。按运营商、目标和时间粒度聚合；`rtt_ms` 按应答数加权平均，全丢包时为 `null`，无采样则不产生点。
 
 ---
 
@@ -209,6 +211,67 @@
 `POST /inspector/settings/update` (需 JWT)
 - **请求体:** `UpdateInspectorSettingRequest` (body)
 - **返回:** `{ "code": 200, "message": "更新成功" }`
+
+### 9. 公共上报回程路由 (Agent 使用)
+`POST /inspector/data/route`
+- **请求体:** `request.PutRouteRequest`
+  ```json
+  {
+    "host_id": 1,
+    "routes": [
+      {
+        "isp": "telecom",
+        "target": "219.141.136.12",
+        "hops": [
+          { "hop": 1, "ip": "192.168.1.1", "hostname": "", "rtt_ms": "0.85", "asn": "", "geo": "", "latency": 0.85 }
+        ]
+      }
+    ]
+  }
+  ```
+- **返回:** `{ "code": 0, "data": null }`
+- **说明:** Agent 上报三网 (`telecom`/`unicom`/`mobile`) 回程路由。服务端按主机、运营商、目标及跳点序列去重；重复路径刷新 `last_time`，仍可查询之前观测过的不同路径。
+
+### 10. 查询主机回程路由
+`GET /inspector/hosts/routes/{id}` (需 JWT)
+- **参数:** `id` (path, int) - 主机 ID
+- **返回:** `[]response.RouteRecordData`
+  ```json
+  [
+    {
+      "isp": "telecom",
+      "target": "219.141.136.12",
+      "route_hash": "3f79bb7b435b05321651daefd374cdc681dc06faa65e374e38337b88ca046dea",
+      "hops": [
+        { "hop": 1, "ip": "192.168.1.1", "hostname": "", "rtt_ms": "0.85", "asn": "", "geo": "", "latency": 0.85 }
+      ],
+      "first_time": "2026-10-01T00:00:00Z",
+      "last_time": "2026-10-01T12:00:00Z"
+    }
+  ]
+  ```
+
+### 11. 获取访客页面数据
+`GET /inspector/visitor/{id}`
+- **参数:**
+  - `id` (path, int) - 站点所有者的用户 ID
+  - `start`, `end`, `interval`: 同查询检测历史数据
+- **返回:** `response.VisitorPageData`。仅返回已共享主机的状态历史和延迟趋势。`return_ping` 使用当前响应内的目标编号，逐跳路由仅主机所有者可查。
+
+### 12. 上报三网回程 Ping (Agent 使用)
+`POST /inspector/data/return-ping`
+- **请求体:** `request.PutReturnPingRequest`
+  ```json
+  {
+    "host_id": 1,
+    "time": "2026-10-01T12:00:00Z",
+    "samples": [
+      { "isp": "telecom", "target": "219.141.136.12", "sent": 3, "received": 2, "rtt_ms": 156.4 }
+    ]
+  }
+  ```
+- **返回:** `{ "code": 0, "data": null }`
+- Agent 全丢包时上报 `received: 0, rtt_ms: 0`。系统无法启动探测时跳过对应样本。探测时间应在服务端时间的过去一小时到未来一分钟之间。
 
 ---
 

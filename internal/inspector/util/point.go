@@ -15,3 +15,17 @@ func ConvertToPointVO(points []model.PingPoint) []response.PingPointData {
 	}
 	return pingPoints
 }
+
+func ConvertToStatusPointVO(points []model.StatusPoint) []response.StatusPointData {
+	statusPoints := make([]response.StatusPointData, len(points))
+	for i, p := range points {
+		statusPoints[i] = response.StatusPointData{
+			Cpu:      p.Cpu,
+			Mem:      p.Mem,
+			Upload:   p.Upload,
+			Download: p.Download,
+			Time:     p.Time,
+		}
+	}
+	return statusPoints
+}

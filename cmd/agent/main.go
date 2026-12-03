@@ -4,12 +4,8 @@ import (
 	"VPSBenchmarkBackend/internal/inspector/model"
 	"VPSBenchmarkBackend/internal/inspector/request"
 	"VPSBenchmarkBackend/pkg/perfmon"
-	"bytes"
-	"encoding/json"
 	psnet "github.com/shirou/gopsutil/v4/net"
 	"log"
-	"net/http"
-	"net/url"
 	"os"
 	"strconv"
 	"time"
@@ -50,15 +46,9 @@ func uploadServerStatus(hostID int64, serverURL string, iface *string) {
 		HostInfo: status,
 		Traffic:  traffic,
 	}
-	path, err := url.JoinPath(serverURL, "/api/inspector/data/put")
-	if err != nil {
-		return
+	if err := reportInspectorData(serverURL, "/api/inspector/data/put", req); err != nil {
+		log.Printf("Status report failed: %v", err)
 	}
-	body, err := json.Marshal(&req)
-	if err != nil {
-		return
-	}
-	_, _ = http.Post(path, "application/json", bytes.NewReader(body))
 }
 
 func collectNetworkTraffic(iface *string) (uint64, uint64) {
@@ -98,9 +88,14 @@ func main() {
 	}
 	log.Printf("Starting inspector agent with host ID %d, server URL %s, network iface %s", hostID, serverURL, lastIOCounter.Name)
 
+	targets := returnTargets()
+	if len(targets) > 0 {
+		go collectRoutesLoop(hostID, serverURL, targets)
+		go collectReturnPingLoop(hostID, serverURL, targets)
+	}
+
 	uploadServerStatus(hostID, serverURL, iface)
 	for range time.Tick(UploadInterval) {
 		uploadServerStatus(hostID, serverURL, iface)
-		log.Println("Uploaded server status")
 	}
 }

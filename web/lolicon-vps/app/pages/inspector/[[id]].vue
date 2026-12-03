@@ -605,6 +605,7 @@ onUnmounted(() => {
                 :key="host.id"
                 :host="host"
                 :read-only="readOnly"
+                :interval="activeQuery.interval"
                 @edit="openEditDialog"
                 @delete="handleDeleteHost"
               />

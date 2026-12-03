@@ -6,7 +6,7 @@
     "node": "^22.22.3 || ^24.15.0 || >=26.0.0"
   },
   "scripts": {
-    "test": "node --test app/utils/__tests__/webssh-stream-regression.test.mjs",
+    "test": "node --test app/utils/__tests__/inspector.test.mjs app/utils/__tests__/webssh-stream-regression.test.mjs",
     "build": "nuxt build",
     "dev": "nuxt dev --host",
     "generate": "nuxt generate",

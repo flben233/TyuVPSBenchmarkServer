@@ -41,7 +41,9 @@ export INSPECTOR_NETWORK_IFACE=eth0
 docker compose --env-file images.env -f docker-compose.yml.agent up -d
 ```
 
-`images.env` 也提供 `EXPORTER_IMAGE`。测试 Ping 或路由追踪时，可启动 exporter 并在它的 `config.json` 中设置可访问的测试 `rabbitMqUrl`。任务通过 RabbitMQ 下发，后端的 `exporterUrl` 留空即可。正式 `install_agent.sh` 继续指向正式域名和正式 GitHub Release。
+Agent 独立采集三网回程：默认每 `5m` 做一次 ICMP 探测、每 `24h` 做一次路由追踪，可通过 `INSPECTOR_RETURN_PING_INTERVAL`（最小 `1m`）和 `INSPECTOR_ROUTE_INTERVAL` 调整；`INSPECTOR_ROUTE_TELECOM`、`INSPECTOR_ROUTE_UNICOM`、`INSPECTOR_ROUTE_MOBILE` 同时配置两种探测的目标 IP。现有 Docker 部署需用新版 Compose 重建 Agent 容器，让 `NET_RAW` 生效；systemd 安装可运行 `install_agent.sh update` 更新 Agent 并补装 `nexttrace`。
+
+`images.env` 也提供 `EXPORTER_IMAGE`。测试由 exporter 发起的可用性 Ping 或工具页路由追踪时，可启动 exporter 并在它的 `config.json` 中设置可访问的测试 `rabbitMqUrl`。任务通过 RabbitMQ 下发，后端的 `exporterUrl` 留空即可。正式 `install_agent.sh` 继续指向正式域名和正式 GitHub Release。
 
 ## 正式切换和发布
 
