@@ -22,6 +22,11 @@ jobs:
         with:
           go-version-file: go.mod
       - run: go build ./cmd/...
+      - name: Cross-compile Agent for MIPS64LE and LoongArch
+        run: |
+          for arch in mips64le loong64; do
+            GOOS=linux GOARCH="$arch" CGO_ENABLED=0 go build -o "$RUNNER_TEMP/inspector-agent-$arch" ./cmd/agent
+          done
       - run: go test ./...
 
   frontend:

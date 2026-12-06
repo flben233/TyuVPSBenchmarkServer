@@ -2,8 +2,8 @@ package main
 
 import (
 	"VPSBenchmarkBackend/internal/inspector/model"
+	"VPSBenchmarkBackend/internal/inspector/probe"
 	"VPSBenchmarkBackend/internal/inspector/request"
-	"VPSBenchmarkBackend/internal/inspector/util"
 	"context"
 	"fmt"
 	"log"
@@ -20,7 +20,7 @@ const (
 	defaultRouteUnicomTarget  = "123.123.123.123"
 	defaultRouteMobileTarget  = "211.138.30.66"
 	defaultNexttracePath      = "/usr/local/libexec/inspector/nexttrace"
-	// 首次运行延迟5分钟避免启动时突发（探测间隔默认值见util.DefaultAgentRouteInterval）
+	// 首次运行延迟5分钟避免启动时突发
 	routeFirstDelay = 5 * time.Minute
 	// 单个目标的探测超时
 	routeTraceTimeout = 120 * time.Second
@@ -32,7 +32,7 @@ func collectRoutesLoop(hostID int64, serverURL string, targets []returnTarget) {
 	time.Sleep(routeFirstDelay)
 	for {
 		collectRoutesOnce(hostID, serverURL, targets)
-		time.Sleep(util.AgentRouteInterval())
+		time.Sleep(probe.AgentRouteInterval())
 	}
 }
 
@@ -43,9 +43,9 @@ type returnTarget struct {
 
 func returnTargets() []returnTarget {
 	configured := []returnTarget{
-		{model.ISPTelecom, util.EnvWithDefault("INSPECTOR_ROUTE_TELECOM", defaultRouteTelecomTarget)},
-		{model.ISPUnicom, util.EnvWithDefault("INSPECTOR_ROUTE_UNICOM", defaultRouteUnicomTarget)},
-		{model.ISPMobile, util.EnvWithDefault("INSPECTOR_ROUTE_MOBILE", defaultRouteMobileTarget)},
+		{model.ISPTelecom, probe.EnvWithDefault("INSPECTOR_ROUTE_TELECOM", defaultRouteTelecomTarget)},
+		{model.ISPUnicom, probe.EnvWithDefault("INSPECTOR_ROUTE_UNICOM", defaultRouteUnicomTarget)},
+		{model.ISPMobile, probe.EnvWithDefault("INSPECTOR_ROUTE_MOBILE", defaultRouteMobileTarget)},
 	}
 	targets := make([]returnTarget, 0, len(configured))
 	for _, target := range configured {
@@ -60,7 +60,7 @@ func returnTargets() []returnTarget {
 }
 
 func collectRoutesOnce(hostID int64, serverURL string, targets []returnTarget) {
-	path := util.EnvWithDefault("INSPECTOR_NEXTTRACE_PATH", defaultNexttracePath)
+	path := probe.EnvWithDefault("INSPECTOR_NEXTTRACE_PATH", defaultNexttracePath)
 	if !filepath.IsAbs(path) {
 		log.Printf("INSPECTOR_NEXTTRACE_PATH must be an absolute path: %q", path)
 		return
@@ -76,9 +76,9 @@ func collectRoutesOnce(hostID int64, serverURL string, targets []returnTarget) {
 			log.Printf("Route trace to %s (%s) failed: %v", t.address, t.isp, err)
 			continue
 		}
-		hops := util.ParseRouteOutput(output)
+		hops := probe.ParseRouteOutput(output)
 		// 失败或空的路由不产生记录
-		if !util.HasValidRouteHop(hops) {
+		if !probe.HasValidRouteHop(hops) {
 			log.Printf("Route trace to %s (%s) returned no usable hops, skip", t.address, t.isp)
 			continue
 		}

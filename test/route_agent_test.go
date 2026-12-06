@@ -4,7 +4,7 @@ package test
 
 import (
 	"VPSBenchmarkBackend/internal/inspector/model"
-	"VPSBenchmarkBackend/internal/inspector/util"
+	"VPSBenchmarkBackend/internal/inspector/probe"
 	"os"
 	"testing"
 	"time"
@@ -28,7 +28,7 @@ func TestRouteAgentInterval(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			// 空字符串在AgentRouteInterval中等价于未设置
 			t.Setenv("INSPECTOR_ROUTE_INTERVAL", tt.value)
-			if got := util.AgentRouteInterval(); got != tt.want {
+			if got := probe.AgentRouteInterval(); got != tt.want {
 				t.Errorf("AgentRouteInterval() with %q = %v, want %v", tt.value, got, tt.want)
 			}
 		})
@@ -40,7 +40,7 @@ func TestRouteEnvWithDefault(t *testing.T) {
 	const key = "INSPECTOR_ROUTE_TEST_ENV_KEY"
 	t.Run("set returns value", func(t *testing.T) {
 		t.Setenv(key, "custom-target")
-		if got := util.EnvWithDefault(key, "fallback"); got != "custom-target" {
+		if got := probe.EnvWithDefault(key, "fallback"); got != "custom-target" {
 			t.Errorf("EnvWithDefault() = %q, want %q", got, "custom-target")
 		}
 	})
@@ -48,13 +48,13 @@ func TestRouteEnvWithDefault(t *testing.T) {
 		// t.Setenv注册恢复钩子后再真正移除，等价于变量从未设置
 		t.Setenv(key, "placeholder")
 		os.Unsetenv(key)
-		if got := util.EnvWithDefault(key, "fallback"); got != "fallback" {
+		if got := probe.EnvWithDefault(key, "fallback"); got != "fallback" {
 			t.Errorf("EnvWithDefault() = %q, want %q", got, "fallback")
 		}
 	})
 	t.Run("empty value returns fallback", func(t *testing.T) {
 		t.Setenv(key, "")
-		if got := util.EnvWithDefault(key, "fallback"); got != "fallback" {
+		if got := probe.EnvWithDefault(key, "fallback"); got != "fallback" {
 			t.Errorf("EnvWithDefault() = %q, want %q", got, "fallback")
 		}
 	})
@@ -75,7 +75,7 @@ func TestRouteAgentHopValidation(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := util.HasValidRouteHop(tt.hops); got != tt.want {
+			if got := probe.HasValidRouteHop(tt.hops); got != tt.want {
 				t.Errorf("HasValidRouteHop(%+v) = %v, want %v", tt.hops, got, tt.want)
 			}
 		})

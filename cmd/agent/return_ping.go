@@ -1,8 +1,8 @@
 package main
 
 import (
+	"VPSBenchmarkBackend/internal/inspector/probe"
 	"VPSBenchmarkBackend/internal/inspector/request"
-	"VPSBenchmarkBackend/internal/inspector/util"
 	"log"
 	"time"
 
@@ -12,7 +12,7 @@ import (
 const defaultReturnPingInterval = 5 * time.Minute
 
 func collectReturnPingLoop(hostID int64, serverURL string, targets []returnTarget) {
-	interval, err := time.ParseDuration(util.EnvWithDefault("INSPECTOR_RETURN_PING_INTERVAL", defaultReturnPingInterval.String()))
+	interval, err := time.ParseDuration(probe.EnvWithDefault("INSPECTOR_RETURN_PING_INTERVAL", defaultReturnPingInterval.String()))
 	if err != nil || interval < time.Minute {
 		log.Printf("Invalid INSPECTOR_RETURN_PING_INTERVAL; using %s", defaultReturnPingInterval)
 		interval = defaultReturnPingInterval
