@@ -221,7 +221,7 @@
     "routes": [
       {
         "isp": "telecom",
-        "target": "219.141.136.12",
+        "target": "219.141.136.10",
         "hops": [
           { "hop": 1, "ip": "192.168.1.1", "hostname": "", "rtt_ms": "0.85", "asn": "", "geo": "", "latency": 0.85 }
         ]
@@ -240,7 +240,7 @@
   [
     {
       "isp": "telecom",
-      "target": "219.141.136.12",
+      "target": "219.141.136.10",
       "route_hash": "3f79bb7b435b05321651daefd374cdc681dc06faa65e374e38337b88ca046dea",
       "hops": [
         { "hop": 1, "ip": "192.168.1.1", "hostname": "", "rtt_ms": "0.85", "asn": "", "geo": "", "latency": 0.85 }
@@ -266,7 +266,7 @@
     "host_id": 1,
     "time": "2026-10-01T12:00:00Z",
     "samples": [
-      { "isp": "telecom", "target": "219.141.136.12", "sent": 3, "received": 2, "rtt_ms": 156.4 }
+      { "isp": "telecom", "target": "219.141.136.10", "sent": 3, "received": 2, "rtt_ms": 156.4 }
     ]
   }
   ```

@@ -9,14 +9,16 @@ import (
 	"log"
 	"net/netip"
 	"os/exec"
+	"path/filepath"
 	"time"
 )
 
 const (
 	// 回程路由三网探测目标默认值
-	defaultRouteTelecomTarget = "219.141.136.12"
-	defaultRouteUnicomTarget  = "202.106.50.1"
-	defaultRouteMobileTarget  = "221.131.143.69"
+	defaultRouteTelecomTarget = "219.141.136.10"
+	defaultRouteUnicomTarget  = "202.106.0.20"
+	defaultRouteMobileTarget  = "221.130.33.52"
+	defaultNexttracePath      = "/usr/local/libexec/inspector/nexttrace"
 	// 首次运行延迟5分钟避免启动时突发（探测间隔默认值见util.DefaultAgentRouteInterval）
 	routeFirstDelay = 5 * time.Minute
 	// 单个目标的探测超时
@@ -57,13 +59,18 @@ func returnTargets() []returnTarget {
 }
 
 func collectRoutesOnce(hostID int64, serverURL string, targets []returnTarget) {
-	if _, err := exec.LookPath("nexttrace"); err != nil {
-		log.Println("nexttrace not found in PATH, skip route collection")
+	path := util.EnvWithDefault("INSPECTOR_NEXTTRACE_PATH", defaultNexttracePath)
+	if !filepath.IsAbs(path) {
+		log.Printf("INSPECTOR_NEXTTRACE_PATH must be an absolute path: %q", path)
+		return
+	}
+	if _, err := exec.LookPath(path); err != nil {
+		log.Printf("NextTrace unavailable at %q, skip route collection: %v", path, err)
 		return
 	}
 	routes := make([]request.RouteReportItem, 0, len(targets))
 	for _, t := range targets {
-		output, err := runNexttrace(t.address)
+		output, err := runNexttrace(path, t.address)
 		if err != nil {
 			log.Printf("Route trace to %s (%s) failed: %v", t.address, t.isp, err)
 			continue
@@ -84,10 +91,10 @@ func collectRoutesOnce(hostID int64, serverURL string, targets []returnTarget) {
 	}
 }
 
-func runNexttrace(target string) (string, error) {
+func runNexttrace(path, target string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), routeTraceTimeout)
 	defer cancel()
-	output, err := exec.CommandContext(ctx, "nexttrace", "--raw", target).Output()
+	output, err := exec.CommandContext(ctx, path, "--raw", target).Output()
 	if err != nil {
 		return "", fmt.Errorf("nexttrace --raw %s: %w", target, err)
 	}

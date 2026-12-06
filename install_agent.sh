@@ -35,6 +35,9 @@ if [ "$OS" != "linux" ] && [ "$OS" != "darwin" ]; then
 fi
 
 INSTALL_DIR="/usr/local/bin"
+NEXTTRACE_DIR="/usr/local/libexec/inspector"
+NEXTTRACE_PATH="$NEXTTRACE_DIR/nexttrace"
+NEXTTRACE_VERSION="v1.7.6"
 BINARY_NAME="lolicon-monitor-agent"
 SERVICE_NAME="lolicon-monitor-agent.service"
 SERVICE_PATH="/etc/systemd/system/$SERVICE_NAME"
@@ -43,7 +46,7 @@ REPO="flben233/TyuVPSBenchmarkServer"
 
 # 获取指定GitHub仓库最新release的tag名
 fetch_latest_tag() {
-    curl -s "https://api.github.com/repos/$1/releases/latest" | grep -oP '"tag_name": "\K[^"]+'
+    curl -fsS "https://api.github.com/repos/$1/releases/latest" | sed -n 's/^[[:space:]]*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p'
 }
 
 # 下载最新版探针二进制到指定路径（先下载到临时文件再替换，install/update 共用）
@@ -70,44 +73,54 @@ download_latest_binary() {
     chmod +x "$target"
 }
 
-# 安装 nexttrace（回程路由追踪依赖，可选；任何失败仅告警，不阻断安装/更新）
-# 资产命名已通过 GitHub Releases API 核实（2026-10-01，最新版本 v1.7.3）：
-# - v1.6.5 ~ v1.7.2 每个版本同时提供 nexttrace_linux_amd64 / nexttrace-tiny_linux_amd64 / ntr_linux_amd64 三套命名；
-# - v1.7.3 起仅保留 ntr_ 前缀（如 ntr_linux_amd64、ntr_linux_arm64、ntr_linux_loong64、ntr_linux_mips64le、ntr_darwin_amd64），
-#   版本号位于下载路径（releases/download/<tag>/<asset>）而非文件名内。
-# 因此固定使用 ntr_<os>_<arch> 命名；若上游后续再改名，需按最新 Release 资产清单调整。
+verify_nexttrace() {
+    local checksum="$1" path="$2"
+    if [ "$OS" = "darwin" ]; then
+        printf '%s  %s\n' "$checksum" "$path" | shasum -a 256 -c - >/dev/null 2>&1
+    else
+        printf '%s  %s\n' "$checksum" "$path" | sha256sum -c - >/dev/null 2>&1
+    fi
+}
+
+# 安装可选回程路由依赖；校验通过后才替换旧副本。
 install_nexttrace() {
-    if command -v nexttrace >/dev/null 2>&1; then
-        echo "nexttrace 已安装,跳过"
+    local checksum
+    case "$OS-$BINARY_ARCH" in
+      linux-amd64) checksum="454170123e90194cc29c2cc0bf98956a8b91544e1cf529a9622680744ea9f01a" ;;
+      linux-arm64) checksum="63f3b3b7621503955a38c226ff1607f246eb95852d19b5b8f6ac19d1d7fa22c3" ;;
+      linux-loong64) checksum="a2f3b1366b843f5065e0a7c5ef2366e4be353ca6ae7ff8a015dfca8cb048e118" ;;
+      linux-mips64le) checksum="2cf4845c01996c350ea3db0643461eeb0e74ae36c0343846e55a3418aeca1a77" ;;
+      darwin-amd64) checksum="a896892105199b07b6180472ce8087e1000b389aff5582479768409c9b0ca80e" ;;
+      darwin-arm64) checksum="06c118104f61d6c057cfefe642dd955958ecc15432daeffaccd765c66db02743" ;;
+      *)
+        echo "警告: $OS-$BINARY_ARCH 暂无 NextTrace 预编译产物，跳过安装。"
         return 0
-    fi
-
-    local nexttrace_arch=""
-    case $BINARY_ARCH in
-      amd64|arm64|loong64|mips64le) nexttrace_arch="$BINARY_ARCH" ;;
+        ;;
     esac
-    if [ -z "$nexttrace_arch" ]; then
-        echo "警告: 架构 $BINARY_ARCH 暂无 nexttrace 预编译产物,跳过安装。"
+    if [ -L "$NEXTTRACE_DIR" ] || ! mkdir -p "$NEXTTRACE_DIR"; then
+        echo "警告: 无法准备 Agent 的 NextTrace 目录，跳过安装。"
+        return 0
+    fi
+    if [ ! -L "$NEXTTRACE_PATH" ] && [ -x "$NEXTTRACE_PATH" ] && verify_nexttrace "$checksum" "$NEXTTRACE_PATH"; then
         return 0
     fi
 
-    echo "正在安装回程路由追踪依赖 nexttrace..."
-    local nexttrace_tag
-    nexttrace_tag=$(fetch_latest_tag "nxtrace/NTrace-core" || true)
-    if [ -z "$nexttrace_tag" ]; then
-        echo "警告: 无法获取 nexttrace 最新版本号,跳过安装。"
+    local nexttrace_url="https://github.com/nxtrace/NTrace-core/releases/download/$NEXTTRACE_VERSION/ntr_${OS}_${BINARY_ARCH}"
+    local nexttrace_tmp
+    if ! nexttrace_tmp=$(mktemp "$NEXTTRACE_DIR/.nexttrace.XXXXXX"); then
+        echo "警告: 无法创建 NextTrace 临时文件，跳过安装。"
         return 0
     fi
 
-    local nexttrace_url="https://github.com/nxtrace/NTrace-core/releases/download/$nexttrace_tag/ntr_${OS}_${nexttrace_arch}"
-    local nexttrace_tmp="$INSTALL_DIR/.nexttrace.tmp.$$"
-    if curl -sL -f -o "$nexttrace_tmp" "$nexttrace_url" \
-        && chmod +x "$nexttrace_tmp" \
-        && mv -f "$nexttrace_tmp" "$INSTALL_DIR/nexttrace"; then
-        echo "nexttrace 安装完成: $INSTALL_DIR/nexttrace"
+    if curl -fsSL --connect-timeout 10 --max-time 120 -o "$nexttrace_tmp" "$nexttrace_url" \
+        && verify_nexttrace "$checksum" "$nexttrace_tmp" \
+        && chmod 755 "$nexttrace_tmp" \
+        && [ ! -d "$NEXTTRACE_PATH" ] \
+        && mv -f "$nexttrace_tmp" "$NEXTTRACE_PATH"; then
+        echo "NextTrace 安装完成: $NEXTTRACE_PATH"
     else
         rm -f "$nexttrace_tmp" || true
-        echo "警告: nexttrace 下载失败,跳过 (回程路由功能需要手动安装 nexttrace)。"
+        echo "警告: NextTrace 安装或校验失败，保留原有副本。"
     fi
     return 0
 }
@@ -129,6 +142,12 @@ if [ "$1" = "uninstall" ]; then
     fi
     echo "正在删除二进制文件..."
     rm -f "$INSTALL_DIR/$BINARY_NAME"
+    if [ ! -L "$NEXTTRACE_DIR" ] && [ -d "$NEXTTRACE_DIR" ]; then
+        if [ -f "$NEXTTRACE_PATH" ] || [ -L "$NEXTTRACE_PATH" ]; then
+            rm -f "$NEXTTRACE_PATH"
+        fi
+        rmdir "$NEXTTRACE_DIR" 2>/dev/null || true
+    fi
     echo "--- 卸载完成 ---"
     exit 0
 fi
@@ -191,7 +210,7 @@ if [ "$1" = "update" ]; then
         echo ""
         echo "--- 更新完成 ---"
         echo "提示: 本脚本暂不支持在 macOS 上自动管理服务，请手动重启探针进程以应用新版本。"
-        echo "如需卸载，请运行: rm $INSTALL_DIR/$BINARY_NAME"
+        echo "如需卸载，请运行: $0 uninstall"
     fi
     exit 0
 fi
@@ -271,5 +290,5 @@ else
     echo "提示: 本脚本暂不支持在 macOS 上自动创建服务。"
     echo "您可以手动运行探针:"
     echo "INSPECTOR_HOST_ID=$INSPECTOR_HOST_ID INSPECTOR_SERVER_URL=$INSPECTOR_SERVER_URL INSPECTOR_NETWORK_IFACE=$INSPECTOR_NETWORK_IFACE $INSTALL_DIR/$BINARY_NAME"
-    echo "如需卸载，请运行: rm $INSTALL_DIR/$BINARY_NAME"
+    echo "如需卸载，请运行: $0 uninstall"
 fi

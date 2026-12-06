@@ -9,13 +9,15 @@ FROM alpine:latest
 WORKDIR /app
 RUN apk add --no-cache ca-certificates tzdata
 ARG TARGETARCH
+ENV INSPECTOR_NEXTTRACE_PATH=/app/libexec/nexttrace
 RUN case "${TARGETARCH}" in \
       amd64) sha=454170123e90194cc29c2cc0bf98956a8b91544e1cf529a9622680744ea9f01a ;; \
       arm64) sha=63f3b3b7621503955a38c226ff1607f246eb95852d19b5b8f6ac19d1d7fa22c3 ;; \
       *) echo "No nexttrace build available for ${TARGETARCH}"; exit 0 ;; \
     esac \
-    && wget -q -O /usr/local/bin/nexttrace "https://github.com/nxtrace/NTrace-core/releases/download/v1.7.6/ntr_linux_${TARGETARCH}" \
-    && echo "${sha}  /usr/local/bin/nexttrace" | sha256sum -c - \
-    && chmod 755 /usr/local/bin/nexttrace
+    && mkdir -p /app/libexec \
+    && wget -q -O "${INSPECTOR_NEXTTRACE_PATH}" "https://github.com/nxtrace/NTrace-core/releases/download/v1.7.6/ntr_linux_${TARGETARCH}" \
+    && echo "${sha}  ${INSPECTOR_NEXTTRACE_PATH}" | sha256sum -c - \
+    && chmod 755 "${INSPECTOR_NEXTTRACE_PATH}"
 COPY --from=builder /app/agent ./
 CMD ["./agent"]
