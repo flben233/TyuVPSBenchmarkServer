@@ -1,4 +1,4 @@
-FROM golang:1.24-alpine AS builder
+FROM golang:1.26.11-alpine AS builder
 WORKDIR /app
 COPY go.mod go.sum ./
 RUN go mod download
@@ -8,5 +8,16 @@ RUN CGO_ENABLED=0 go build -o agent ./cmd/agent
 FROM alpine:latest
 WORKDIR /app
 RUN apk add --no-cache ca-certificates tzdata
+ARG TARGETARCH
+ENV INSPECTOR_NEXTTRACE_PATH=/app/libexec/nexttrace
+RUN case "${TARGETARCH}" in \
+      amd64) sha=9f219ba91318a3e1534bd28c661ef8019da42825ed48257035c508962d007271 ;; \
+      arm64) sha=aeab456e2f8aebd62cd1dd2d6458d2ec57b38f5d707e196bab41f999ff898810 ;; \
+      *) echo "No nexttrace build available for ${TARGETARCH}"; exit 0 ;; \
+    esac \
+    && mkdir -p /app/libexec \
+    && wget -q -O "${INSPECTOR_NEXTTRACE_PATH}" "https://github.com/nxtrace/NTrace-core/releases/download/v1.7.6/nexttrace-tiny_linux_${TARGETARCH}" \
+    && echo "${sha}  ${INSPECTOR_NEXTTRACE_PATH}" | sha256sum -c - \
+    && chmod 755 "${INSPECTOR_NEXTTRACE_PATH}"
 COPY --from=builder /app/agent ./
 CMD ["./agent"]

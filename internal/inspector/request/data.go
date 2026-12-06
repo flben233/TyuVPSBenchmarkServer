@@ -3,6 +3,7 @@ package request
 import (
 	"VPSBenchmarkBackend/internal/inspector/model"
 	"VPSBenchmarkBackend/pkg/perfmon"
+	"time"
 )
 
 type CreateHostRequest struct {
@@ -31,6 +32,32 @@ type PutDataRequest struct {
 	HostID   int64 `json:"host_id" binding:"required"`
 	HostInfo perfmon.ServerStatus
 	Traffic  []model.TrafficPoint `json:"traffic"`
+}
+
+// RouteReportItem 单个ISP的回程路由上报
+type RouteReportItem struct {
+	ISP    string           `json:"isp" binding:"required"` // telecom|unicom|mobile
+	Target string           `json:"target,omitempty"`
+	Hops   []model.RouteHop `json:"hops"`
+}
+
+type PutRouteRequest struct {
+	HostID int64             `json:"host_id" binding:"required"`
+	Routes []RouteReportItem `json:"routes" binding:"required"`
+}
+
+type ReturnPingSample struct {
+	ISP      string  `json:"isp"`
+	Target   string  `json:"target"`
+	Sent     int64   `json:"sent"`
+	Received int64   `json:"received"`
+	RTT      float64 `json:"rtt_ms"`
+}
+
+type PutReturnPingRequest struct {
+	HostID  int64              `json:"host_id" binding:"required"`
+	Time    time.Time          `json:"time" binding:"required"`
+	Samples []ReturnPingSample `json:"samples" binding:"required"`
 }
 
 type QueryDataRequest struct {

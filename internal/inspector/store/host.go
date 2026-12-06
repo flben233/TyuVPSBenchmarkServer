@@ -3,8 +3,11 @@ package store
 import (
 	"VPSBenchmarkBackend/internal/common"
 	"VPSBenchmarkBackend/internal/inspector/model"
+	"VPSBenchmarkBackend/pkg/perfmon"
 	"context"
 	"fmt"
+	"time"
+
 	"gorm.io/gorm"
 )
 
@@ -45,9 +48,31 @@ func UpdateHost(host *model.InspectHost) {
 	db.Save(host)
 }
 
+func UpdateHostStatus(id int64, status perfmon.ServerStatus, observedAt time.Time) error {
+	result := db.Model(&model.InspectHost{}).Where("id = ?", id).Updates(map[string]any{
+		"uptime_seconds":       status.UptimeSeconds,
+		"cpu_usage_percent":    status.CpuUsagePercent,
+		"memory_total_bytes":   status.MemoryTotalBytes,
+		"memory_used_bytes":    status.MemoryUsedBytes,
+		"memory_usage_percent": status.MemoryUsagePercent,
+		"upload_mbps":          status.UploadMbps,
+		"download_mbps":        status.DownloadMbps,
+		"system":               status.System,
+		"last_update":          observedAt,
+	})
+	if result.Error == nil && result.RowsAffected == 0 {
+		return gorm.ErrRecordNotFound
+	}
+	return result.Error
+}
+
 func DeleteHost(id int64) error {
-	_, err := hosts.Where("id = ?", id).Delete(context.Background())
-	return err
+	return db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("host_id = ?", id).Delete(&model.InspectRouteRecord{}).Error; err != nil {
+			return err
+		}
+		return tx.Delete(&model.InspectHost{}, id).Error
+	})
 }
 
 func ListHostsByUser(userID int64) ([]model.InspectHost, error) {

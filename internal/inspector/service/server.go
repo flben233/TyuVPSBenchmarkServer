@@ -28,7 +28,7 @@ import (
 	"time"
 )
 
-var putRecord = make(map[int64]time.Time)
+var statusReports reportLimiter
 
 const (
 	pingInterval = 120 * time.Second
@@ -148,17 +148,20 @@ func CreateHost(userID int64, target, monitorType, name, tags string, notify boo
 	return host.ID, nil
 }
 
-func UpdateHost(userID int64, hostID int64, name, tags, target, monitorType string, notify bool, notifyTolerance int64, trafficSettlementDay int, monthlyTrafficLimit float64) error {
-	// 校验主机属于当前用户
+// hostOwnedByUser 判断主机是否属于指定用户
+func hostOwnedByUser(userID, hostID int64) bool {
 	ids := store.GetHostIDByUser(userID)
-	found := false
 	for _, id := range ids {
 		if id == hostID {
-			found = true
-			break
+			return true
 		}
 	}
-	if !found {
+	return false
+}
+
+func UpdateHost(userID int64, hostID int64, name, tags, target, monitorType string, notify bool, notifyTolerance int64, trafficSettlementDay int, monthlyTrafficLimit float64) error {
+	// 校验主机属于当前用户
+	if !hostOwnedByUser(userID, hostID) {
 		return &common.InvalidParamError{Message: fmt.Sprintf("host %d not found or not owned by user", hostID)}
 	}
 
@@ -181,15 +184,7 @@ func UpdateHost(userID int64, hostID int64, name, tags, target, monitorType stri
 
 func DeleteHost(userID int64, hostID int64) error {
 	// 校验主机属于当前用户
-	ids := store.GetHostIDByUser(userID)
-	found := false
-	for _, id := range ids {
-		if id == hostID {
-			found = true
-			break
-		}
-	}
-	if !found {
+	if !hostOwnedByUser(userID, hostID) {
 		return &common.InvalidParamError{Message: fmt.Sprintf("host %d not found or not owned by user", hostID)}
 	}
 	return store.DeleteHost(hostID)
@@ -264,26 +259,41 @@ func PutData(trafficData []model.TrafficPoint, hostInfo perfmon.ServerStatus, ho
 	if len(trafficData) > putMaxLength {
 		return &common.InvalidParamError{Message: fmt.Sprintf("too many data points, max length is %d", putMaxLength)}
 	}
-	if lastPut, ok := putRecord[hostID]; ok && time.Since(lastPut) < putInterval {
-		return &common.RateLimitExceededError{Message: fmt.Sprintf("put data too frequently, please wait %d seconds", int(putInterval.Seconds()))}
-	}
-	putRecord[hostID] = time.Now()
+	return statusReports.run(hostID, putInterval, func() error {
+		now := time.Now()
+		if err := store.UpdateHostStatus(hostID, hostInfo, now); err != nil {
+			return err
+		}
+		if err := store.SaveStatusPoint(model.StatusPoint{
+			HostID:   hostID,
+			Cpu:      hostInfo.CpuUsagePercent,
+			Mem:      hostInfo.MemoryUsagePercent,
+			Upload:   hostInfo.UploadMbps,
+			Download: hostInfo.DownloadMbps,
+			Time:     now,
+		}); err != nil {
+			return err
+		}
+		return store.SaveTrafficPoints(trafficData)
+	})
+}
 
-	host, err := store.GetHostByID(hostID)
+// buildHostSeries 查询并组装主机在时间范围内的ping与状态序列，
+// QueryData与GetVisitorPage共用；短时间范围（≤24h）保留丢包点，长时间范围聚合后不再保留
+func buildHostSeries(hostID int64, start, end int64, interval string) (ping []response.PingPointData, status []response.StatusPointData, err error) {
+	withLossPoints := (end - start) <= 24*3600*1000000000
+	rawPingPoints, err := store.QueryPingPoints(hostID, start, end, interval, withLossPoints)
 	if err != nil {
-		return fmt.Errorf("failed to get host by ID %d: %w", hostID, err)
+		return nil, nil, err
 	}
+	ping = util.ConvertToPointVO(rawPingPoints)
 
-	host.ServerStatus = hostInfo
-	host.LastUpdate = time.Now()
-
-	store.UpdateHost(host)
-
-	// 保存数据
-	if err := store.SaveTrafficPoints(trafficData); err != nil {
-		return err
+	rawStatusPoints, err := store.QueryStatusPoints(hostID, start, end, interval)
+	if err != nil {
+		return nil, nil, err
 	}
-	return nil
+	status = util.ConvertToStatusPointVO(rawStatusPoints)
+	return ping, status, nil
 }
 
 func QueryData(userID int64, start, end int64, interval string) ([]*response.HostData, error) {
@@ -297,12 +307,10 @@ func QueryData(userID int64, start, end int64, interval string) ([]*response.Hos
 
 	data := make([]*response.HostData, len(hosts))
 	for i, host := range hosts {
-		withLossPoints := (end - start) <= 24*3600*1000000000
-		rawPingPoints, err := store.QueryPingPoints(host.ID, start, end, interval, withLossPoints)
+		pingPoints, statusPoints, err := buildHostSeries(host.ID, start, end, interval)
 		if err != nil {
 			return nil, err
 		}
-		pingPoints := util.ConvertToPointVO(rawPingPoints)
 
 		recv, sent, err := store.QueryTrafficSum(host.ID, start, end)
 		if err != nil {
@@ -324,8 +332,14 @@ func QueryData(userID int64, start, end int64, interval string) ([]*response.Hos
 		if err != nil {
 			return nil, err
 		}
+		returnPing, err := store.QueryReturnPing(host.ID, start, end, interval)
+		if err != nil {
+			return nil, err
+		}
 		data[i] = &response.HostData{
 			Ping:                 pingPoints,
+			Status:               statusPoints,
+			ReturnPing:           returnPing,
 			Loss:                 lossRate,
 			Sent:                 sent,
 			Recv:                 recv,

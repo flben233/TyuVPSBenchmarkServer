@@ -2,7 +2,11 @@
   "name": "lolicon-vps",
   "type": "module",
   "private": true,
+  "engines": {
+    "node": "^22.22.3 || ^24.15.0 || >=26.0.0"
+  },
   "scripts": {
+    "test": "node --test app/utils/__tests__/inspector.test.mjs app/utils/__tests__/webssh-stream-regression.test.mjs",
     "build": "nuxt build",
     "dev": "nuxt dev --host",
     "generate": "nuxt generate",
@@ -14,12 +18,20 @@
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/addon-web-links": "^0.12.0",
     "@xterm/xterm": "^6.0.0",
-    "echarts": "^6.0.0",
-    "marked": "^18.0.0",
-    "nuxt": "^4.2.2",
-    "vue": "^3.5.26",
+    "echarts": "^6.1.0",
+    "marked": "^18.4.0",
+    "nuxt": "^4.7.1",
+    "vue": "^3.5.46",
     "vue-echarts": "^8.0.1",
     "vue-router": "^4.6.4"
+  },
+  "overrides": {
+    "@mapbox/node-pre-gyp": {
+      "tar": "^8.1.0"
+    },
+    "readdir-glob": {
+      "minimatch": "^11.0.10"
+    }
   },
   "devDependencies": {
     "@element-plus/nuxt": "^1.1.4",

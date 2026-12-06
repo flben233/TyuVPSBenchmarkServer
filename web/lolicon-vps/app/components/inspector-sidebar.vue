@@ -53,6 +53,8 @@ const props = defineProps({
     type: Array,
     default: () => [],
   },
+  monitorType: { type: String, default: "all" },
+  agentStatus: { type: String, default: "all" },
   loading: {
     type: Boolean,
     default: false,
@@ -65,6 +67,8 @@ const emit = defineEmits([
   "update:relativeRange",
   "update:interval",
   "update:selectedTags",
+  "update:monitorType",
+  "update:agentStatus",
   "apply",
   "reset",
   "preset",
@@ -210,21 +214,32 @@ const overviewItems = computed(() => [
     <el-card shadow="never" class="sidebar-card">
       <div class="section-title">
         <el-icon><Filter /></el-icon>
-        <span>标签筛选</span>
+        <span>筛选</span>
       </div>
 
-      <el-select
-        v-model="selectedTagsModel"
-        multiple
-        collapse-tags
-        collapse-tags-tooltip
-        placeholder="选择需要显示的标签"
-        class="full-width"
-      >
-        <el-option v-for="tag in tags" :key="tag" :label="tag" :value="tag" />
-      </el-select>
-
-      <div v-if="tags.length === 0" class="empty-tip">当前没有可用标签</div>
+      <el-form label-position="top">
+        <el-form-item label="标签">
+          <el-select v-model="selectedTagsModel" multiple clearable collapse-tags collapse-tags-tooltip
+            placeholder="选择需要显示的标签" no-data-text="当前没有可用标签" class="full-width">
+            <el-option v-for="tag in tags" :key="tag" :label="tag" :value="tag" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="监控类型">
+          <el-select :model-value="monitorType" class="full-width" @update:model-value="emit('update:monitorType', $event)">
+            <el-option label="全部" value="all" />
+            <el-option label="Ping" value="ping" />
+            <el-option label="TCPing" value="tcp" />
+            <el-option label="HTTPing" value="http" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="Agent 状态" class="last-filter">
+          <el-select :model-value="agentStatus" class="full-width" @update:model-value="emit('update:agentStatus', $event)">
+            <el-option label="全部" value="all" />
+            <el-option label="已连接" value="connected" />
+            <el-option label="未连接" value="disconnected" />
+          </el-select>
+        </el-form-item>
+      </el-form>
     </el-card>
   </div>
 </template>
@@ -323,10 +338,8 @@ const overviewItems = computed(() => [
   gap: 8px;
 }
 
-.empty-tip {
-  margin-top: 10px;
-  color: #909399;
-  font-size: 12px;
+.last-filter {
+  margin-bottom: 0;
 }
 
 @media screen and (max-width: 1024px) {

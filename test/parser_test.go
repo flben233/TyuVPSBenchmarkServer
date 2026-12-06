@@ -14,6 +14,9 @@ func TestMainParser(t *testing.T) {
 	}
 	html := string(data)
 	result := parser.MainParser(html)
+	if result.Title != "1元每月抽奖鸡，钨云美国纽约IPV6 LXC容器云评测" || result.Time != "2026-01-21 20:37:56" {
+		t.Errorf("unexpected report metadata: title=%q time=%q", result.Title, result.Time)
+	}
 	if len(result.SpdTest) != 3 {
 		str, _ := json.MarshalIndent(result.SpdTest, "", "  ")
 		t.Errorf("Expected Speedtest results, got: %s", str)
@@ -35,5 +38,16 @@ func TestMainParser(t *testing.T) {
 	}
 	if result.IPQuality == nil {
 		t.Errorf("Expected IPQuality result, got nil")
+	}
+}
+
+func TestMainParserWithOnlyMetadata(t *testing.T) {
+	result := parser.MainParser(`<meta name="title" content="上海 &amp; 东京"><meta name="link" content="/report/123">`)
+	if result.Title != "上海 & 东京" || result.Link != "/report/123" {
+		t.Fatalf("unexpected report metadata: title=%q link=%q", result.Title, result.Link)
+	}
+	if len(result.SpdTest) != 0 || result.ECS != nil || result.Media != nil || len(result.BestTrace) != 0 ||
+		result.Itdog != nil || result.Disk != nil || result.IPQuality != nil {
+		t.Errorf("report without benchmark sections returned benchmark data: %+v", result)
 	}
 }

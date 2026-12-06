@@ -221,12 +221,22 @@ export function normalizeHostData(item = {}) {
     recv: toNumber(item.recv),
     loss: toNumber(item.loss),
     trafficUsage: toNumber(item.traffic_usage),
+    returnPing: Array.isArray(item.return_ping) ? item.return_ping : [],
     trafficSettlementDay: toNumber(item.traffic_settlement_day, 0),
     monthlyTrafficLimit: toNumber(item.monthly_traffic_limit, 0),
     ping: Array.isArray(item.ping)
       ? item.ping.map((point) => ({
           hostId: toNumber(point.host_id),
           latency: toNumber(point.latency),
+          time: point.time,
+        }))
+      : [],
+    status: Array.isArray(item.status)
+      ? item.status.map((point) => ({
+          cpu: toNumber(point.cpu),
+          mem: toNumber(point.mem),
+          upload: toNumber(point.upload),
+          download: toNumber(point.download),
           time: point.time,
         }))
       : [],
@@ -254,6 +264,16 @@ export function normalizeVisitorHost(item = {}) {
           time: point.time,
         }))
       : [],
+    status: Array.isArray(item.status)
+      ? item.status.map((point) => ({
+          cpu: toNumber(point.cpu),
+          mem: toNumber(point.mem),
+          upload: toNumber(point.upload),
+          download: toNumber(point.download),
+          time: point.time,
+        }))
+      : [],
+    returnPing: Array.isArray(item.return_ping) ? item.return_ping : [],
   };
 }
 
@@ -266,6 +286,44 @@ export function normalizeVisitorPage(payload = {}) {
     bgUrl: payload.bg_url || "",
     hosts: hosts,
   };
+}
+
+function normalizeRouteTime(value) {
+  if (!value) {
+    return null;
+  }
+
+  const time = new Date(value).getTime();
+  return Number.isNaN(time) || time <= 0 ? null : value;
+}
+
+function normalizeRouteHops(hops) {
+  return Array.isArray(hops)
+    ? hops.map((hop = {}) => ({
+        hop: toNumber(hop.hop),
+        ip: hop.ip || "",
+        hostname: hop.hostname || "",
+        rttMs: hop.rtt_ms || "",
+        asn: hop.asn || "",
+        geo: hop.geo || "",
+        latency: toNumber(hop.latency),
+      }))
+    : [];
+}
+
+export function normalizeRouteRecords(routes) {
+  if (!Array.isArray(routes)) {
+    return [];
+  }
+
+  return routes.map((route = {}) => ({
+    isp: route.isp || "",
+    target: route.target || "",
+    routeHash: route.route_hash || "",
+    hops: normalizeRouteHops(route.hops),
+    firstTime: normalizeRouteTime(route.first_time),
+    lastTime: normalizeRouteTime(route.last_time),
+  }));
 }
 
 export function mergeHostData(hosts = [], queryData = []) {
@@ -287,6 +345,8 @@ export function mergeHostData(hosts = [], queryData = []) {
         recv: 0,
         latestPing: normalizedHost.latestPing,
         ping: [],
+        status: [],
+        returnPing: [],
       };
     }
 
@@ -297,6 +357,7 @@ export function mergeHostData(hosts = [], queryData = []) {
       recv: metrics.recv,
       latestPing: metrics.latestPing,
       ping: metrics.ping,
+      status: metrics.status,
     };
   });
 

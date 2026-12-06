@@ -75,6 +75,8 @@ const activeQueryMeta = ref({
   relativeRange: DEFAULT_RANGE_MS,
 });
 const selectedTags = ref([]);
+const selectedMonitorType = ref("all");
+const selectedAgentStatus = ref("all");
 
 const intervalOptions = INSPECTOR_INTERVAL_OPTIONS;
 const relativeRangeOptions = RELATIVE_RANGE_OPTIONS;
@@ -100,15 +102,13 @@ const availableTags = computed(() => {
   return Array.from(tags).sort((left, right) => left.localeCompare(right, "zh-CN"));
 });
 
-const filteredHosts = computed(() => {
-  if (selectedTags.value.length === 0) {
-    return hosts.value;
-  }
-
-  return hosts.value.filter((host) =>
-    selectedTags.value.some((tag) => (host.tags || []).includes(tag)),
-  );
-});
+const filteredHosts = computed(() => hosts.value.filter((host) => {
+  const hasAgent = Number(host.uptimeSeconds) > 0;
+  const matchesTags = !selectedTags.value.length || selectedTags.value.some((tag) => host.tags.includes(tag));
+  const matchesType = selectedMonitorType.value === "all" || host.monitorType === selectedMonitorType.value;
+  const matchesAgent = selectedAgentStatus.value === "all" || hasAgent === (selectedAgentStatus.value === "connected");
+  return matchesTags && matchesType && matchesAgent;
+}));
 
 const dashboardStats = computed(() => {
   const visibleHosts = filteredHosts.value;
@@ -319,6 +319,8 @@ async function resetQuery() {
   queryRange.value = [new Date(end.getTime() - DEFAULT_RANGE_MS), end];
   queryInterval.value = defaultQuery.interval;
   selectedTags.value = [];
+  selectedMonitorType.value = "all";
+  selectedAgentStatus.value = "all";
   await applyQuery();
 }
 
@@ -581,6 +583,8 @@ onUnmounted(() => {
             :interval-options="intervalOptions"
             :tags="availableTags"
             :selected-tags="selectedTags"
+            v-model:monitor-type="selectedMonitorType"
+            v-model:agent-status="selectedAgentStatus"
             :loading="loading || refreshing"
             @update:range="updateQueryRange"
             @update:range-mode="updateQueryMode"
@@ -605,6 +609,7 @@ onUnmounted(() => {
                 :key="host.id"
                 :host="host"
                 :read-only="readOnly"
+                :interval="activeQuery.interval"
                 @edit="openEditDialog"
                 @delete="handleDeleteHost"
               />

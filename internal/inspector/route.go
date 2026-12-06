@@ -23,6 +23,7 @@ func RegisterRoute(base string, r *gin.Engine) {
 		protectedAPI.POST("/hosts/update/:id", handler.UpdateHost)
 		protectedAPI.POST("/hosts/delete/:id", handler.DeleteHost)
 		protectedAPI.POST("/hosts/order", handler.UpdateHostOrder)
+		protectedAPI.GET("/hosts/routes/:id", handler.GetHostRoutes)
 
 		protectedAPI.GET("/data", handler.QueryData)
 		protectedAPI.GET("/settings", handler.GetUserSettings)
@@ -33,6 +34,8 @@ func RegisterRoute(base string, r *gin.Engine) {
 	publicAPI := r.Group(base)
 	{
 		publicAPI.POST("/data/put", handler.PutData)
+		publicAPI.POST("/data/route", handler.PutRouteData)
+		publicAPI.POST("/data/return-ping", handler.PutReturnPing)
 		publicAPI.GET("/visitor/:id", handler.GetVisitorPage)
 	}
 }

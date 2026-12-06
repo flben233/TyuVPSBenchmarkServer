@@ -2,6 +2,7 @@ import {
   getDefaultInspectorQuery,
   mergeHostData,
   normalizeInspectorSettings,
+  normalizeRouteRecords,
   normalizeVisitorPage,
 } from "~/utils/inspector";
 import {requestWithAuth} from "~/composables/useAuth.js";
@@ -157,6 +158,24 @@ export function useInspector() {
     );
   }
 
+  async function getHostRoutes(hostId) {
+    const result = await request(
+      `/inspector/hosts/routes/${hostId}`,
+      "GET",
+      "获取回程路由失败",
+    );
+
+    if (!result.success) {
+      return result;
+    }
+
+    return {
+      success: true,
+      data: normalizeRouteRecords(result.data),
+      message: "",
+    };
+  }
+
   async function getSettings() {
     const result = await request(
       "/inspector/settings",
@@ -244,6 +263,7 @@ export function useInspector() {
     updateHost,
     deleteHost,
     updateHostOrder,
+    getHostRoutes,
     getSettings,
     updateSettings,
     testNotify,

@@ -8,7 +8,9 @@ Lolicon VPS 是一个自动化的云服务器测试与监控平台，官网地�
 
 ## Lolicon Monitor 使用说明
 
-我们的监控点位于腾讯云上海服务器，使用Ping检测延迟和在线情况。
+服务端监控点在腾讯云上海，支持 Ping、TCPing 和 HTTPing，用于检测主机可用性和延迟。安装 Agent 后，还能查看 CPU、内存和上传／下载速率历史，以及从 VPS 发起的三网回程 Ping 和路由记录。逐跳路由及历史路径仅主机所有者可见。
+
+左侧「筛选」支持组合选择标签、监控类型和 Agent 状态。Agent「已连接」表示主机曾上报状态；最近一次上报时间可在主机卡片中查看。
 
 ### 1. 登录
 
@@ -26,22 +28,23 @@ Lolicon VPS 是一个自动化的云服务器测试与监控平台，官网地�
 
 ### 4.1 一键部署脚本 (推荐)
 
-该部署脚本等价于下面手工部署的方法2
+在 Linux 上，先下载脚本再交互执行；脚本会安装 Agent 并配置 systemd。
 
 ```shell
-curl -fsSL https://raw.githubusercontent.com/flben233/TyuVPSBenchmarkServer/refs/heads/master/install_agent.sh | bash -s
+curl -fsSLO https://raw.githubusercontent.com/flben233/TyuVPSBenchmarkServer/refs/heads/master/install_agent.sh
+sudo bash ./install_agent.sh
 ```
 
-如果出现 `错误: 必须填写主机 ID` 则使用下面这个，先下载再执行
+更新时重新下载最新版脚本。`update` 保留现有配置并重启服务：
 
 ```shell
-wget https://raw.githubusercontent.com/flben233/TyuVPSBenchmarkServer/refs/heads/master/install_agent.sh && chmod +x ./install_agent.sh && bash ./install_agent.sh
+sudo bash ./install_agent.sh update
 ```
 
 卸载：
 
 ```shell
-curl -fsSL https://raw.githubusercontent.com/flben233/TyuVPSBenchmarkServer/refs/heads/master/install_agent.sh | bash -s -- uninstall
+sudo bash ./install_agent.sh uninstall
 ```
 
 ### 4.2 手工部署
@@ -88,57 +91,16 @@ mkdir lolicon-monitor
 cd lolicon-monitor
 ```
 
-接下来编辑 `docker-compose.yml` 文件， 请将 `INSPECTOR_NETWORK_IFACE` 环境变量设置为上面选择的接口名称。
-
-`docker-compose.yml` 文件内容如下：
-
-```yaml
-services:
-  agent:
-    image: ghcr.io/flben233/lolicon-vps/agent:latest
-    restart: unless-stopped
-    network_mode: host
-    environment:
-      INSPECTOR_HOST_ID: "1" # 上面创建的检测主机 ID
-      INSPECTOR_SERVER_URL: "https://vps.lolicon.llc"
-      INSPECTOR_NETWORK_IFACE: "eth0"  # 上面选择的接口名称
-      HOST_PROC: /host/proc
-      HOST_SYS: /host/sys
-      HOST_ETC: /host/etc
-      TZ: "Asia/Shanghai"
-    volumes:
-      - type: bind
-        source: /proc
-        target: /host/proc
-        read_only: true
-      - type: bind
-        source: /sys
-        target: /host/sys
-        read_only: true
-      - type: bind
-        source: /etc
-        target: /host/etc
-        read_only: true
-    read_only: true
-    tmpfs:
-      - /tmp
-    cap_drop:
-      - ALL
-```
-
-编辑 `docker-compose.yml` ，把上述内容复制到文件中
+下载仓库的 [Agent Compose 模板](deploy/docker-compose.yml.agent)，将主机 ID 和网卡名替换为实际值后启动：
 
 ```shell
-vi docker-compose.yml
+curl -fsSL -o docker-compose.yml https://raw.githubusercontent.com/flben233/TyuVPSBenchmarkServer/refs/heads/master/deploy/docker-compose.yml.agent
+export INSPECTOR_HOST_ID=替换为实际主机ID
+export INSPECTOR_NETWORK_IFACE=eth0
+docker compose up -d
 ```
 
-按 `i` 进入编辑模式，粘贴内容后按 `Esc` 退出编辑模式，输入 `:wq` 保存并退出。
-
-然后启动 Agent，2分钟左右就可以在网页上看到Agent上报的信息：
-
-```shell
-docker-compose up -d
-```
+新版模板保留 `cap_drop: [ALL]` 并添加 `cap_add: [NET_RAW]`，以便 Agent 发起 ICMP 探测。已有旧模板的部署需更新 Compose 配置，再用原部署参数重建 Agent 容器；只更新镜像不会改变运行中的容器权限。
 
 #### 4.2 直接运行
 
@@ -150,7 +112,7 @@ docker-compose up -d
 
 ```shell
 
-INSPECTOR_HOST_ID=刚才的主机ID INSPECTOR_SERVER_URL=https://vps.lolicon.llc INSPECTOR_NETWORK_IFACE=上面选择的接口名称 lolicon-monitor-agent-linux-amd64
+INSPECTOR_HOST_ID=刚才的主机ID INSPECTOR_SERVER_URL=https://vps.lolicon.llc INSPECTOR_NETWORK_IFACE=上面选择的接口名称 ./lolicon-monitor-agent-linux-amd64
 ```
 
 也可以使用systemd进行管理，我们直接编辑 `/etc/systemd/system/lolicon-monitor-agent.service` 文件：
@@ -189,6 +151,20 @@ systemctl daemon-reload
 systemctl start lolicon-monitor-agent
 systemctl enable lolicon-monitor-agent
 ```
+
+### 4.3 三网回程配置
+
+Agent 启动后开始上报资源状态并做首轮回程 Ping。默认每 5 分钟探测一次 Ping，首次路由约在启动 5 分钟后采集，之后默认每 24 小时采集一次。
+
+| 配置项 | 默认值 |
+| --- | --- |
+| `INSPECTOR_ROUTE_TELECOM` | `202.96.209.133`（上海电信） |
+| `INSPECTOR_ROUTE_UNICOM` | `123.123.123.123`（北京联通） |
+| `INSPECTOR_ROUTE_MOBILE` | `211.138.30.66`（北京移动） |
+| `INSPECTOR_RETURN_PING_INTERVAL` | `5m`（最小 `1m`） |
+| `INSPECTOR_ROUTE_INTERVAL` | `24h` |
+
+每家运营商的目标 IP 同时用于回程 Ping 和路由。手工运行需具备 raw ICMP 权限（Linux 下为 root 或 `CAP_NET_RAW`）。路由还需要支持 `--traceroute --raw` 的 NextTrace：一键脚本将 `nexttrace-tiny` 安装到 `/usr/local/libexec/inspector/nexttrace`，Docker 镜像内已提供。手工部署可以将其放到默认路径，或通过 `INSPECTOR_NEXTTRACE_PATH` 指定绝对路径。没有 NextTrace 时，Agent 仍可上报资源和回程 Ping。
 
 ## 5. 注意事项
 

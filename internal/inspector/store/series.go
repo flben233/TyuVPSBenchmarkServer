@@ -16,7 +16,6 @@ import (
 	"regexp"
 	"sort"
 	"strconv"
-	"strings"
 	"time"
 )
 
@@ -33,6 +32,7 @@ var validIntervalRegex = regexp.MustCompile(`^[1-9]\d*[smhd]$`)
 const (
 	TrafficMeasurement  = "traffic"
 	PingMeasurement     = "ping"
+	StatusMeasurement   = "status"
 	PointsLimit         = 288
 	RetentionDays       = 90
 	CleanupScanInterval = 12 * time.Hour
@@ -86,6 +86,22 @@ func SavePingPoints(points []model.PingPoint) error {
 		if err != nil {
 			return err
 		}
+	}
+	return sender.Flush(context.Background())
+}
+
+func SaveStatusPoint(point model.StatusPoint) error {
+	sender := senderPool.Get()
+	defer senderPool.Put(sender)
+	err := sender.Table(StatusMeasurement).
+		Symbol("host_id", strconv.FormatInt(point.HostID, 10)).
+		Float64Column("cpu", point.Cpu).
+		Float64Column("mem", point.Mem).
+		Float64Column("upload", point.Upload).
+		Float64Column("download", point.Download).
+		At(context.Background(), point.Time)
+	if err != nil {
+		return err
 	}
 	return sender.Flush(context.Background())
 }
@@ -311,6 +327,47 @@ func queryLatencyPoints(hostID int64, start, end int64, interval string) ([]mode
 	return points, nil
 }
 
+func QueryStatusPoints(hostID int64, start, end int64, interval string) ([]model.StatusPoint, error) {
+	match := validIntervalRegex.Match([]byte(interval))
+	if !match {
+		return nil, fmt.Errorf("invalid interval format: %s", interval)
+	}
+	query := fmt.Sprintf(
+		"SELECT ts, AVG(cpu) AS cpu, AVG(mem) AS mem, AVG(upload) AS upload, AVG(download) AS download FROM %s WHERE host_id = $1 AND ts >= $2 AND ts <= $3 SAMPLE BY %s ALIGN TO CALENDAR LIMIT %d",
+		StatusMeasurement,
+		interval,
+		PointsLimit,
+	)
+	rows, err := pgConn.Query(context.Background(), query, strconv.FormatInt(hostID, 10), time.Unix(0, start).UTC(), time.Unix(0, end).UTC())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	points := make([]model.StatusPoint, 0)
+	for rows.Next() {
+		var ts time.Time
+		var cpu, mem, upload, download sql.NullFloat64
+		if err := rows.Scan(&ts, &cpu, &mem, &upload, &download); err != nil {
+			return nil, err
+		}
+		if !cpu.Valid || !mem.Valid || !upload.Valid || !download.Valid {
+			continue
+		}
+		points = append(points, model.StatusPoint{
+			HostID:   hostID,
+			Cpu:      cpu.Float64,
+			Mem:      mem.Float64,
+			Upload:   upload.Float64,
+			Download: download.Float64,
+			Time:     ts,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return points, nil
+}
+
 func ensureTables() error {
 	if _, err := pgConn.Exec(context.Background(), fmt.Sprintf(
 		"CREATE TABLE IF NOT EXISTS %s (host_id SYMBOL, recv DOUBLE, sent DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL",
@@ -324,7 +381,16 @@ func ensureTables() error {
 	)); err != nil {
 		return err
 	}
-	return nil
+	if _, err := pgConn.Exec(context.Background(), fmt.Sprintf(
+		"CREATE TABLE IF NOT EXISTS %s (host_id SYMBOL, cpu DOUBLE, mem DOUBLE, upload DOUBLE, download DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL",
+		StatusMeasurement,
+	)); err != nil {
+		return err
+	}
+	_, err := pgConn.Exec(context.Background(), fmt.Sprintf(
+		`CREATE TABLE IF NOT EXISTS %s (host_id SYMBOL, isp SYMBOL, target SYMBOL, sent LONG, received LONG, rtt_total DOUBLE, ts TIMESTAMP)
+		TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts, host_id, isp, target)`, returnPingMeasurement))
+	return err
 }
 
 func buildQuestDB() (*util.QDBPool, *pgxpool.Pool, error) {
@@ -361,11 +427,12 @@ func retentionCleaner() {
 	queries := []string{
 		fmt.Sprintf("ALTER TABLE %s DROP PARTITION WHERE ts < '%s'", TrafficMeasurement, retentionDate),
 		fmt.Sprintf("ALTER TABLE %s DROP PARTITION WHERE ts < '%s'", PingMeasurement, retentionDate),
+		fmt.Sprintf("ALTER TABLE %s DROP PARTITION WHERE ts < '%s'", StatusMeasurement, retentionDate),
+		fmt.Sprintf("ALTER TABLE %s DROP PARTITION WHERE ts < '%s'", returnPingMeasurement, retentionDate),
 	}
-	_, err := pgConn.Exec(context.Background(), strings.Join(queries, "; "))
-	if err != nil {
-		log.Printf("Failed to clean expired data: %v", err)
-	} else {
-		log.Printf("Data before %s was cleaned successfully.", retentionDate)
+	for _, query := range queries {
+		if _, err := pgConn.Exec(context.Background(), query); err != nil {
+			log.Printf("Failed to clean expired inspector data (%s): %v", query, err)
+		}
 	}
 }

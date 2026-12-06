@@ -18,6 +18,7 @@ const props = defineProps({
     type: Boolean,
     default: false,
   },
+  interval: { type: String, required: true },
 });
 
 const emit = defineEmits(["edit", "delete"]);
@@ -25,12 +26,21 @@ const emit = defineEmits(["edit", "delete"]);
 const expanded = ref(false);
 const showId = ref(false)
 const showIp = ref(false)
+const activeTab = ref("overview");
+const activeCharts = reactive({ cpu: true, mem: true, net: true });
 const monitorTypeLabelMap = {
   ping: "Ping",
   tcp: "TCPing",
   http: "HTTPing",
 };
 const isAgentActive = computed(() => Number(props.host.uptimeSeconds) > 0);
+const hasResourceHistory = computed(() => isAgentActive.value || props.host.status?.length > 0);
+const hasReturnMonitoring = computed(() => isAgentActive.value || props.host.returnPing?.length > 0);
+const tabs = computed(() => [
+  { value: "overview", label: "概览" },
+  ...(hasResourceHistory.value ? [{ value: "resources", label: "资源趋势" }] : []),
+  ...(hasReturnMonitoring.value ? [{ value: "return", label: "三网回程" }] : []),
+]);
 const isOnline = computed(() => props.host.latestPing > 0);
 const latestPingText = computed(() => getLatestPingValue(props.host.ping, props.host.latestPing));
 const monitorTypeLabel = computed(() => monitorTypeLabelMap[props.host.monitorType] || "Ping");
@@ -45,14 +55,74 @@ const compactMetrics = computed(() => {
 
   return [
     { label: "延迟", value: latestPingText.value },
-    { label: "CPU", value: formatPercent(props.host.cpuUsagePercent) },
-    { label: "内存", value: formatPercent(props.host.memoryUsagePercent) },
+    { label: "CPU", value: formatPercent(props.host.cpuUsagePercent), metric: "cpu", toggleable: true },
+    { label: "内存", value: formatPercent(props.host.memoryUsagePercent), metric: "mem", toggleable: true },
     {
       label: "网速",
       value: `↑ ${formatNetworkSpeed(props.host.uploadMbps)} / ↓ ${formatNetworkSpeed(props.host.downloadMbps)}`,
+      metric: "net",
+      toggleable: true,
     },
   ];
 });
+
+const statusPanelTitles = {
+  cpu: "CPU 使用率趋势",
+  mem: "内存使用率趋势",
+  net: "网速趋势",
+};
+const activeStatusMetrics = computed(() => {
+  return ["cpu", "mem", "net"].filter((metric) => activeCharts[metric]);
+});
+
+function onMetricChipClick(item, event) {
+  if (!item.toggleable) {
+    return;
+  }
+
+  event.stopPropagation();
+  if (!expanded.value || activeTab.value !== "resources") {
+    for (const metric of Object.keys(activeCharts)) {
+      activeCharts[metric] = metric === item.metric;
+    }
+    expanded.value = true;
+    activeTab.value = "resources";
+    return;
+  }
+
+  activeCharts[item.metric] = !activeCharts[item.metric];
+}
+
+const { getHostRoutes } = useInspector();
+const hostRoutes = ref([]);
+const routesLoading = ref(false);
+const routesError = ref("");
+watch(tabs, (options) => {
+  if (!options.some((option) => option.value === activeTab.value)) {
+    activeTab.value = "overview";
+  }
+});
+
+watch([expanded, activeTab], ([open, tab]) => {
+  if (open && tab === "return" && !props.readOnly) fetchHostRoutes();
+});
+
+async function fetchHostRoutes() {
+  if (!props.host.id || routesLoading.value) {
+    return;
+  }
+
+  routesLoading.value = true;
+  const result = await getHostRoutes(props.host.id);
+  routesLoading.value = false;
+
+  if (result.success) {
+    hostRoutes.value = result.data || [];
+    routesError.value = "";
+  } else {
+    routesError.value = result.message || "获取回程路由失败";
+  }
+}
 
 const detailItems = computed(() => {
   let items = [];
@@ -100,14 +170,22 @@ const detailItems = computed(() => {
         <span class="status-dot" :class="{ online: isOnline }"></span>
         <div class="host-text">
           <div class="host-name">{{ host.name }}</div>
-          <div class="host-subtitle">
-            {{ isAgentActive ? `Agent 已连接 · ${monitorTypeLabel}` : `独立监控 · ${monitorTypeLabel}` }}
-          </div>
         </div>
       </div>
 
       <div class="compact-metrics">
-        <div v-for="item in compactMetrics" :key="item.label" class="metric-chip">
+        <div
+          v-for="item in compactMetrics"
+          :key="item.label"
+          class="metric-chip"
+          :class="{ toggleable: item.toggleable, active: expanded && activeTab === 'resources' && activeCharts[item.metric] }"
+          :role="item.toggleable ? 'button' : undefined"
+          :tabindex="item.toggleable ? 0 : undefined"
+          :aria-pressed="item.toggleable ? expanded && activeTab === 'resources' && activeCharts[item.metric] : undefined"
+          @click="onMetricChipClick(item, $event)"
+          @keydown.enter="onMetricChipClick(item, $event)"
+          @keydown.space.prevent="onMetricChipClick(item, $event)"
+        >
           <span class="metric-label">{{ item.label }}</span>
           <span class="metric-value">{{ item.value }}</span>
         </div>
@@ -140,38 +218,59 @@ const detailItems = computed(() => {
           </div>
         </div>
 
-        <div class="detail-grid" :class="{ single: !isAgentActive }">
+        <el-segmented v-if="tabs.length > 1" v-model="activeTab" :options="tabs" class="detail-switcher" aria-label="主机详情" />
+        <template v-if="activeTab === 'overview'">
+          <div class="detail-grid" :class="{ single: !isAgentActive }">
+            <div class="detail-panel">
+              <div class="panel-title">基础信息</div>
+              <div v-for="item in detailItems" :key="item.label" class="detail-item" @mouseenter="item.onHover" @mouseleave="item.onLeave">
+                <span class="detail-label">{{ item.label }}</span>
+                <span class="detail-value">{{ item.value }}</span>
+              </div>
+            </div>
+
+            <div class="detail-panel" v-if="isAgentActive">
+              <div class="panel-title">资源状态</div>
+              <div class="progress-title">CPU 使用率</div>
+              <el-progress :stroke-width="18" :text-inside="true" :percentage="Number(host.cpuUsagePercent.toFixed(1))" />
+              <div class="spacer"></div>
+              <div class="progress-title">
+                内存使用率 {{ `(${formatBytes(host.memoryUsedBytes)} / ${formatBytes(host.memoryTotalBytes)})` }}
+              </div>
+              <el-progress :stroke-width="18" :text-inside="true" :percentage="Number(host.memoryUsagePercent.toFixed(1))" />
+              <div class="spacer"></div>
+              <div class="traffic-values">
+                <span>上传 {{ host.uploadMbps.toFixed(2) }} Mbps</span>
+                <span>下载 {{ host.downloadMbps.toFixed(2) }} Mbps</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="chart-grid" :class="{ single: !isAgentActive }">
+            <InspectorTrafficChart v-if="isAgentActive" :sent="host.sent" :recv="host.recv" />
+            <div class="detail-panel ping-panel">
+              <div class="panel-title">{{ monitorTypeLabel }} 趋势</div>
+              <InspectorPingChart :points="host.ping" />
+            </div>
+          </div>
+        </template>
+
+        <template v-else-if="activeTab === 'resources'">
+          <div v-if="activeStatusMetrics.length" class="detail-grid">
+            <div v-for="metric in activeStatusMetrics" :key="metric" class="detail-panel status-panel" :class="{ wide: metric === 'net' }">
+              <div class="panel-title">{{ statusPanelTitles[metric] }}</div>
+              <InspectorStatusChart :points="host.status" :metric="metric" />
+            </div>
+          </div>
+          <el-empty v-else description="选择 CPU、内存或网速，查看历史趋势" />
+        </template>
+
+        <div v-else class="return-panels">
           <div class="detail-panel">
-            <div class="panel-title">基础信息</div>
-            <div v-for="item in detailItems" :key="item.label" class="detail-item" @mouseenter="item.onHover" @mouseleave="item.onLeave">
-              <span class="detail-label">{{ item.label }}</span>
-              <span class="detail-value">{{ item.value }}</span>
-            </div>
+            <InspectorReturnPingChart :points="host.returnPing" :interval="interval" :read-only="readOnly" />
           </div>
-
-          <div class="detail-panel" v-if="isAgentActive">
-            <div class="panel-title">资源状态</div>
-            <div class="progress-title">CPU 使用率</div>
-            <el-progress :stroke-width="18" :text-inside="true" :percentage="Number(host.cpuUsagePercent.toFixed(1))" />
-            <div class="spacer"></div>
-            <div class="progress-title">
-              内存使用率 {{ `(${formatBytes(host.memoryUsedBytes)} / ${formatBytes(host.memoryTotalBytes)})` }}
-            </div>
-            <el-progress :stroke-width="18" :text-inside="true" :percentage="Number(host.memoryUsagePercent.toFixed(1))" />
-            <div class="spacer"></div>
-            <div class="traffic-values">
-              <span>上传 {{ host.uploadMbps.toFixed(2) }} Mbps</span>
-              <span>下载 {{ host.downloadMbps.toFixed(2) }} Mbps</span>
-            </div>
-          </div>
-        </div>
-
-        <div class="chart-grid" :class="{ single: !isAgentActive }">
-          <InspectorTrafficChart v-if="isAgentActive" :sent="host.sent" :recv="host.recv" />
-          <div class="detail-panel ping-panel">
-            <div class="panel-title">{{ monitorTypeLabel }} 趋势</div>
-            <InspectorPingChart :points="host.ping" />
-          </div>
+          <InspectorRoutePanel v-if="!readOnly" class="detail-panel" :routes="hostRoutes" :loading="routesLoading"
+            :error="routesError" @retry="fetchHostRoutes" />
         </div>
       </div>
     </transition>
@@ -229,15 +328,6 @@ const detailItems = computed(() => {
   text-overflow: ellipsis;
 }
 
-.host-subtitle {
-  margin-top: 4px;
-  color: #909399;
-  font-size: 12px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
 .compact-metrics {
   display: flex;
   flex: 999 1 0;
@@ -259,6 +349,16 @@ const detailItems = computed(() => {
   flex: 1 1 96px;
   flex-direction: column;
   gap: 4px;
+}
+
+.metric-chip.toggleable {
+  cursor: pointer;
+  transition: border-color 0.2s ease, background 0.2s ease;
+}
+
+.metric-chip.active {
+  border-color: #39c5bb;
+  background: rgba(57, 197, 187, 0.08);
 }
 
 .metric-label,
@@ -325,6 +425,14 @@ const detailItems = computed(() => {
   margin-top: 12px;
 }
 
+.detail-switcher {
+  --el-border-radius-base: 6px;
+  margin-bottom: 12px;
+}
+
+.return-panels { display: grid; gap: 12px; }
+.status-panel.wide { grid-column: 1 / -1; }
+
 .detail-panel {
   background: rgba(255, 255, 255, 0.75);
   border: var(--border);
@@ -372,6 +480,11 @@ const detailItems = computed(() => {
 
 .ping-panel :deep(.chart-wrapper),
 .ping-panel :deep(.chart) {
+  height: 180px;
+}
+
+.status-panel :deep(.chart-wrapper),
+.status-panel :deep(.chart) {
   height: 180px;
 }
 

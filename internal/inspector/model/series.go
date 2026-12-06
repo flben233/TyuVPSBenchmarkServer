@@ -15,3 +15,13 @@ type PingPoint struct {
 	Latency float32   `json:"latency"` // 单位ms，为0表示丢包
 	Time    time.Time `json:"time"`    // 纳秒
 }
+
+// StatusPoint 探针状态记录，包含CPU/内存使用率与网速，随agent状态上报一同写入
+type StatusPoint struct {
+	HostID   int64     `json:"host_id"`
+	Cpu      float64   `json:"cpu"`      // 单位%
+	Mem      float64   `json:"mem"`      // 单位%
+	Upload   float64   `json:"upload"`   // 单位Mbps
+	Download float64   `json:"download"` // 单位Mbps
+	Time     time.Time `json:"time"`     // 纳秒
+}
