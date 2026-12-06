@@ -10,14 +10,15 @@ import (
 	"net/netip"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
 const (
 	// 回程路由三网探测目标默认值
-	defaultRouteTelecomTarget = "219.141.136.10"
-	defaultRouteUnicomTarget  = "202.106.0.20"
-	defaultRouteMobileTarget  = "221.130.33.52"
+	defaultRouteTelecomTarget = "202.96.209.133"
+	defaultRouteUnicomTarget  = "123.123.123.123"
+	defaultRouteMobileTarget  = "211.138.30.66"
 	defaultNexttracePath      = "/usr/local/libexec/inspector/nexttrace"
 	// 首次运行延迟5分钟避免启动时突发（探测间隔默认值见util.DefaultAgentRouteInterval）
 	routeFirstDelay = 5 * time.Minute
@@ -94,9 +95,20 @@ func collectRoutesOnce(hostID int64, serverURL string, targets []returnTarget) {
 func runNexttrace(path, target string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), routeTraceTimeout)
 	defer cancel()
-	output, err := exec.CommandContext(ctx, path, "--raw", target).Output()
-	if err != nil {
-		return "", fmt.Errorf("nexttrace --raw %s: %w", target, err)
+	output, err := exec.CommandContext(ctx, path, "--traceroute", "--raw", target).Output()
+	if err == nil {
+		return string(output), nil
 	}
-	return string(output), nil
+
+	var detail string
+	if failure, ok := err.(*exec.ExitError); ok {
+		detail = strings.Join(strings.Fields(string(failure.Stderr)), " ")
+		if len(detail) > 512 {
+			detail = detail[:512] + "…"
+		}
+	}
+	if ctx.Err() == context.DeadlineExceeded {
+		return "", fmt.Errorf("nexttrace timed out after %s (stderr=%q): %w", routeTraceTimeout, detail, ctx.Err())
+	}
+	return "", fmt.Errorf("nexttrace failed (stderr=%q): %w", detail, err)
 }

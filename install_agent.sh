@@ -86,12 +86,12 @@ verify_nexttrace() {
 install_nexttrace() {
     local checksum
     case "$OS-$BINARY_ARCH" in
-      linux-amd64) checksum="454170123e90194cc29c2cc0bf98956a8b91544e1cf529a9622680744ea9f01a" ;;
-      linux-arm64) checksum="63f3b3b7621503955a38c226ff1607f246eb95852d19b5b8f6ac19d1d7fa22c3" ;;
-      linux-loong64) checksum="a2f3b1366b843f5065e0a7c5ef2366e4be353ca6ae7ff8a015dfca8cb048e118" ;;
-      linux-mips64le) checksum="2cf4845c01996c350ea3db0643461eeb0e74ae36c0343846e55a3418aeca1a77" ;;
-      darwin-amd64) checksum="a896892105199b07b6180472ce8087e1000b389aff5582479768409c9b0ca80e" ;;
-      darwin-arm64) checksum="06c118104f61d6c057cfefe642dd955958ecc15432daeffaccd765c66db02743" ;;
+      linux-amd64) checksum="9f219ba91318a3e1534bd28c661ef8019da42825ed48257035c508962d007271" ;;
+      linux-arm64) checksum="aeab456e2f8aebd62cd1dd2d6458d2ec57b38f5d707e196bab41f999ff898810" ;;
+      linux-loong64) checksum="8e55ed498e4d201a1219bf7e2e88c8585ef1aad30f14834caf50ffcb340daf11" ;;
+      linux-mips64le) checksum="5be1f7d8d6417f9bcce822544728d61ce89b39de86c53d9edcb29213c526e035" ;;
+      darwin-amd64) checksum="d0e0cd7ed1ed4728968a2097f88d4650212eaf1c6687d1bf61311e7e5adb90db" ;;
+      darwin-arm64) checksum="6e441056b9709b7b6862be82d946545a78784dd481a6fc18f738efc03fda93c3" ;;
       *)
         echo "警告: $OS-$BINARY_ARCH 暂无 NextTrace 预编译产物，跳过安装。"
         return 0
@@ -105,7 +105,7 @@ install_nexttrace() {
         return 0
     fi
 
-    local nexttrace_url="https://github.com/nxtrace/NTrace-core/releases/download/$NEXTTRACE_VERSION/ntr_${OS}_${BINARY_ARCH}"
+    local nexttrace_url="https://github.com/nxtrace/NTrace-core/releases/download/$NEXTTRACE_VERSION/nexttrace-tiny_${OS}_${BINARY_ARCH}"
     local nexttrace_tmp
     if ! nexttrace_tmp=$(mktemp "$NEXTTRACE_DIR/.nexttrace.XXXXXX"); then
         echo "警告: 无法创建 NextTrace 临时文件，跳过安装。"
