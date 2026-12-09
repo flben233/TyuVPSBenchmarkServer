@@ -6,6 +6,7 @@ import (
 	"VPSBenchmarkBackend/internal/cache"
 	"VPSBenchmarkBackend/internal/common"
 	"VPSBenchmarkBackend/internal/config"
+	_ "VPSBenchmarkBackend/internal/deals"
 	_ "VPSBenchmarkBackend/internal/inspector"
 	_ "VPSBenchmarkBackend/internal/lookingglass"
 	_ "VPSBenchmarkBackend/internal/monitor"

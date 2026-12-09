@@ -72,7 +72,7 @@ class FreeAPIPool:
         config_path = os.getenv("APIS_CONFIG_PATH", "apis.json")
         path = Path(config_path)
         if not path.is_absolute():
-            path = Path(__file__).resolve().parent / path
+            path = Path(__file__).resolve().parent.parent / path
 
         if not path.exists():
             logger.warning("API config file not found at %s – free API pool is empty", path)

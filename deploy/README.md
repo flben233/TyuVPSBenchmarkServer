@@ -47,6 +47,10 @@ NextTrace 随 Agent 安装到 `/usr/local/libexec/inspector/nexttrace`，容器�
 
 `images.env` 也提供 `EXPORTER_IMAGE`。测试由 exporter 发起的可用性 Ping 或工具页路由追踪时，可启动 exporter 并在它的 `config.json` 中设置可访问的测试 `rabbitMqUrl`。任务通过 RabbitMQ 下发，后端的 `exporterUrl` 留空即可。正式 `install_agent.sh` 继续指向正式域名和正式 GitHub Release。
 
+## VPS 优惠
+
+在开发或生产部署的 `.env` 中给 Deals 配置独立的模型和内部凭据。变量、来源清单和 AFF 规则见 [Deals 部署配置](../docs/deals/spec.md#部署配置)。
+
 ## 正式切换和发布
 
 1. **首次合并前**，保留生产现有的 Compose 项目名、Watchtower、代理路由、配置和数据挂载。将 `NUXT_PUBLIC_GITHUB_CLIENT_ID` 设置为生产 `config.json` 里的 `clientId`，重建前端容器以应用该变量。检查各服务实际跟踪的 `:latest` 镜像地址；本流程将 Souin 发布到 `ghcr.io/flben233/lolicon-vps/souin`。

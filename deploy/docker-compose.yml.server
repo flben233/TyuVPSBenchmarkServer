@@ -18,6 +18,10 @@ services:
       - GIN_MODE=release
       - TZ=Asia/Shanghai
       - SERVER_STATUS_IFACE=eth0
+      - DEALS_ENABLED=${DEALS_ENABLED:-0}
+      - DEALS_SOURCES_PATH=${DEALS_SOURCES_PATH:-}
+      - DEALS_LLM_URL=${DEALS_LLM_URL:-http://llm:18000}
+      - DEALS_INTERNAL_TOKEN=${DEALS_INTERNAL_TOKEN:-}
       - QUESTDB_HOST=
       - QUESTDB_HTTP_PORT=
       - QUESTDB_PG_PORT=
@@ -89,6 +93,10 @@ services:
       - REDIS_PASS=
       - FREE_API_DAILY_LIMIT=20
       - APIS_CONFIG_PATH=apis.json
+      - DEALS_LLM_BASE_URL=${DEALS_LLM_BASE_URL:-}
+      - DEALS_LLM_API_KEY=${DEALS_LLM_API_KEY:-}
+      - DEALS_LLM_MODEL=${DEALS_LLM_MODEL:-}
+      - DEALS_INTERNAL_TOKEN=${DEALS_INTERNAL_TOKEN:-}
       - TZ=Asia/Shanghai
     depends_on:
       - redis

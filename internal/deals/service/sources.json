@@ -1,0 +1,23 @@
+{
+  "merchants": [
+    {"id":"racknerd","name":"RackNerd","hosts":["racknerd.com","www.racknerd.com","blog.racknerd.com","my.racknerd.com"],"forum_accounts":{"let":["RackNerd"]}},
+    {"id":"greencloud","name":"GreenCloud","hosts":["greencloudvps.com","www.greencloudvps.com"],"aliases":["GreenCloudVPS","绿云"],"forum_accounts":{"let":["GreenCloudVPS"]}},
+    {"id":"cloudcone","name":"CloudCone","hosts":["cloudcone.com","www.cloudcone.com","app.cloudcone.com","hello.cloudcone.com"],"forum_accounts":{"let":["CloudCone"]}},
+    {"id":"buyvm","name":"BuyVM","hosts":["buyvm.net","www.buyvm.net","my.frantech.ca"],"aliases":["Frantech"]},
+    {"id":"dmit","name":"DMIT","hosts":["dmit.io","www.dmit.io","dmit.news"],"aliases":["DMIT.IO","大妈"]},
+    {"id":"virmach","name":"VirMach","hosts":["virmach.com","www.virmach.com","billing.virmach.com"]}
+  ],
+  "sources": [
+    {"id":"nodeseek","name":"NodeSeek","kind":"rss","url":"https://rss.nodeseek.com/","forum":"nodeseek","hosts":["www.nodeseek.com"],"categories":["promotion","daily"],"content_selector":".post-content, .post-body","interval":"3m"},
+    {"id":"let-offers","name":"LowEndTalk","kind":"rss","url":"https://lowendtalk.com/categories/offers/feed.rss","forum":"let","content_selector":".ItemDiscussion .Message"},
+    {"id":"let-community","name":"LowEndTalk","kind":"rss","url":"https://lowendtalk.com/discussions/feed.rss","forum":"let","content_selector":".ItemDiscussion .Message"},
+    {"id":"racknerd-sale","name":"RackNerd","kind":"page","url":"https://www.racknerd.com/specials/","merchant":"racknerd","content_selector":"#plans"},
+    {"id":"greencloud-sale","name":"GreenCloud","kind":"page","url":"https://greencloudvps.com/billing/store/budget-kvm-sale","merchant":"greencloud","content_selector":"#products","item_selector":".product"},
+    {"id":"cloudcone-vps","name":"CloudCone","kind":"page","url":"https://cloudcone.com/vps/","merchant":"cloudcone"},
+    {"id":"buyvm-vps","name":"BuyVM","kind":"page","url":"https://buyvm.net/kvm-dedicated-server-slices/","merchant":"buyvm"},
+    {"id":"dmit-news","name":"DMIT","kind":"page","url":"https://dmit.news/","merchant":"dmit"},
+    {"id":"virmach-sale","name":"VirMach","kind":"page","url":"https://virmach.com/special-offers/","merchant":"virmach","content_selector":"[data-elementor-type=\"wp-page\"]"},
+    {"id":"racknerd-tg","name":"RackNerd Telegram","kind":"telegram","url":"https://t.me/s/racknerd_promo","merchant":"racknerd"},
+    {"id":"dmit-tg","name":"DMIT Telegram","kind":"telegram","url":"https://t.me/s/DMIT_INC","merchant":"dmit"}
+  ]
+}

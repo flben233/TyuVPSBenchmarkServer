@@ -1,6 +1,6 @@
 import pytest
 
-from command_checker import CommandChecker, DEFAULT_ALLOWED_COMMANDS
+from webssh.command_checker import CommandChecker, DEFAULT_ALLOWED_COMMANDS
 
 
 # ===================================================================

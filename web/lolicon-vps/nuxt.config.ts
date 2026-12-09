@@ -54,6 +54,7 @@ export default defineNuxtConfig({
     "/center": { ssr: false },
     "/index": { cache: false },
     "/looking-glass": { cache: false },
+    "/deals": { cache: false },
     "/monitor": { ssr: false },
     "/search": { prerender: true },
     "/webssh": { ssr: false },

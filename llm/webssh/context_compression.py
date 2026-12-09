@@ -4,7 +4,7 @@ from typing import Any
 
 from langchain_core.messages import BaseMessage
 
-from thinking_parser import split_thinking_content
+from .thinking_parser import split_thinking_content
 
 MAX_SUMMARY_INPUT_CHARS = 12000
 SUMMARY_PREFIX = (

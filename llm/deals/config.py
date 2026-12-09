@@ -1,0 +1,26 @@
+import os
+from dataclasses import dataclass, field
+from urllib.parse import urlparse
+
+from fastapi import HTTPException
+
+
+@dataclass(frozen=True)
+class ModelSettings:
+    base_url: str
+    model: str
+    api_key: str = field(repr=False)
+
+    @classmethod
+    def from_env(cls) -> "ModelSettings":
+        base_url = os.getenv("DEALS_LLM_BASE_URL", "").strip()
+        api_key = os.getenv("DEALS_LLM_API_KEY", "").strip()
+        model = os.getenv("DEALS_LLM_MODEL", "").strip()
+        try:
+            url = urlparse(base_url)
+            valid_url = url.scheme in ("http", "https") and bool(url.hostname) and not url.username
+        except ValueError:
+            valid_url = False
+        if not api_key or not model or not valid_url:
+            raise HTTPException(status_code=503, detail="Deals model is not configured")
+        return cls(base_url=base_url, model=model, api_key=api_key)

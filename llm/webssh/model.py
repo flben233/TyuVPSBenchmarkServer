@@ -5,7 +5,7 @@ from typing import Any
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
-from graph import AgentState
+from .state import AgentState
 
 
 class LLMAPIConfig(BaseModel):
