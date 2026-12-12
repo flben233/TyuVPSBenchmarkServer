@@ -100,6 +100,8 @@ Agent 负责识别购买链接，并参考商家后台示例为新格式提出�
 
 首次回看 7 天；按邮箱、目录、UIDVALIDITY 和 UID 断点续收。使用只读模式与 BODY.PEEK，不更改已读状态。信件在本地解析，模型接收筛选后的内容和图片；建议指定仅存放商家营销邮件的目录。发件认证不通过或无法识别的邮件跳过。邮件来源不提供邮箱原文链接。
 
+网关等待非流式响应超时时，可在部署 `.env` 设置 `DEALS_LLM_STREAM=1` 并重建 `llm`。仅改变 Deals 与模型之间的通信方式，需网关支持 OpenAI SSE 和 `stream_options.include_usage`；默认关闭。同步接口仍在收到完整结果并校验后才返回 JSON。
+
 ### Deep Agent 灰度配置
 
 1. 保持 `DEALS_LLM_BASE_URL`、`DEALS_LLM_API_KEY`、`DEALS_LLM_MODEL` 使用同一私有模型。Compose 读取部署目录 `.env`，`DEALS_INTERNAL_TOKEN` 供 Go 和 Python 内网通信。

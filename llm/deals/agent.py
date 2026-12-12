@@ -108,7 +108,7 @@ def initial(batch):
 async def execute(batch, run):
     settings = ModelSettings.from_env()
     model = ChatOpenAI(base_url=settings.base_url, api_key=settings.api_key, model=settings.model,
-                       timeout=150, max_retries=0, stream_usage=True)
+                       timeout=150, max_retries=0, streaming=settings.stream, stream_usage=True)
     tools = build_tools(batch, run)
     async with AsyncSqliteSaver.from_conn_string(str(run.checkpoint)) as saver:
         agent = create_deep_agent(

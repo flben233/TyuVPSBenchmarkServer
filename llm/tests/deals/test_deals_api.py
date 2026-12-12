@@ -9,6 +9,41 @@ from deals import router as deals_routes
 from deals.schemas import ExtractionRequest
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("finished", [True, False])
+async def test_gateway_stream_keeps_usage_and_rejects_truncated_output(monkeypatch, finished):
+    monkeypatch.setenv("DEALS_INTERNAL_TOKEN", "test-internal")
+    monkeypatch.setenv("DEALS_LLM_BASE_URL", "https://private-model.test/v1")
+    monkeypatch.setenv("DEALS_LLM_API_KEY", "test-key")
+    monkeypatch.setenv("DEALS_LLM_MODEL", "test-model")
+    monkeypatch.setenv("DEALS_LLM_STREAM", "1")
+
+    def gateway(request):
+        body = json.loads(request.content)
+        if not body.get("stream"):
+            return httpx.Response(504, json={"error": {"message": "gateway timeout"}})
+        assert body["stream_options"]["include_usage"]
+        chunks = []
+        for piece in ['```json\n{"off', 'ers": []}\n```']:
+            chunks.append({"choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": None}]})
+        if finished:
+            chunks.append({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
+            chunks.append({"choices": [], "usage": {"prompt_tokens": 12, "completion_tokens": 3, "total_tokens": 15}})
+        text = "".join("data: " + json.dumps(chunk) + "\n\n" for chunk in chunks)
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=text + "data: [DONE]\n\n")
+
+    monkeypatch.setattr(deals_routes, "OpenAI", lambda **kw: OpenAI(
+        **kw, http_client=httpx.Client(transport=httpx.MockTransport(gateway))))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as client:
+        res = await client.post("/internal/deals/extract", headers={"Authorization": "Bearer test-internal"},
+                                json={"documents": [{"url": "https://shop.test/", "text": "Maintenance"}]})
+    if finished:
+        assert res.status_code == 200 and res.json()["offers"] == []
+        assert res.headers["X-Deals-Tokens"] == "15"
+    else:
+        assert res.status_code == 502
+
+
 def test_image_only_evidence_is_a_multimodal_part_not_a_url():
     image = "data:image/png;base64,aGVsbG8="
     request = ExtractionRequest(documents=[{"url": "email:item", "text": "", "images": [image]}])

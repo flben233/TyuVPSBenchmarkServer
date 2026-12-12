@@ -1,8 +1,10 @@
 import hmac
 import json
 import os
+import time
 from typing import Annotated, TypeVar
 
+import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Response
 from openai import OpenAI, OpenAIError
 from pydantic import BaseModel, ValidationError
@@ -44,23 +46,46 @@ def model_input(data: BaseModel):
     return text
 
 
+def stream_json(client, model, messages):
+    """Keep the upstream connection active while preserving a single complete response to Go."""
+    deadline = time.monotonic() + 100
+    parts, usage, finish = [], None, None
+    with client.chat.completions.create(model=model, messages=messages, stream=True,
+                                        stream_options={"include_usage": True}) as chunks:
+        for chunk in chunks:
+            if time.monotonic() > deadline:
+                raise HTTPException(status_code=504, detail="Deals model deadline exceeded")
+            if chunk.usage:
+                usage = chunk.usage
+            if chunk.choices:
+                choice = chunk.choices[0]
+                parts.append(choice.delta.content or "")
+                finish = choice.finish_reason or finish
+    if finish != "stop":
+        raise HTTPException(status_code=502, detail="Incomplete Deals model response")
+    return "".join(parts), usage
+
+
 def request_json(instructions: str, data: BaseModel, result_type: type[Result], response: Response | None = None) -> Result:
     settings = ModelSettings.from_env()
     schema = json.dumps(result_type.model_json_schema(), ensure_ascii=False)
+    messages = [
+        {"role": "system", "content": instructions + "\nReturn JSON conforming to this schema:\n" + schema},
+        {"role": "user", "content": model_input(data)},
+    ]
     try:
         with OpenAI(base_url=settings.base_url, api_key=settings.api_key, timeout=100, max_retries=0) as client:
-            completion = client.chat.completions.create(
-                model=settings.model,
-                messages=[
-                    {"role": "system", "content": instructions + "\nReturn JSON conforming to this schema:\n" + schema},
-                    {"role": "user", "content": model_input(data)},
-                ],
-            )
-    except OpenAIError:
+            if settings.stream:
+                text, usage = stream_json(client, settings.model, messages)
+            else:
+                completion = client.chat.completions.create(model=settings.model, messages=messages)
+                text = completion.choices[0].message.content if completion.choices else ""
+                usage = completion.usage
+    except (OpenAIError, httpx.HTTPError):
         raise HTTPException(status_code=502, detail="Deals model request failed") from None
-    if response is not None and completion.usage:
-        response.headers["X-Deals-Tokens"] = str(completion.usage.total_tokens)
-    text = (completion.choices[0].message.content or "").strip() if completion.choices else ""
+    if response is not None and usage:
+        response.headers["X-Deals-Tokens"] = str(usage.total_tokens)
+    text = (text or "").strip()
     if text.startswith("```") and text.endswith("```"):
         text = text.partition("\n")[2][:-3].strip()
     try:
