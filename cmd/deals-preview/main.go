@@ -48,13 +48,24 @@ main
 @Description 用显式清单在内存库预览单源，可选调用内网模型处理首批候选。
 @Create ShirakawaTyu 2026-12-12 15:44:19
 @Modify description 增加必填的清单文件参数。
+@Modify description 增加在线 Agent 预览与事件打印，禁止混用离线网页模式。
 */
 func main() {
 	id := flag.String("source", "", "single source ID (required)")
 	path := flag.String("config", "", "path to the sources.json to preview (required)")
 	fixture := flag.String("fixtures", "", "JSON file mapping URLs to source content")
 	extract := flag.Bool("extract", false, "use the configured internal Deals API")
+	agent := flag.Bool("agent", false, "submit to the online Deals agent and wait for results")
 	flag.Parse()
+	os.Unsetenv("DEALS_AGENT_SOURCES")
+	os.Unsetenv("DEALS_SHADOW_SOURCES")
+	if *agent {
+		if *fixture != "" {
+			log.Fatal("-agent uses remote MCP and cannot be combined with -fixtures")
+		}
+		os.Setenv("DEALS_AGENT_SOURCES", *id)
+		*extract = true
+	}
 	if *path == "" {
 		log.Fatal("specify -config sources.json")
 	}
@@ -98,7 +109,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 	defer cancel()
 	now := time.Now().UTC()
 	p.Collect(ctx, now)
@@ -112,6 +123,38 @@ func main() {
 	if *extract {
 		if err = p.Publish(ctx, now); err != nil {
 			log.Fatal(err)
+		}
+		if *agent {
+			// 与服务端共用短轮询和结果校验；每次只打印新增事件。
+			seen := map[string]int{}
+			for {
+				if err = p.SyncTasks(ctx); err != nil {
+					log.Fatal(err)
+				}
+				var tasks []model.AgentTask
+				if err = db.Omit("Payload").Find(&tasks).Error; err != nil {
+					log.Fatal(err)
+				}
+				pending := false
+				for _, t := range tasks {
+					for _, e := range t.Events[seen[t.ID]:] {
+						log.Print(t.ID, " ", e.Step, " ", e.Tool, " ", e.Host, " ", e.Error)
+					}
+					seen[t.ID] = len(t.Events)
+					pending = pending || !t.Ack
+					if t.Ack && t.State != "succeeded" && t.State != "partial" {
+						log.Fatal(t.State, " ", t.Error)
+					}
+				}
+				if !pending {
+					break
+				}
+				select {
+				case <-ctx.Done():
+					log.Fatal(ctx.Err())
+				case <-time.After(2 * time.Second):
+				}
+			}
 		}
 	}
 	var progress model.SourceProgress

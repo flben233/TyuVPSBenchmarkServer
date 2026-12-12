@@ -63,7 +63,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "活动使用 id，商家和来源使用 key。collect 和 check 由调度器异步执行。",
+                "description": "活动使用 id，商家和来源使用 key。collect 和 check 由调度器异步执行。cancel 和 retry 使用任务 ID 作为 key。",
                 "consumes": [
                     "application/json"
                 ],
@@ -106,6 +106,48 @@ const docTemplate = `{
                     },
                     "403": {
                         "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/common.APIResponse-any"
+                        }
+                    }
+                }
+            }
+        },
+        "/admin/deals/mcp-health": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "deals"
+                ],
+                "summary": "检查优惠 Agent 的 MCP 连接",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/common.APIResponse-map_string_string"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/common.APIResponse-any"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/common.APIResponse-any"
+                        }
+                    },
+                    "503": {
+                        "description": "Service Unavailable",
                         "schema": {
                             "$ref": "#/definitions/common.APIResponse-any"
                         }
@@ -208,6 +250,49 @@ const docTemplate = `{
                     },
                     "413": {
                         "description": "Request Entity Too Large",
+                        "schema": {
+                            "$ref": "#/definitions/common.APIResponse-any"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/common.APIResponse-any"
+                        }
+                    }
+                }
+            }
+        },
+        "/admin/deals/tasks": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "返回执行状态、心跳、用量汇总、逐项校验及事件时间线。",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "deals"
+                ],
+                "summary": "查询最近 100 个优惠 Agent 任务",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/common.APIResponse-array_model_AgentTask"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/common.APIResponse-any"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
                         "schema": {
                             "$ref": "#/definitions/common.APIResponse-any"
                         }
@@ -2324,6 +2409,23 @@ const docTemplate = `{
                 }
             }
         },
+        "common.APIResponse-array_model_AgentTask": {
+            "type": "object",
+            "properties": {
+                "code": {
+                    "type": "integer"
+                },
+                "data": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/model.AgentTask"
+                    }
+                },
+                "message": {
+                    "type": "string"
+                }
+            }
+        },
         "common.APIResponse-array_model_User": {
             "type": "object",
             "properties": {
@@ -2468,6 +2570,20 @@ const docTemplate = `{
                 },
                 "data": {
                     "type": "boolean"
+                },
+                "message": {
+                    "type": "string"
+                }
+            }
+        },
+        "common.APIResponse-map_string_string": {
+            "type": "object",
+            "properties": {
+                "code": {
+                    "type": "integer"
+                },
+                "data": {
+                    "$ref": "#/definitions/map_string_string"
                 },
                 "message": {
                     "type": "string"
@@ -2690,6 +2806,161 @@ const docTemplate = `{
                     "type": "integer"
                 },
                 "total": {
+                    "type": "integer"
+                }
+            }
+        },
+        "map_string_string": {
+            "type": "object",
+            "additionalProperties": {
+                "type": "string"
+            }
+        },
+        "model.AgentEvent": {
+            "type": "object",
+            "properties": {
+                "at": {
+                    "description": "事件时间",
+                    "type": "string"
+                },
+                "error": {
+                    "description": "失败类别",
+                    "type": "string"
+                },
+                "host": {
+                    "description": "访问域名",
+                    "type": "string"
+                },
+                "input_tokens": {
+                    "description": "本轮输入",
+                    "type": "integer"
+                },
+                "ms": {
+                    "description": "耗时毫秒",
+                    "type": "integer"
+                },
+                "output_tokens": {
+                    "description": "本轮输出",
+                    "type": "integer"
+                },
+                "seq": {
+                    "description": "断线恢复游标",
+                    "type": "integer"
+                },
+                "step": {
+                    "description": "步骤名称",
+                    "type": "string"
+                },
+                "tool": {
+                    "description": "工具名",
+                    "type": "string"
+                }
+            }
+        },
+        "model.AgentTask": {
+            "type": "object",
+            "properties": {
+                "createdAt": {
+                    "description": "排队时间",
+                    "type": "string"
+                },
+                "error": {
+                    "description": "可公开的错误分类",
+                    "type": "string"
+                },
+                "events": {
+                    "description": "有序脱敏事件",
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/model.AgentEvent"
+                    }
+                },
+                "finished": {
+                    "description": "本地完成对账时间",
+                    "type": "string"
+                },
+                "heartbeat": {
+                    "description": "最近一次执行器心跳",
+                    "type": "string"
+                },
+                "id": {
+                    "description": "与 Python 共用的请求 ID",
+                    "type": "string"
+                },
+                "items": {
+                    "description": "逐项处理结果",
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/model.TaskItem"
+                    }
+                },
+                "kind": {
+                    "description": "discover、extract 或 review",
+                    "type": "string"
+                },
+                "merchant": {
+                    "description": "商家 ID，社区来源可为空",
+                    "type": "string"
+                },
+                "parent": {
+                    "description": "人工重试关联的原任务",
+                    "type": "string"
+                },
+                "progress": {
+                    "description": "最近实际进展",
+                    "type": "string"
+                },
+                "shadow": {
+                    "description": "对照任务只记录结果",
+                    "type": "boolean"
+                },
+                "source": {
+                    "description": "来源 ID",
+                    "type": "string"
+                },
+                "started": {
+                    "description": "开始执行时间",
+                    "type": "string"
+                },
+                "state": {
+                    "description": "Python 执行状态或投递状态",
+                    "type": "string"
+                },
+                "usage": {
+                    "description": "已入账的累计用量",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/model.AgentUsage"
+                        }
+                    ]
+                },
+                "version": {
+                    "description": "工作流和域名授权版本",
+                    "type": "string"
+                }
+            }
+        },
+        "model.AgentUsage": {
+            "type": "object",
+            "properties": {
+                "browser_calls": {
+                    "description": "浏览器操作次数",
+                    "type": "integer"
+                },
+                "fetch_calls": {
+                    "description": "网页读取次数",
+                    "type": "integer"
+                },
+                "input_tokens": {
+                    "description": "输入 token",
+                    "type": "integer"
+                },
+                "model_calls": {
+                    "description": "推理次数",
+                    "type": "integer"
+                },
+                "output_tokens": {
+                    "description": "输出 token",
                     "type": "integer"
                 }
             }
@@ -3544,6 +3815,38 @@ const docTemplate = `{
                 }
             }
         },
+        "model.TaskItem": {
+            "type": "object",
+            "properties": {
+                "count": {
+                    "description": "校验通过的报价数",
+                    "type": "integer"
+                },
+                "evidence": {
+                    "description": "已采信的证据域名或邮件标记",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "id": {
+                    "description": "候选键或活动 ID",
+                    "type": "string"
+                },
+                "status": {
+                    "description": "应用、跳过、待重试或版本失效",
+                    "type": "string"
+                },
+                "summary": {
+                    "description": "复查结论或报价摘要",
+                    "type": "string"
+                },
+                "version": {
+                    "description": "候选哈希或活动修订号",
+                    "type": "string"
+                }
+            }
+        },
         "model.TraceResult": {
             "type": "object",
             "properties": {
@@ -3815,7 +4118,9 @@ const docTemplate = `{
                         "register",
                         "vendor",
                         "source",
-                        "collect"
+                        "collect",
+                        "cancel",
+                        "retry"
                     ]
                 },
                 "conditions": {
@@ -4640,6 +4945,10 @@ const docTemplate = `{
                     "description": "是否允许浏览器渲染",
                     "type": "boolean"
                 },
+                "campaign_name": {
+                    "description": "单活动官网页的固定名称，跨来源引用该页时共用",
+                    "type": "string"
+                },
                 "categories": {
                     "description": "订阅分类",
                     "type": "array",
@@ -4720,7 +5029,7 @@ const docTemplate = `{
                     }
                 },
                 "workflow": {
-                    "description": "运营者维护的短提示词",
+                    "description": "运营者维护的来源 Skill 正文",
                     "type": "string"
                 }
             }

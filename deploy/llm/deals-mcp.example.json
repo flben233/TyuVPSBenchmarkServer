@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "fetch": {
+      "transport": "streamable_http",
+      "url": "${DEALS_FETCH_MCP_URL}",
+      "headers": {"Authorization": "Bearer ${DEALS_FETCH_MCP_TOKEN}"}
+    },
+    "playwright": {
+      "transport": "streamable_http",
+      "url": "${DEALS_PLAYWRIGHT_MCP_URL}",
+      "headers": {"Authorization": "Bearer ${DEALS_PLAYWRIGHT_MCP_TOKEN}"}
+    }
+  }
+}

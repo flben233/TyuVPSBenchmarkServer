@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -72,6 +73,7 @@ Manage
 @Param r request.Manage 管理动作及目标参数
 @Return err error 失败原因，成功为 nil
 @Modify description 操作期间固定配置版本，避免目标在校验后被替换。
+@Modify description 支持取消任务及按最新业务版本重试失败条目。
 */
 func Manage(ctx context.Context, actor int64, r request.Manage) error {
 	p := scheduled
@@ -82,6 +84,45 @@ func Manage(ctx context.Context, actor int64, r request.Manage) error {
 	defer p.configMu.RUnlock()
 	r.Title = strings.TrimSpace(r.Title)
 	switch r.Action {
+	case "cancel":
+		return p.store.CancelTask(ctx, r.Key, actor)
+	case "retry":
+		t, err := p.store.Task(ctx, r.Key)
+		if err != nil || t.Finished == nil || len(t.Payload) == 0 || !p.taskAllowed(ctx, p.store, t) {
+			return errors.New("no retryable task")
+		}
+		var batch agentBatch
+		if err = json.Unmarshal(t.Payload, &batch); err != nil {
+			return err
+		}
+		// 失败项可能已由下一轮调度处理，重试前再次核对当前版本。
+		remaining := batch.Items[:0]
+		for _, item := range batch.Items {
+			if t.Kind == "review" {
+				c, err := p.store.Campaign(ctx, item.ID)
+				if err != nil {
+					return err
+				}
+				if c.ID == 0 || c.Terminal() || strconv.Itoa(int(c.Revision)) != item.Version {
+					continue
+				}
+			} else {
+				c, err := p.store.GetCandidate(ctx, item.ID)
+				if err != nil {
+					return err
+				}
+				if c.Hash != item.Version || !t.Shadow && c.ProcessedHash == c.Hash {
+					continue
+				}
+			}
+			remaining = append(remaining, item)
+		}
+		if len(remaining) == 0 {
+			return errors.New("task already processed")
+		}
+		batch.Items = remaining
+		batch.AsOf = time.Now().UTC()
+		return p.enqueue(ctx, batch, t.Merchant, t.ID, actor)
 	case "source", "collect":
 		if _, ok := p.sourceByID[r.Key]; !ok {
 			return errors.New("unknown source")
@@ -100,6 +141,38 @@ func Manage(ctx context.Context, actor int64, r request.Manage) error {
 		}
 	}
 	return p.store.Manage(ctx, actor, r)
+}
+
+/*
+AdminTasks
+@Description 查询最近的任务及其执行时间线，不返回原始输入。
+@Create OpenCode 2026-12-12
+@Param ctx context.Context 请求上下文
+@Return tasks []model.AgentTask 最近任务
+@Return err error 查询失败原因
+*/
+func AdminTasks(ctx context.Context) ([]model.AgentTask, error) {
+	if scheduled == nil {
+		return nil, ErrStoreUnavailable
+	}
+	return scheduled.store.Tasks(ctx, false)
+}
+
+/*
+MCPHealth
+@Description 探测受信任配置的工具列表，不接受用户指定地址。
+@Create OpenCode 2026-12-12
+@Param ctx context.Context 请求上下文
+@Return status map[string]string 两个 MCP 的可用状态
+@Return err error 任务服务不可达
+*/
+func MCPHealth(ctx context.Context) (map[string]string, error) {
+	if scheduled == nil || !scheduled.enabled {
+		return nil, ErrStoreUnavailable
+	}
+	var status map[string]string
+	_, err := scheduled.extractor.taskRequest(ctx, "GET", "/mcp-health", nil, &status)
+	return status, err
 }
 
 /*

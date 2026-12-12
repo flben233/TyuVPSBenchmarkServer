@@ -384,6 +384,8 @@ func TestDealsCartRequiresMatchingTerms(t *testing.T) {
 	for i, step := range []struct{ message, verdict, state, method string }{
 		{text, "invalid", model.Active, "website"},
 		{"Coupon OTHER expired", "invalid", model.Active, "website"},
+		{"Coupon SAVE25 not applied", "valid", model.Active, "website"},
+		{"Coupon OTHER applied", "valid", model.Active, "website"},
 		{"Coupon SAVE25 applied. VPS $15 / year", "valid", model.Active, "cart"},
 		{"Coupon SAVE25 expired", "invalid", model.Ended, "cart"},
 	} {

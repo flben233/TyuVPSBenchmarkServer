@@ -49,6 +49,8 @@ NextTrace 随 Agent 安装到 `/usr/local/libexec/inspector/nexttrace`，容器�
 
 ## VPS 优惠
 
+使用 Deep Agent 时先按[灰度配置](../docs/deals/spec.md#deep-agent-灰度配置)填写线上 Fetch 和 Playwright MCP 连接及来源 ID。部署时同步 `llm/deals-mcp.example.json`，保留 `llm/data` 持久目录。下文 `deals-browser` 仅供旧链路使用。
+
 开发环境可从 [dev.env.example](dev.env.example) 复制配置；已有 `.env` 只需追加其中的「VPS 优惠」部分。填写 `DEALS_INTERNAL_TOKEN`、`DEALS_LLM_BASE_URL`、`DEALS_LLM_API_KEY` 和 `DEALS_LLM_MODEL`，再设 `DEALS_ENABLED=1`。新库没有采集来源。管理员在「个人中心 → 优惠管理 → 来源与采集状态」上传[示例清单](../docs/deals/sources.example.json)或自定义清单，SQLite 保存后立即生效。邮件、浏览器和通知均可选，详见 [Deals 部署配置](../docs/deals/spec.md#部署配置)。
 
 同步新的 Compose 文件，先用[单源预览](../docs/deals/spec.md#验收)检查清单，再在测试服务器部署目录运行：

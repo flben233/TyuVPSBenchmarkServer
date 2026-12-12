@@ -19,11 +19,14 @@ var scheduled *Pipeline
 init
 @Description 注册模块初始化器和两个独立的分钟级定时入口。
 @Create ShirakawaTyu 2026-12-09 23:51:40
+@Modify description 注册短周期任务对账与执行器健康告警。
 */
 func init() {
 	common.RegisterDBInitializer(InitializeDeals)
 	common.RegisterCronJob(time.Minute, recheckDeals)
 	common.RegisterCronJob(time.Minute, publishDeals)
+	common.RegisterCronJob(3*time.Second, syncDeals)
+	common.RegisterCronJob(time.Minute, monitorTasks)
 }
 
 /*

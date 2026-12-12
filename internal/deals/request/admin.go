@@ -2,14 +2,14 @@ package request
 
 // Manage 一次后台操作，按 action 选择目标和可修改字段。
 type Manage struct {
-	Action     string `json:"action" binding:"required,oneof=remove restore check edit create promote register vendor source collect"` // 操作类型
-	ID         uint   `json:"id"`                                                                                                      // 活动 ID
-	Key        string `json:"key" binding:"max=160"`                                                                                   // 商家或来源 ID
-	Title      string `json:"title" binding:"max=160"`                                                                                 // 活动或条目标题
-	Host       string `json:"host" binding:"max=255"`                                                                                  // 注册官网域名
-	Merchant   string `json:"merchant" binding:"max=160"`                                                                              // 商家名称
-	Conditions string `json:"conditions" binding:"max=400"`                                                                            // 适用条件和限制
-	Coupon     string `json:"coupon" binding:"max=80"`                                                                                 // 优惠码
-	URL        string `json:"url" binding:"max=4096"`                                                                                  // 公开来源链接
-	Disabled   bool   `json:"disabled"`                                                                                                // 是否暂停该目标
+	Action     string `json:"action" binding:"required,oneof=remove restore check edit create promote register vendor source collect cancel retry"` // 操作类型
+	ID         uint   `json:"id"`                                                                                                                   // 活动 ID
+	Key        string `json:"key" binding:"max=160"`                                                                                                // 商家或来源 ID
+	Title      string `json:"title" binding:"max=160"`                                                                                              // 活动或条目标题
+	Host       string `json:"host" binding:"max=255"`                                                                                               // 注册官网域名
+	Merchant   string `json:"merchant" binding:"max=160"`                                                                                           // 商家名称
+	Conditions string `json:"conditions" binding:"max=400"`                                                                                         // 适用条件和限制
+	Coupon     string `json:"coupon" binding:"max=80"`                                                                                              // 优惠码
+	URL        string `json:"url" binding:"max=4096"`                                                                                               // 公开来源链接
+	Disabled   bool   `json:"disabled"`                                                                                                             // 是否暂停该目标
 }

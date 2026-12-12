@@ -1,4 +1,20 @@
-﻿annotated-doc==0.0.4
+﻿aiosqlite==0.22.1
+anthropic==2.20.0
+bracex==3.2.4
+deepagents==0.7.44
+docstring-parser==0.18.0
+filetype==1.2.0
+google-auth==2.63.5
+google-genai==3.9.0
+langchain-anthropic==1.7.13
+langchain-google-genai==4.5.4
+langgraph-checkpoint-sqlite==3.2.0
+meteorjson==3.13.0
+pyasn1==0.6.5
+pyasn1-modules==0.4.2
+sqlite-vec==0.1.9
+wcmatch==13.0
+annotated-doc==0.0.4
 annotated-types==0.7.0
 anyio==4.14.2
 appnope==1.0.0; sys_platform == "darwin"

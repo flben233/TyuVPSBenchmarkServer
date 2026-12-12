@@ -23,6 +23,8 @@ import (
 
 // Pipeline 同一 SQLite 库上共享配置的采集、发布和复查任务。
 type Pipeline struct {
+	campaignNames                   map[string]string   // 仅明确指定的单活动落地页使用固定名称
+	syncMu                          sync.Mutex          // 避免并发重复对账
 	store                           *store.Store        // 活动和采集状态的持久化入口
 	settings                        Settings            // 当前生效的只读配置
 	collector                       collector           // 来源抓取器
@@ -146,6 +148,7 @@ collectSource
 @Param box *mailbox 共享只读邮箱会话，网页源传空
 @Return err error 失败原因，成功为 nil
 @Modify description 主动切换配置时不记录来源故障。
+@Modify description 已接管的官网只登记一条入口候选，整页由 Agent 访问。
 */
 func (p *Pipeline) collectSource(ctx context.Context, source Source, now time.Time, box *mailbox) error {
 	state, err := p.store.GetSourceProgress(ctx, source.ID)
@@ -154,6 +157,23 @@ func (p *Pipeline) collectSource(ctx context.Context, source Source, now time.Ti
 	}
 	if state.Disabled || now.Before(state.NextPoll) || p.store.Disabled(ctx, source.Merchant) {
 		return nil
+	}
+	if source.Kind == "page" && agentMode(source.ID) == "live" {
+		// 官网以入口为单位。未完成的发现任务保留原版次，防止慢任务被后续轮询覆盖。
+		key := hashText("discover", source.ID)
+		c, err := p.store.GetCandidate(ctx, key)
+		if err != nil {
+			return err
+		}
+		if c.Key == "" || c.Hash == c.ProcessedHash {
+			c = model.Candidate{Key: key, SourceID: source.ID, ItemID: "discover", Title: source.Name,
+				Document: model.Document{URL: source.URL, Official: true}, Hash: hashText(key, now.UTC().String()), CollectedAt: now.UTC()}
+			if err = p.store.SaveCandidate(ctx, c); err != nil {
+				return err
+			}
+		}
+		state.NextPoll = now.Add(source.pollInterval(p.update))
+		return p.store.SaveSourceProgress(ctx, state)
 	}
 	var items []sourceItem
 	var cursor string

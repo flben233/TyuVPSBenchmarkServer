@@ -30,9 +30,10 @@ Open
 @Return store *Store 优惠数据访问入口
 @Return err error 失败原因，成功为 nil
 @Modify description 建立清单表并移除旧报价转换流程。
+@Modify description 初始化 Agent 任务及逐项占用表。
 */
 func Open(db *gorm.DB) (*Store, error) {
-	if err := db.AutoMigrate(&model.SourceRegistry{}, &model.Candidate{}, &model.SourceProgress{}, &model.Schedule{}, &model.Offer{}, &model.SourceEvidence{}, &model.Campaign{}, &model.PricePoint{}, &model.Vendor{}, &model.Audit{}); err != nil {
+	if err := db.AutoMigrate(&model.SourceRegistry{}, &model.Candidate{}, &model.SourceProgress{}, &model.Schedule{}, &model.Offer{}, &model.SourceEvidence{}, &model.Campaign{}, &model.PricePoint{}, &model.Vendor{}, &model.Audit{}, &model.AgentTask{}, &model.TaskClaim{}); err != nil {
 		return nil, err
 	}
 	return &Store{db: db, Recheck: 6 * time.Hour, HideAfter: 7 * 24 * time.Hour}, nil

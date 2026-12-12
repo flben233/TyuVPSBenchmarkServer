@@ -19,6 +19,8 @@ services:
       - TZ=Asia/Shanghai
       - SERVER_STATUS_IFACE=eth0
       - DEALS_ENABLED=${DEALS_ENABLED:-0}
+      - DEALS_AGENT_SOURCES=${DEALS_AGENT_SOURCES:-}
+      - DEALS_SHADOW_SOURCES=${DEALS_SHADOW_SOURCES:-}
       - DEALS_UPDATE_INTERVAL=${DEALS_UPDATE_INTERVAL:-30m}
       - DEALS_RECHECK_INTERVAL=${DEALS_RECHECK_INTERVAL:-6h}
       - DEALS_HIDE_AFTER=${DEALS_HIDE_AFTER:-168h}
@@ -107,6 +109,8 @@ services:
       - "127.0.0.1:18000:18000"
     volumes:
       - ./llm/apis.json:/app/apis.json
+      - ./llm/data:/app/data
+      - ${DEALS_MCP_FILE:-./llm/deals-mcp.example.json}:/app/deals-mcp.json:ro
     environment:
       - MCP_SERVER_URL=http://host.docker.internal:19000
       - REDIS_URL=redis://redis:6379/0
@@ -116,6 +120,14 @@ services:
       - DEALS_LLM_BASE_URL=${DEALS_LLM_BASE_URL:-}
       - DEALS_LLM_API_KEY=${DEALS_LLM_API_KEY:-}
       - DEALS_LLM_MODEL=${DEALS_LLM_MODEL:-}
+      - DEALS_MCP_CONFIG_PATH=/app/deals-mcp.json
+      - DEALS_FETCH_MCP_URL=${DEALS_FETCH_MCP_URL:-}
+      - DEALS_FETCH_MCP_TOKEN=${DEALS_FETCH_MCP_TOKEN:-}
+      - DEALS_PLAYWRIGHT_MCP_URL=${DEALS_PLAYWRIGHT_MCP_URL:-}
+      - DEALS_PLAYWRIGHT_MCP_TOKEN=${DEALS_PLAYWRIGHT_MCP_TOKEN:-}
+      - DEALS_AGENT_TIMEOUT=${DEALS_AGENT_TIMEOUT:-600}
+      - DEALS_AGENT_TOKENS=${DEALS_AGENT_TOKENS:-120000}
+      - DEALS_DAILY_TOKENS=${DEALS_DAILY_TOKENS:-0}
       - DEALS_INTERNAL_TOKEN=${DEALS_INTERNAL_TOKEN:-}
       - TZ=Asia/Shanghai
     depends_on:

@@ -133,6 +133,9 @@ onMounted(load);
     </el-table>
     <el-pagination v-model:current-page="page" :total="filtered.length" layout="prev,pager,next" />
     <el-collapse>
+      <el-collapse-item title="Agent 任务与执行时间线">
+        <center-deals-tasks />
+      </el-collapse-item>
       <el-collapse-item title="商家注册表">
         <el-button @click="form={action:'register'}">新增商家</el-button>
         <el-table :data="data.merchants" row-key="ID">

@@ -23,24 +23,25 @@ type Settings struct {
 
 // Source 一条发现入口及其提取和访问约束。
 type Source struct {
-	ID              string            `json:"id"`               // 记录标识
-	Name            string            `json:"name"`             // 展示名称
-	Kind            string            `json:"kind"`             // 来源类别
-	URL             string            `json:"url"`              // 公开来源链接
-	Merchant        string            `json:"merchant"`         // 引用的商家 ID
-	Forum           string            `json:"forum"`            // 跨订阅共用的论坛标识
-	Categories      []string          `json:"categories"`       // 订阅分类
-	Hosts           []string          `json:"hosts"`            // 允许访问的域名
-	Interval        string            `json:"interval"`         // 独立轮询时长
-	ContentSelector string            `json:"content_selector"` // 商品区域、首帖正文或单条 Telegram 内容
-	ItemSelector    string            `json:"item_selector"`    // 区域内的套餐卡、列表链接或 Telegram 消息容器
-	IndexURL        string            `json:"index_url"`        // 补充订阅缺失公告的索引页
-	Workflow        string            `json:"workflow"`         // 运营者维护的短提示词
-	Browser         bool              `json:"browser"`          // 是否允许浏览器渲染
-	Images          []string          `json:"image_hosts"`      // 允许加载图片的附加域名
-	Senders         []string          `json:"senders"`          // 邮件来源的精确发件地址
-	Views           map[string]string `json:"views"`            // 只读视图名到页面选择器的映射
-	MaxFetch        int               `json:"max_fetch"`        // 跟进链接的数量上限
+	ID              string            `json:"id"`                      // 记录标识
+	Name            string            `json:"name"`                    // 展示名称
+	Kind            string            `json:"kind"`                    // 来源类别
+	URL             string            `json:"url"`                     // 公开来源链接
+	Merchant        string            `json:"merchant"`                // 引用的商家 ID
+	Forum           string            `json:"forum"`                   // 跨订阅共用的论坛标识
+	Categories      []string          `json:"categories"`              // 订阅分类
+	Hosts           []string          `json:"hosts"`                   // 允许访问的域名
+	Interval        string            `json:"interval"`                // 独立轮询时长
+	ContentSelector string            `json:"content_selector"`        // 商品区域、首帖正文或单条 Telegram 内容
+	ItemSelector    string            `json:"item_selector"`           // 区域内的套餐卡、列表链接或 Telegram 消息容器
+	IndexURL        string            `json:"index_url"`               // 补充订阅缺失公告的索引页
+	Workflow        string            `json:"workflow"`                // 运营者维护的来源 Skill 正文
+	CampaignName    string            `json:"campaign_name,omitempty"` // 单活动官网页的固定名称，跨来源引用该页时共用
+	Browser         bool              `json:"browser"`                 // 是否允许浏览器渲染
+	Images          []string          `json:"image_hosts"`             // 允许加载图片的附加域名
+	Senders         []string          `json:"senders"`                 // 邮件来源的精确发件地址
+	Views           map[string]string `json:"views"`                   // 只读视图名到页面选择器的映射
+	MaxFetch        int               `json:"max_fetch"`               // 跟进链接的数量上限
 }
 
 // Merchant 人工确认的商家身份、域名及推广规则。
@@ -113,6 +114,7 @@ validate
 @Create ShirakawaTyu 2026-12-09 23:51:40
 @Return err error 失败原因，成功为 nil
 @Modify description 增加视图、选择器适用范围及管理标识检查。
+@Modify description 扩展 Skill 长度，校验单活动官网页的名称及冲突。
 */
 func (settings Settings) validate() error {
 	merchants := make(map[string]Merchant, len(settings.Merchants))
@@ -141,12 +143,20 @@ func (settings Settings) validate() error {
 		}
 	}
 	ids := make(map[string]bool, len(settings.Sources))
+	campaigns := map[string]string{}
 	for _, source := range settings.Sources {
 		parsed, valid := publicURL(source.URL)
 		if !validID(source.ID) || strings.TrimSpace(source.Name) == "" || ids[source.ID] || (!valid && source.Kind != "email") || source.MaxFetch < 0 || source.MaxFetch > 4 {
 			return fmt.Errorf("invalid or duplicate source %q", source.ID)
 		}
 		ids[source.ID] = true
+		if name := source.CampaignName; name != "" {
+			key := canonicalURL(source.URL)
+			if source.Kind != "page" || source.Merchant == "" || name != strings.TrimSpace(name) || len(name) > 160 || campaigns[key] != "" && campaigns[key] != name {
+				return fmt.Errorf("invalid or conflicting campaign_name for %s", source.ID)
+			}
+			campaigns[key] = name
+		}
 		if source.IndexURL != "" {
 			index, ok := publicURL(source.IndexURL)
 			if !ok || source.Kind != "rss" || source.ItemSelector == "" || !slices.Contains(source.allowedHosts(), index.Hostname()) {
@@ -164,7 +174,7 @@ func (settings Settings) validate() error {
 				return fmt.Errorf("invalid host %q for source %q", host, source.ID)
 			}
 		}
-		if len(source.Workflow) > 2000 || len(source.Views) > 15 {
+		if len(source.Workflow) > 16000 || len(source.Views) > 15 {
 			return fmt.Errorf("workflow too large for %s", source.ID)
 		}
 		for name, selector := range source.Views {

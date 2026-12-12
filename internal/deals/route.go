@@ -25,11 +25,14 @@ RegisterRoute
 @Param base string 接口路径前缀
 @Param r *gin.Engine 应用路由引擎
 @Modify description 将来源清单的上传与导出置于管理员鉴权组。
+@Modify description 增加仅管理员可用的任务列表和 MCP 探测路由。
 */
 func RegisterRoute(base string, r *gin.Engine) {
 	r.Group(base).GET("/deals", handler.ListDeals)
 	admin := r.Group(base+"/admin/deals", auth.GetJWTMiddleware(), auth.GetAdminMiddleware())
 	admin.GET("", handler.Overview)
+	admin.GET("/tasks", handler.Tasks)
+	admin.GET("/mcp-health", handler.MCPHealth)
 	admin.POST("", handler.Manage)
 	admin.GET("/sources", handler.ExportSources)
 	admin.POST("/sources", handler.ImportSources)

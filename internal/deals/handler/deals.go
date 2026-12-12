@@ -63,9 +63,44 @@ func Overview(c *gin.Context) {
 	c.JSON(http.StatusOK, common.Success(data))
 }
 
+// MCPHealth 检查两个远端 MCP 是否提供所需工具。
+// @Summary 检查优惠 Agent 的 MCP 连接
+// @Tags deals
+// @Produce json
+// @Security BearerAuth
+// @Success 200 {object} common.APIResponse[map[string]string]
+// @Failure 401,403,503 {object} common.APIResponse[any]
+// @Router /admin/deals/mcp-health [get]
+func MCPHealth(c *gin.Context) {
+	status, err := service.MCPHealth(c.Request.Context())
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, common.Error(common.InternalErrorCode, "任务服务未启用或不可用"))
+		return
+	}
+	c.JSON(http.StatusOK, common.Success(status))
+}
+
+// Tasks 查询优惠任务及脱敏执行记录。
+// @Summary 查询最近 100 个优惠 Agent 任务
+// @Description 返回执行状态、心跳、用量汇总、逐项校验及事件时间线。
+// @Tags deals
+// @Produce json
+// @Security BearerAuth
+// @Success 200 {object} common.APIResponse[[]model.AgentTask]
+// @Failure 401,403,500 {object} common.APIResponse[any]
+// @Router /admin/deals/tasks [get]
+func Tasks(c *gin.Context) {
+	tasks, err := service.AdminTasks(c.Request.Context())
+	if err != nil {
+		common.DefaultErrorHandler(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, common.Success(tasks))
+}
+
 // Manage 执行单次管理操作，操作者从登录凭据获取。
 // @Summary 管理活动、商家或采集来源
-// @Description 活动使用 id，商家和来源使用 key。collect 和 check 由调度器异步执行。
+// @Description 活动使用 id，商家和来源使用 key。collect 和 check 由调度器异步执行。cancel 和 retry 使用任务 ID 作为 key。
 // @Tags deals
 // @Accept json
 // @Produce json

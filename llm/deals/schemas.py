@@ -27,7 +27,7 @@ class Document(BaseModel):
 class ExtractionRequest(BaseModel):
     as_of: AwareDatetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     documents: list[Document] = Field(min_length=1, max_length=5)
-    workflow: str = Field(default="", max_length=2000)
+    workflow: str = Field(default="", max_length=16000)
     views: list[ShortText] = Field(default_factory=list, max_length=16)
     verification_links: list[URL] = Field(default_factory=list, max_length=100)
     merchant_hint: ShortText = ""
@@ -120,3 +120,40 @@ class AffiliateFormat(BaseModel):
 
 class AffiliateSuggestion(BaseModel):
     rule: AffiliateFormat | None = None
+
+
+class WorkItem(BaseModel):
+    id: ShortText
+    title: str = Field(max_length=1000)
+    version: ShortText
+    document: Document | None = None
+    urls: list[URL] = Field(default_factory=list, max_length=16)
+    options: list[dict] = Field(default_factory=list, max_length=100)
+    first_seen: AwareDatetime | None = None
+
+
+class Batch(BaseModel):
+    task_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    type: Literal["extract", "discover", "review"]
+    as_of: AwareDatetime
+    source: ShortText
+    workflow: str = Field(max_length=16000)
+    selector: str = Field(default="", max_length=2000)
+    hosts: list[ShortText]
+    merchant: ShortText = ""
+    browser: bool = False
+    email: bool = False
+    max_fetch: int = Field(default=4, ge=1, le=40)
+    items: list[WorkItem] = Field(min_length=1, max_length=10)
+
+
+class Decision(BaseModel):
+    item_id: ShortText
+    status: Literal["accepted", "skipped", "retry", "failed"]
+    reason: str = Field(default="", max_length=400)
+    offers: list[Offer] = Field(default_factory=list, max_length=48)
+    review: Review | None = None
+
+
+class BatchResult(BaseModel):
+    results: list[Decision] = Field(max_length=10)

@@ -1,0 +1,202 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"VPSBenchmarkBackend/internal/deals/model"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+)
+
+/*
+Enqueue
+@Description 同一事务保存请求和逐项占用，拒绝重复调度。
+@Create OpenCode 2026-12-12
+@Param ctx context.Context 调度上下文
+@Param task model.AgentTask 待提交的任务
+@Param actor int64 手动重试操作人
+@Return err error 入队失败原因
+*/
+func (s *Store) Enqueue(ctx context.Context, task model.AgentTask, actor int64) error {
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		for _, item := range task.Items {
+			res := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&model.TaskClaim{Key: item.ID, TaskID: task.ID, Shadow: task.Shadow})
+			if res.Error != nil {
+				return res.Error
+			}
+			if res.RowsAffected == 0 {
+				return ErrClaimed
+			}
+		}
+		if actor != 0 {
+			if err := tx.Create(&model.Audit{Actor: actor, Action: "retry", Target: task.ID, Detail: task.Parent}).Error; err != nil {
+				return err
+			}
+		}
+		return tx.Create(&task).Error
+	})
+}
+
+var ErrClaimed = errors.New("task already in progress")
+
+/*
+DelayReview
+@Description 工具故障时推迟复查，不更新成功时间或活动版本。
+@Create OpenCode 2026-12-12
+@Param ctx context.Context 对账上下文
+@Param c model.Campaign 当前活动
+@Param next time.Time 重试时间
+@Return err error 数据库错误
+*/
+func (s *Store) DelayReview(ctx context.Context, c model.Campaign, next time.Time) error {
+	return s.db.WithContext(ctx).Model(&model.Campaign{}).Where("id = ? AND revision = ?", c.ID, c.Revision).Update("next_check", next).Error
+}
+
+/*
+Tasks
+@Description 对账只读取待处理任务；管理员列表不读取原始输入。
+@Create OpenCode 2026-12-12
+@Param ctx context.Context 请求上下文
+@Param pending bool 是否仅加载对账记录
+@Return tasks []model.AgentTask 任务列表
+@Return err error 查询错误
+*/
+func (s *Store) Tasks(ctx context.Context, pending bool) ([]model.AgentTask, error) {
+	db := s.db.WithContext(ctx)
+	var tasks []model.AgentTask
+	if pending {
+		db = db.Where("ack = false").Order("created_at")
+	} else {
+		db = db.Omit("Payload").Order("finished IS NULL DESC, created_at DESC").Limit(100)
+	}
+	err := db.Find(&tasks).Error
+	return tasks, err
+}
+
+/*
+Task
+@Description 加载指定任务用于人工重试。
+@Create OpenCode 2026-12-12
+@Param ctx context.Context 请求上下文
+@Param id string 任务标识
+@Return task model.AgentTask 任务记录
+@Return err error 查询错误
+*/
+func (s *Store) Task(ctx context.Context, id string) (model.AgentTask, error) {
+	var t model.AgentTask
+	err := s.db.WithContext(ctx).Where("id = ?", id).Take(&t).Error
+	return t, err
+}
+
+/*
+CancelTask
+@Description 标记取消，后续轮询负责通知执行器；本地立即拒绝晚到结果。
+@Create OpenCode 2026-12-12
+@Param ctx context.Context 请求上下文
+@Param id string 任务标识
+@Param actor int64 操作人，系统取消为零
+@Return err error 写入错误
+*/
+func (s *Store) CancelTask(ctx context.Context, id string, actor int64) error {
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		r := tx.Model(&model.AgentTask{}).Where("id = ? AND finished IS NULL", id).Update("state", "cancelling")
+		if r.Error != nil {
+			return r.Error
+		}
+		if r.RowsAffected == 0 {
+			return gorm.ErrRecordNotFound
+		}
+		if actor == 0 {
+			return nil
+		}
+		return tx.Create(&model.Audit{Actor: actor, Action: "cancel", Target: id}).Error
+	})
+}
+
+/*
+SyncTask
+@Description 用状态比较防止覆盖取消。业务写入、用量差额、释放占用和结果标记共同提交。
+@Create OpenCode 2026-12-12
+@Param ctx context.Context 对账上下文
+@Param old model.AgentTask 轮询前的状态
+@Param next *model.AgentTask 新快照
+@Param apply func(*Store)error 本地事务回调，不得访问网络
+@Return err error 对账错误
+*/
+func (s *Store) SyncTask(ctx context.Context, old model.AgentTask, next *model.AgentTask, apply func(*Store) error) error {
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		claim := tx.Model(&model.AgentTask{}).Where("id = ? AND state = ? AND finished IS NULL", old.ID, old.State).Update("state", next.State)
+		if claim.Error != nil || claim.RowsAffected == 0 {
+			return claim.Error
+		}
+		local := *s
+		local.db = tx
+		if next.Finished != nil {
+			if err := apply(&local); err != nil {
+				return err
+			}
+			// 官网入口仅由 Agent 访问，生成发现候选本身不算成功。
+			if !next.Shadow && next.Kind == "discover" && next.State != "cancelled" {
+				updates := map[string]any{"failures": gorm.Expr("failures + 1"), "problem": "Agent 官网核验未完成"}
+				if next.State == "succeeded" {
+					updates = map[string]any{"last_success": next.Finished, "failures": 0, "problem": ""}
+				}
+				if err := tx.Model(&model.SourceProgress{}).Where("source_id = ?", next.Source).Updates(updates).Error; err != nil {
+					return err
+				}
+			}
+			if err := tx.Where("task_id = ?", next.ID).Delete(&model.TaskClaim{}).Error; err != nil {
+				return err
+			}
+		}
+		tokens := next.Usage.Input + next.Usage.Output - old.Usage.Input - old.Usage.Output
+		calls := next.Usage.ModelCalls - old.Usage.ModelCalls
+		if calls < 0 || tokens < 0 {
+			return errors.New("usage regressed")
+		}
+		failed := next.State == "failed" || next.State == "timed_out"
+		if calls > 0 || tokens > 0 || failed {
+			action := next.Kind
+			if action == "discover" {
+				action = "extract"
+			}
+			if err := local.usage(ctx, next.Source, action, tokens, calls, failed); err != nil {
+				return err
+			}
+		}
+		return tx.Save(next).Error
+	})
+}
+
+/*
+AckTask
+@Description 回收远端断点后标记确认，并清理过期任务。
+@Create OpenCode 2026-12-12
+@Param ctx context.Context 对账上下文
+@Param id string 任务标识
+@Return err error 写入错误
+*/
+func (s *Store) AckTask(ctx context.Context, id string) error {
+	db := s.db.WithContext(ctx)
+	if err := db.Model(&model.AgentTask{}).Where("id = ? AND finished IS NOT NULL", id).Update("ack", true).Error; err != nil {
+		return err
+	}
+	return db.Where("ack AND finished < ?", time.Now().Add(-7*24*time.Hour)).Delete(&model.AgentTask{}).Error
+}
+
+/*
+Campaign
+@Description 重新读取活动以拒绝版本过期的复查结论。
+@Create OpenCode 2026-12-12
+@Param ctx context.Context 对账上下文
+@Param id string 活动编号
+@Return campaign model.Campaign 活动快照
+@Return err error 查询错误
+*/
+func (s *Store) Campaign(ctx context.Context, id string) (model.Campaign, error) {
+	var c model.Campaign
+	err := s.db.WithContext(ctx).Where("id = ?", id).Limit(1).Find(&c).Error
+	return c, err
+}

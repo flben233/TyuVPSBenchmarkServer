@@ -1,0 +1,306 @@
+package test
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"VPSBenchmarkBackend/internal/deals/model"
+	"VPSBenchmarkBackend/internal/deals/service"
+	"VPSBenchmarkBackend/internal/deals/store"
+)
+
+/*
+TestDealsAgentCrossSource
+@Description 论坛、频道和官网链接到同一专页时按活动合并，明确的不同期次仍独立保存。
+@Create OpenCode 2026-12-13
+@Param t *testing.T 测试上下文
+*/
+func TestDealsAgentCrossSource(t *testing.T) {
+	t.Setenv("DEALS_AGENT_SOURCES", "*")
+	ctx := context.Background()
+	db := openDealsTestDB(t)
+	now := time.Now().UTC()
+	cfg := service.Settings{
+		Merchants: []service.Merchant{{ID: "shop", Name: "Shop", Hosts: []string{"shop.test"}}},
+		Sources: []service.Source{
+			{ID: "site", Kind: "page", Name: "Shop", Merchant: "shop", URL: "https://shop.test/sale", CampaignName: "Specials"},
+			{ID: "forum", Kind: "rss", Name: "Forum", Forum: "forum", URL: "https://forum.test/feed"},
+			{ID: "channel", Kind: "telegram", Name: "Channel", Merchant: "shop", URL: "https://t.me/s/shop"},
+		},
+	}
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "POST":
+			w.WriteHeader(202)
+		case strings.HasSuffix(r.URL.Path, "/result"):
+			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/internal/deals/tasks/"), "/result")
+			var task model.AgentTask
+			if err := db.First(&task, "id = ?", id).Error; err != nil {
+				t.Error(err)
+				return
+			}
+			edition := map[string]string{"site": "", "forum": "Ongoing", "channel": strconv.Itoa(now.Year())}[task.Source]
+			fmt.Fprintf(w, `{"documents":[{"url":"https://shop.test/sale","text":"VPS $10 USD per year. Edition B VPS $12 USD per year."}],
+			  "results":[{"item_id":%q,"status":"accepted","offers":[
+			    {"campaign":%q,"edition":%q,"merchant":"Shop","plan":"VPS","price":"10","currency":"USD","billing_months":12,"evidence_url":"https://shop.test/sale","quote":"VPS $10 USD per year"},
+			    {"campaign":"Specials","edition":"Edition B","merchant":"Shop","plan":"VPS","price":"12","currency":"USD","billing_months":12,"evidence_url":"https://shop.test/sale","quote":"Edition B VPS $12 USD per year"}
+			  ]}]}`, task.Items[0].ID, task.Source, edition)
+		default:
+			fmt.Fprintf(w, `{"id":%q,"state":"succeeded"}`, strings.TrimPrefix(r.URL.Path, "/internal/deals/tasks/"))
+		}
+	}))
+	defer api.Close()
+	p, err := service.Open(db, cfg, api.URL, "internal", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range cfg.Sources {
+		d := model.Document{URL: s.URL, Text: "Winter", Links: []string{"https://shop.test/sale"}, Official: s.Kind == "page"}
+		if err = db.Create(&model.Candidate{Key: s.ID, SourceID: s.ID, Hash: s.ID, CollectedAt: now, Document: d}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = p.Publish(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	if err = p.SyncTasks(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var rows []model.Campaign
+	if err = db.Find(&rows).Error; err != nil || len(rows) != 2 {
+		t.Fatalf("edition mismatch: %+v %v", rows, err)
+	}
+	var evidence []model.SourceEvidence
+	if err = db.Find(&evidence).Error; err != nil || len(evidence) != 6 {
+		t.Fatalf("missing source evidence: %+v %v", evidence, err)
+	}
+}
+
+/*
+TestDealsAgentBatch
+@Description 验证批内证据隔离、漏答、重启对账、增量记账与重复投递保护。
+@Create OpenCode 2026-12-12
+@Param t *testing.T 测试上下文
+*/
+func TestDealsAgentBatch(t *testing.T) {
+	t.Setenv("DEALS_AGENT_SOURCES", "news")
+	ctx := context.Background()
+	db := openDealsTestDB(t)
+	now := time.Now().UTC()
+	var submits, reads atomic.Int32
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer internal" {
+			t.Error("missing internal auth")
+		}
+		switch {
+		case r.URL.Path == "/internal/deals/tasks":
+			submits.Add(1)
+			var input map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&input); err != nil || len(input["items"].([]any)) != 3 || input["workflow"] != "read announcement" {
+				t.Error("invalid batch")
+			}
+			w.WriteHeader(202)
+		case strings.HasSuffix(r.URL.Path, "/result"):
+			fmt.Fprint(w, `{"documents":[{"url":"https://shop.test/sale","text":"VPS Sale $10 USD per year"}],
+			"results":[{"item_id":"first","status":"accepted","offers":[{"campaign":"Sale","merchant":"Shop","plan":"VPS","price":"10","currency":"USD","billing_months":12,"evidence_url":"https://shop.test/sale","quote":"VPS Sale $10 USD per year"}]},
+			{"item_id":"other","status":"accepted","offers":[{"campaign":"Other","merchant":"Shop","plan":"VPS","price":"10","currency":"USD","billing_months":12,"evidence_url":"https://shop.test/sale","quote":"VPS Sale $10 USD per year"}]}]}`)
+		case strings.HasSuffix(r.URL.Path, "/ack"):
+			fmt.Fprint(w, `{}`)
+		default:
+			id := strings.TrimPrefix(r.URL.Path, "/internal/deals/tasks/")
+			if reads.Add(1) == 1 {
+				fmt.Fprintf(w, `{"id":%q,"state":"running","events":[{"seq":1,"step":"model_started"}],"usage":{"model_calls":1,"input_tokens":123}}`, id)
+			} else {
+				if r.URL.Query().Get("after_seq") != "1" {
+					t.Error("lost event cursor")
+				}
+				fmt.Fprintf(w, `{"id":%q,"state":"succeeded","events":[{"seq":2,"step":"succeeded"}],"usage":{"model_calls":2,"input_tokens":180,"output_tokens":20}}`, id)
+			}
+		}
+	}))
+	defer api.Close()
+	cfg := service.Settings{
+		Merchants: []service.Merchant{{ID: "shop", Name: "Shop", Hosts: []string{"shop.test"}}},
+		Sources: []service.Source{
+			{ID: "news", Kind: "rss", Merchant: "shop", Name: "News", URL: "https://shop.test/feed", Workflow: "read announcement"},
+			{ID: "sale", Kind: "page", Merchant: "shop", Name: "Shop", URL: "https://shop.test/sale", CampaignName: "Specials"},
+		},
+	}
+	p, err := service.Open(db, cfg, api.URL, "internal", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.Create(&model.SourceProgress{SourceID: "news"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"first", "other", "missing"} {
+		d := model.Document{URL: "https://shop.test/" + key, Text: "News", Official: true}
+		if key == "first" {
+			d.Links = []string{"https://shop.test/sale"}
+		}
+		if err = db.Create(&model.Candidate{Key: key, SourceID: "news", Hash: key, CollectedAt: now, Document: d}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 {
+		if err = p.Publish(ctx, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = p.SyncTasks(ctx); err != nil {
+		t.Fatal(err)
+	}
+	p, err = service.Open(db, service.Settings{}, api.URL, "internal", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		if err = p.SyncTasks(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var task model.AgentTask
+	if err = db.First(&task).Error; err != nil || task.State != "partial" || !task.Ack || len(task.Events) != 2 || submits.Load() != 1 {
+		t.Fatalf("task=%+v err=%v", task, err)
+	}
+	for _, item := range task.Items {
+		if item.ID == "first" {
+			if len(item.Evidence) != 1 || item.Evidence[0] != "shop.test" {
+				t.Fatalf("unexpected evidence: %+v", item)
+			}
+		} else if len(item.Evidence) > 0 {
+			t.Fatalf("other item inherited evidence: %+v", item)
+		}
+	}
+	var progress model.SourceProgress
+	if err = db.First(&progress).Error; err != nil || progress.Tokens != 200 || progress.Calls != 2 {
+		t.Fatalf("usage=%+v %v", progress, err)
+	}
+	var rows []model.Campaign
+	if err = db.Find(&rows).Error; err != nil || len(rows) != 1 || rows[0].Title != "Specials" {
+		t.Fatalf("campaigns=%v %v", rows, err)
+	}
+	var retries []model.Candidate
+	if err = db.Where("retry_after > ?", now).Find(&retries).Error; err != nil || len(retries) != 2 {
+		t.Fatalf("retries=%v %v", retries, err)
+	}
+}
+
+/*
+TestDealsAgentCancellation
+@Description 投递前取消时释放占用且不发布晚到的内容。
+@Create OpenCode 2026-12-12
+@Param t *testing.T 测试上下文
+*/
+func TestDealsAgentCancellation(t *testing.T) {
+	t.Setenv("DEALS_AGENT_SOURCES", "sale")
+	ctx := context.Background()
+	db := openDealsTestDB(t)
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/cancel") {
+			t.Errorf("unexpected %s", r.URL.Path)
+		}
+		w.WriteHeader(404)
+	}))
+	defer api.Close()
+	cfg := service.Settings{Merchants: []service.Merchant{{ID: "shop", Name: "Shop", Hosts: []string{"shop.test"}}}, Sources: []service.Source{{ID: "sale", Kind: "page", Merchant: "shop", Name: "Sale", URL: "https://shop.test/"}}}
+	p, err := service.Open(db, cfg, api.URL, "internal", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	p.Collect(ctx, now)
+	if err = p.Publish(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	s, err := store.Open(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tasks, err := s.Tasks(ctx, true)
+	if err != nil || len(tasks) != 1 || tasks[0].Kind != "discover" {
+		t.Fatalf("expected discover: %v %v", tasks, err)
+	}
+	if err = s.CancelTask(ctx, tasks[0].ID, 12); err != nil {
+		t.Fatal(err)
+	}
+	if err = p.SyncTasks(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var count int64
+	if err = db.Model(&model.TaskClaim{}).Count(&count).Error; err != nil || count != 0 {
+		t.Fatalf("leaked claim %d %v", count, err)
+	}
+	task, err := s.Task(ctx, tasks[0].ID)
+	if err != nil || task.State != "cancelled" || task.Finished == nil {
+		t.Fatalf("cancel failed %+v %v", task, err)
+	}
+}
+
+/*
+TestDealsAgentReview
+@Description 同一页面多活动共享一次复查，拒绝错引与人工下架后的晚到结果。
+@Create OpenCode 2026-12-12
+@Param t *testing.T 测试上下文
+*/
+func TestDealsAgentReview(t *testing.T) {
+	t.Setenv("DEALS_AGENT_SOURCES", "sale")
+	ctx := context.Background()
+	db := openDealsTestDB(t)
+	now := time.Now().UTC()
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "POST":
+			var b map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&b); err != nil || b["type"] != "review" || len(b["items"].([]any)) != 3 {
+				t.Error("not a batch review")
+			}
+			w.WriteHeader(202)
+		case strings.HasSuffix(r.URL.Path, "/result"):
+			fmt.Fprint(w, `{"documents":[{"url":"https://shop.test/","text":"Winter Sale expired. Summer Sale available. Autumn Sale."}],
+			"results":[{"item_id":"1","status":"accepted","review":{"verdict":"invalid","quote":"Winter Sale expired","url":"https://shop.test/"}},
+			{"item_id":"2","status":"accepted","review":{"verdict":"valid","quote":"Summer Sale available","url":"https://shop.test/"}},
+			{"item_id":"3","status":"accepted","review":{"verdict":"valid","quote":"Summer Sale available","url":"https://shop.test/"}}]}`)
+		default:
+			fmt.Fprintf(w, `{"state":"succeeded","id":%q}`, strings.TrimPrefix(r.URL.Path, "/internal/deals/tasks/"))
+		}
+	}))
+	defer api.Close()
+	cfg := service.Settings{Merchants: []service.Merchant{{ID: "shop", Name: "Shop", Hosts: []string{"shop.test"}}}, Sources: []service.Source{{ID: "sale", Kind: "page", Merchant: "shop", Name: "Sale", URL: "https://shop.test/"}}}
+	p, err := service.Open(db, cfg, api.URL, "internal", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for idx, title := range []string{"Winter Sale", "Summer Sale", "Autumn Sale"} {
+		c := model.Campaign{ID: uint(idx + 1), Title: title, Key: title, State: model.Active, MerchantID: "shop", Merchant: "Shop", Confirmed: now, FirstSeen: now}
+		if err = db.Create(&c).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err = db.Create(&model.Offer{CampaignID: c.ID, Key: title, Terms: model.OfferTerms{Plan: "VPS", PurchaseURL: "https://shop.test/"}}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 {
+		if err = p.Recheck(ctx, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = db.Model(&model.Campaign{}).Where("id = 2").Updates(map[string]any{"state": model.Removed, "revision": 1}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err = p.SyncTasks(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var campaigns []model.Campaign
+	if err = db.Order("id").Find(&campaigns).Error; err != nil || len(campaigns) != 3 || campaigns[0].State != model.Ended || campaigns[1].State != model.Removed || campaigns[1].Checked != nil || campaigns[2].Verified != nil || !campaigns[2].NextCheck.After(now) {
+		t.Fatalf("unexpected result %+v %v", campaigns, err)
+	}
+}

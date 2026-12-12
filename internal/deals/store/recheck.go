@@ -44,6 +44,7 @@ Due
 @Param now time.Time 本轮处理时间
 @Return rows []model.Campaign 符合条件的活动
 @Return err error 失败原因，成功为 nil
+@Modify description 跳过已由正式 Agent 占用的活动。
 */
 func (s *Store) Due(ctx context.Context, now time.Time) ([]model.Campaign, error) {
 	db := s.db.WithContext(ctx)
@@ -74,7 +75,9 @@ func (s *Store) Due(ctx context.Context, now time.Time) ([]model.Campaign, error
 	}
 	var rows []model.Campaign
 	disabled := db.Model(&model.Vendor{}).Select("id").Where("disabled")
-	err = db.Where("state IN ? AND next_check <= ? AND merchant_id NOT IN (?)", []string{model.Active, model.Hidden, model.Stock}, now, disabled).Order("next_check,id").Limit(24).Find(&rows).Error
+	err = db.Where("state IN ? AND next_check <= ? AND merchant_id NOT IN (?)", []string{model.Active, model.Hidden, model.Stock}, now, disabled).
+		Where("id NOT IN (?)", db.Model(&model.TaskClaim{}).Select("key").Where("shadow = false")).
+		Order("next_check,id").Limit(24).Find(&rows).Error
 	return rows, err
 }
 

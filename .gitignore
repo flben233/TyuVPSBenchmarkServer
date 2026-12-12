@@ -53,6 +53,7 @@ AGENTS.md
 
 config.json
 /llm/apis.json
+deals-mcp.json
 .opencode/
 .superpowers/
 .zvec-grep/

@@ -141,11 +141,13 @@ ListPendingCandidates
 @Param limit int 本批数量上限
 @Return candidates []model.Candidate 可继续处理的候选批次
 @Return err error 失败原因，成功为 nil
+@Modify description 查询前排除在途正式任务已占用的候选。
 */
 func (s *Store) ListPendingCandidates(ctx context.Context, cutoff, now time.Time, limit int) ([]model.Candidate, error) {
 	var candidates []model.Candidate
 	err := s.db.WithContext(ctx).
 		Where("processed_hash <> hash AND collected_at <= ? AND retry_after <= ?", cutoff, now.UTC()).
+		Where("key NOT IN (?)", s.db.Model(&model.TaskClaim{}).Select("key").Where("shadow = false")).
 		Order("collected_at, published_at DESC, key").Limit(limit).Find(&candidates).Error
 	return candidates, err
 }
@@ -221,12 +223,29 @@ Usage
 @Param tokens int 本次模型消耗的 token 数
 @Param failed bool 本次调用是否失败
 @Return err error 失败原因，成功为 nil
+@Modify description 单次推理与异步任务共用增量记账。
 */
 func (s *Store) Usage(ctx context.Context, id, action string, tokens int, failed bool) error {
+	return s.usage(ctx, id, action, tokens, 1, failed)
+}
+
+/*
+usage
+@Description 按实际推理次数和 token 增量计费。
+@Create OpenCode 2026-12-12
+@Param ctx context.Context 记账上下文
+@Param id string 来源标识
+@Param action string 操作类型
+@Param tokens int 新增 token
+@Param calls int 新增推理次数
+@Param failed bool 是否失败
+@Return err error 写入错误
+*/
+func (s *Store) usage(ctx context.Context, id, action string, tokens, calls int, failed bool) error {
 	return s.db.WithContext(ctx).Transaction(func(db *gorm.DB) error {
-		updates := map[string]any{"tokens": gorm.Expr("coalesce(tokens,0) + ?", tokens), "calls": gorm.Expr("coalesce(calls,0) + 1")}
+		updates := map[string]any{"tokens": gorm.Expr("coalesce(tokens,0) + ?", tokens), "calls": gorm.Expr("coalesce(calls,0) + ?", calls)}
 		if column := map[string]string{"screen": "screen_calls", "extract": "extract_calls", "review": "review_calls"}[action]; column != "" {
-			updates[column] = gorm.Expr("coalesce(" + column + ",0) + 1")
+			updates[column] = gorm.Expr("coalesce("+column+",0) + ?", calls)
 		}
 		if failed {
 			updates["model_errors"] = gorm.Expr("coalesce(model_errors,0) + 1")

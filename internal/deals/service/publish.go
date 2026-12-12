@@ -21,6 +21,7 @@ Publish
 @Param now time.Time 本轮处理时间
 @Return err error 失败原因，成功为 nil
 @Modify description 导入时中止旧版提取任务。
+@Modify description 先按来源组批投递 Agent，只在未切换或对照来源运行旧流程。
 */
 func (p *Pipeline) Publish(ctx context.Context, now time.Time) error {
 	if !p.publishMu.TryLock() {
@@ -50,6 +51,10 @@ func (p *Pipeline) Publish(ctx context.Context, now time.Time) error {
 			continue
 		}
 		enabled = append(enabled, c)
+	}
+	enabled, err = p.batchCandidates(ctx, enabled, now.UTC())
+	if err != nil {
+		return err
 	}
 	skip, err := p.screen(ctx, enabled, now)
 	if err != nil {
@@ -157,6 +162,7 @@ acceptOffers
 @Param now time.Time 本轮处理时间
 @Param merchants map[string]Merchant 按域名索引的商家
 @Return items []model.OfferWithEvidence 已通过证据检查的报价
+@Modify description 对已配置固定名称的官网专页统一跨来源活动名。
 */
 func (p *Pipeline) acceptOffers(source Source, candidate model.Candidate, documents []model.Document, offers []extractedOffer, now time.Time, merchants map[string]Merchant) []model.OfferWithEvidence {
 	results := make([]model.OfferWithEvidence, 0, len(offers))
@@ -187,6 +193,16 @@ func (p *Pipeline) acceptOffers(source Source, candidate model.Candidate, docume
 			draft.RenewalPrice, draft.RenewalCurrency, draft.RenewalMonths = "", "", nil
 		}
 		merchant, kind := p.identifyMerchant(source, candidate.Author, document, draft.Merchant)
+		// 转发文案经常把套餐名当作活动名。只有管理员明确标记的官网专页可统一名称，
+		// 没有明示期次的专页使用原始年份，避免转发者把套餐名或“常年”当作期次。
+		if kind == "website" {
+			if name := p.campaignNames[canonicalURL(document.URL)]; name != "" {
+				draft.Campaign = name
+				if !strings.Contains(labelKey(evidence), labelKey(draft.Edition)) {
+					draft.Edition = ""
+				}
+			}
+		}
 		if kind == "email" && (!draft.PublicPromotion || privateSubject.MatchString(quote) || privateLine.MatchString(quote)) {
 			continue
 		}

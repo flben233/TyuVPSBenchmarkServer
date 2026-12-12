@@ -49,14 +49,19 @@ indexSettings
 @Description 构建只读查找表。运行时仅在持有配置写锁且数据库提交成功后调用。
 @Create OpenCode 2026-12-12 20:11:26
 @Param settings Settings 完整来源及商家配置
+@Modify description 建立官网单活动专页的名称索引。
 */
 func (p *Pipeline) indexSettings(settings Settings) {
 	p.settings = settings
 	p.sourceByID = make(map[string]Source, len(settings.Sources))
+	p.campaignNames = make(map[string]string)
 	p.merchantByID = make(map[string]Merchant, len(settings.Merchants))
 	p.merchantHost = make(map[string]Merchant)
 	for _, s := range settings.Sources {
 		p.sourceByID[s.ID] = s
+		if s.CampaignName != "" {
+			p.campaignNames[canonicalURL(s.URL)] = s.CampaignName
+		}
 	}
 	for _, m := range settings.Merchants {
 		p.merchantByID[m.ID] = m

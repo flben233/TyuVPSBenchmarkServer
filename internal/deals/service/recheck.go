@@ -18,6 +18,8 @@ var endedText = regexp.MustCompile(`(?i)(expired|no longer valid|(?:sale|promoti
 var availableText = regexp.MustCompile(`(?i)(\bin stock\b|\bavailable\b|order now|buy now|add to cart|有货|现货|补货|立即购买)`)
 var loginRequired = regexp.MustCompile(`(?i)(sign in to|login required|must (?:login|log in)|not eligible|minimum (?:order|spend)|请先登录|登录后使用|不符合条件)`)
 var couponApplied = regexp.MustCompile(`(?i)(applied|redeemed|accepted|折扣已生效|已使用|已应用)`)
+var couponRejected = regexp.MustCompile(`(?i)(\bnot\b|\bfailed\b|invalid|expired|未生效|未应用|无效|失败|过期)`)
+var billingCycles = map[int]string{1: "monthly", 3: "quarterly", 6: "semiannually", 12: "annually", 24: "biennially", 36: "triennially"}
 
 /*
 Recheck
@@ -27,6 +29,7 @@ Recheck
 @Param now time.Time 本轮处理时间
 @Return err error 失败原因，成功为 nil
 @Modify description 复查期间固定来源配置，导入时取消旧任务。
+@Modify description 按商家和来源拆分批量 Agent 与旧版复查。
 */
 func (p *Pipeline) Recheck(ctx context.Context, now time.Time) error {
 	if !p.recheckMu.TryLock() {
@@ -37,6 +40,10 @@ func (p *Pipeline) Recheck(ctx context.Context, now time.Time) error {
 	defer done()
 	now = now.UTC()
 	rows, err := p.store.Due(ctx, now)
+	if err != nil {
+		return err
+	}
+	rows, err = p.batchReviews(ctx, rows, now)
 	if err != nil {
 		return err
 	}
@@ -83,6 +90,7 @@ review
 @Return result store.Review 活动与明细的核验结果
 @Return err error 失败原因，成功为 nil
 @Modify description 不再通过已移除的来源访问上游页面。
+@Modify description 将复查证据核验交给共用的 validateReview。
 */
 func (p *Pipeline) review(ctx context.Context, c model.Campaign, now time.Time, cache map[string]model.Document) (store.Review, error) {
 	unknown := store.Review{Verdict: "unknown", Reason: "缺少当前活动的有效证据"}
@@ -195,44 +203,66 @@ func (p *Pipeline) review(ctx context.Context, c model.Campaign, now time.Time, 
 	if err := p.ask(ctx, src.ID, "review", input, &r); err != nil {
 		return unknown, err
 	}
+	return validateReview(c, rows, docs, cartURL, cartOption, r), nil
+}
+
+/*
+validateReview
+@Description 新旧链路共用相同的逐项价格、库存、券码和原文证据校验。
+@Create OpenCode 2026-12-12
+@Param c model.Campaign 当前活动
+@Param rows []model.Offer 活动下的报价
+@Param docs []model.Document 本轮访问证据
+@Param cartURL string 购物车证据标识
+@Param cartOption uint 试券的报价 ID
+@Param r store.Review 待验证结论
+@Return review store.Review 经核验的结论
+*/
+func validateReview(c model.Campaign, rows []model.Offer, docs []model.Document, cartURL string, cartOption uint, r store.Review) store.Review {
+	unknown := store.Review{Verdict: "unknown", Reason: "缺少当前活动的有效证据"}
+	ids := make([]uint, len(rows))
+	for i, o := range rows {
+		ids[i] = o.ID
+	}
 	i := slices.IndexFunc(docs, func(d model.Document) bool {
 		return d.URL == r.URL && (quoted(d.Text, r.Quote) || (r.Image > 0 && r.Image <= len(d.Images) && r.Quote != ""))
 	})
 	if i < 0 || loginRequired.MatchString(r.Quote) {
-		return unknown, nil
+		return unknown
 	}
 	text := docs[i].Text
 	if r.Image > 0 {
 		text = r.Quote
 	}
 	r.Method = "website"
-	if r.URL == cartURL {
+	if cartURL != "" && r.URL == cartURL {
 		r.Method = "cart"
-		if loginRequired.MatchString(text) || (r.Verdict == "valid" && !couponApplied.MatchString(r.Quote)) {
-			return unknown, nil
+		idx := slices.Index(ids, cartOption)
+		if idx < 0 || rows[idx].Terms.Coupon == "" || loginRequired.MatchString(text) || !strings.Contains(labelKey(r.Quote), labelKey(rows[idx].Terms.Coupon)) {
+			return unknown
 		}
-		if r.Verdict == "invalid" && !strings.Contains(labelKey(r.Quote), labelKey(rows[0].Terms.Coupon)) {
-			return unknown, nil
+		if r.Verdict == "valid" && (!couponApplied.MatchString(r.Quote) || couponRejected.MatchString(r.Quote)) {
+			return unknown
 		}
 	} else if len(rows) > 0 && rows[0].Terms.Coupon != "" {
 		if !strings.Contains(labelKey(r.Quote), labelKey(rows[0].Terms.Coupon)) {
-			return unknown, nil
+			return unknown
 		}
 	} else if !strings.Contains(labelKey(text), labelKey(c.Title)) {
-		return unknown, nil
+		return unknown
 	}
 	switch r.Verdict {
 	case "invalid":
 		if !endedText.MatchString(r.Quote) || (r.Method != "cart" && len(rows) > 0 && rows[0].Terms.Coupon == "" && !strings.Contains(labelKey(r.Quote), labelKey(c.Title))) {
-			return unknown, nil
+			return unknown
 		}
 	case "sold_out":
 		if !soldOutText.MatchString(r.Quote) || r.Method == "cart" {
-			return unknown, nil
+			return unknown
 		}
 	case "valid":
 	default:
-		return unknown, nil
+		return unknown
 	}
 	var valid []store.OptionReview
 	for _, o := range r.Options {
@@ -263,13 +293,13 @@ func (p *Pipeline) review(ctx context.Context, c model.Campaign, now time.Time, 
 	}
 	r.Options = valid
 	if r.Verdict == "sold_out" && len(rows) > 1 && len(valid) != len(rows) {
-		return unknown, nil
+		return unknown
 	}
 	if c.State == model.Stock && r.Verdict == "valid" && !slices.ContainsFunc(valid, func(v store.OptionReview) bool { return v.Availability == "available" }) {
-		return unknown, nil
+		return unknown
 	}
 	r.Reason = limitText(r.Reason+" · "+r.Quote, 600)
-	return r, nil
+	return r
 }
 
 /*
@@ -281,6 +311,7 @@ tryCoupon
 @Param t model.OfferTerms 待核验的报价条款
 @Return doc model.Document 可引用的证据快照
 @Return err error 失败原因，成功为 nil
+@Modify description 新旧购物车证据共用账期映射。
 */
 func (p *Pipeline) tryCoupon(ctx context.Context, s Source, t model.OfferTerms) (model.Document, error) {
 	u, ok := publicURL(t.PurchaseURL)
@@ -289,7 +320,7 @@ func (p *Pipeline) tryCoupon(ctx context.Context, s Source, t model.OfferTerms) 
 	}
 	q := u.Query()
 	if t.BillingMonths != nil {
-		cycle := map[int]string{1: "monthly", 3: "quarterly", 6: "semiannually", 12: "annually", 24: "biennially", 36: "triennially"}[*t.BillingMonths]
+		cycle := billingCycles[*t.BillingMonths]
 		if cycle == "" || (q.Get("billingcycle") != "" && !strings.EqualFold(q.Get("billingcycle"), cycle)) {
 			return model.Document{}, errors.New("unknown or conflicting billing cycle")
 		}
