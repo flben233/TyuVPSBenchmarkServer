@@ -246,6 +246,7 @@ keepItem
 @Param articleFailures *int 本轮正文访问失败计数
 @Return err error 失败原因，成功为 nil
 @Modify description 单独记录图片快照时间，复用缓存不再依赖内容变更时间。
+@Modify description 同一论坛的重复订阅不能仅因工作流不同而覆盖原来源的处理进度。
 */
 func (p *Pipeline) keepItem(ctx context.Context, source Source, item sourceItem, now time.Time, articleFailures *int) error {
 	if item.Document.Text == "" && len(item.Document.Images) == 0 {
@@ -311,7 +312,19 @@ func (p *Pipeline) keepItem(ctx context.Context, source Source, item sourceItem,
 			}
 		}
 	}
-	newHash := hashText(hashDocument(item.Document, item.Author), source.Workflow)
+	content := hashDocument(item.Document, item.Author)
+	// 同帖跨订阅时按原来源的工作流比较版本，正文变化或原来源停用才允许接管。
+	if owner, ok := p.sourceByID[previous.SourceID]; ok && source.Forum != "" && owner.Forum == source.Forum &&
+		owner.ID != source.ID && hashText(content, owner.Workflow) == previous.Hash {
+		state, err := p.store.GetSourceProgress(ctx, owner.ID)
+		if err != nil {
+			return err
+		}
+		if !state.Disabled && !p.store.Disabled(ctx, owner.Merchant) {
+			return nil
+		}
+	}
+	newHash := hashText(content, source.Workflow)
 	collectedAt := now
 	retryAfter := time.Time{}
 	if newHash == previous.Hash {

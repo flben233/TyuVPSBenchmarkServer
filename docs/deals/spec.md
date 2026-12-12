@@ -102,6 +102,9 @@ Agent 负责识别购买链接，并参考商家后台示例为新格式提出�
 
 网关等待非流式响应超时时，可在部署 `.env` 设置 `DEALS_LLM_STREAM=1` 并重建 `llm`。仅改变 Deals 与模型之间的通信方式，需网关支持 OpenAI SSE 和 `stream_options.include_usage`；默认关闭。同步接口仍在收到完整结果并校验后才返回 JSON。
 
+- 如果流式首包很快，但模型长时间推理，可设置 `DEALS_LLM_REASONING_EFFORT=low`。同步接口和 Deep Agent 均使用该参数；留空时不传 `reasoning_effort`，由模型决定。同步流式请求仍有 100 秒总时限。
+- 对不支持图片的模型，可开启 `DEALS_EXTRACT_TEXT_ONLY=1`。仅同步 `/extract` 忽略配图，拒绝引用未发送的图片。带图邮件和带图且正文不足 20 个字符的文档仍需视觉模型，会保留待重试。原图快照仍在，纯文字提取可能遗漏仅在海报中标出的优惠。默认关闭。修改以上配置后重建 `llm`。
+
 ### Deep Agent 灰度配置
 
 1. 保持 `DEALS_LLM_BASE_URL`、`DEALS_LLM_API_KEY`、`DEALS_LLM_MODEL` 使用同一私有模型。Compose 读取部署目录 `.env`，`DEALS_INTERNAL_TOKEN` 供 Go 和 Python 内网通信。

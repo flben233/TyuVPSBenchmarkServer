@@ -116,6 +116,62 @@ func TestDealsRackNerdCollectsPriceSection(t *testing.T) {
 }
 
 /*
+TestDealsForumSharedTopic
+@Description 验证同一首帖在不同工作流间切换时保留处理进度，正文变化后仍可重新提取。
+@Create OpenCode 2026-12-13
+@Param t *testing.T 测试上下文
+*/
+func TestDealsForumSharedTopic(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	db := openDealsTestDB(t)
+	sources := []service.Source{
+		{ID: "offers", Name: "Offers", Kind: "rss", Forum: "let", URL: "https://forum.test/offers", Workflow: "Extract offers"},
+		{ID: "community", Name: "Community", Kind: "rss", Forum: "let", URL: "https://forum.test/community", Workflow: "Screen community posts"},
+	}
+	active, price := "/offers", "12"
+	client := &http.Client{Transport: dealsTransport(func(req *http.Request) (*http.Response, error) {
+		item := ""
+		if req.URL.Path == active {
+			item = `<item><title>Winter VPS</title><link>https://forum.test/discussion/22/sale</link><description>Sale $` + price + ` per year</description></item>`
+		}
+		return &http.Response{StatusCode: 200, Request: req, Body: io.NopCloser(strings.NewReader("<rss><channel>" + item + "</channel></rss>"))}, nil
+	})}
+	p, err := service.Open(db, service.Settings{Sources: sources}, "", "", client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	collect := func(at time.Time) model.Candidate {
+		p.Collect(ctx, at)
+		var rows []model.Candidate
+		if err := db.Find(&rows).Error; err != nil || len(rows) != 1 {
+			t.Fatalf("expected one shared topic, got %d: %v", len(rows), err)
+		}
+		return rows[0]
+	}
+	first := collect(now)
+	retry := now.Add(15 * time.Minute)
+	if err := db.Model(&first).Updates(map[string]any{"retry_after": retry, "resume": []byte("checkpoint")}).Error; err != nil {
+		t.Fatal(err)
+	}
+	active = "/community"
+	same := collect(now.Add(6 * time.Minute))
+	if same.SourceID != first.SourceID || same.Hash != first.Hash || !same.RetryAfter.Equal(retry) || string(same.Resume) != "checkpoint" {
+		t.Fatal("an overlapping feed changed ownership or reset retry progress")
+	}
+	if err := db.Model(&first).Update("processed_hash", first.Hash).Error; err != nil {
+		t.Fatal(err)
+	}
+	if done := collect(now.Add(12 * time.Minute)); done.Hash != done.ProcessedHash || !done.CollectedAt.Equal(first.CollectedAt) {
+		t.Fatal("an unchanged post was requeued")
+	}
+	price = "15"
+	if changed := collect(now.Add(18 * time.Minute)); changed.Hash == first.Hash || !changed.RetryAfter.IsZero() || len(changed.Resume) != 0 {
+		t.Fatal("a real price change must invalidate the old progress")
+	}
+}
+
+/*
 TestDealsLETUsesFirstPostTime
 @Description 验证回复时间不能使旧的 LET 首帖重新上架。
 @Create ShirakawaTyu 2026-12-09 23:51:40

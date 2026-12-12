@@ -57,7 +57,11 @@ class Offer(BaseModel):
     availability: Literal["unknown", "available", "sold_out", "expired"] = "unknown"
     purchase_url: URL = ""
     evidence_url: URL
-    quote: str = Field(min_length=1, max_length=1000)
+    quote: str = Field(
+        min_length=1, max_length=1000,
+        description="One exact substring of the evidence. Copy just the price line or coupon sentence. "
+                    "Never splice excerpts with ... or translate.",
+    )
 
 
 class Extraction(BaseModel):
