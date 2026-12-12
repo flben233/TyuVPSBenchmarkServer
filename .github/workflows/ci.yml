@@ -75,8 +75,8 @@ jobs:
         with:
           persist-credentials: false
       - run: |
-          docker compose -f deploy/docker-compose.yml.server config --quiet
-          docker compose -f deploy/docker-compose.yml.server -f deploy/docker-compose.yml.dev config --quiet
+          docker compose -f deploy/docker-compose.yml.server --profile deals-browser config --quiet
+          docker compose -f deploy/docker-compose.yml.server -f deploy/docker-compose.yml.dev --profile deals-browser config --quiet
         env:
           NUXT_PUBLIC_GITHUB_CLIENT_ID: ci
           DEV_QUESTDB_USER: ci

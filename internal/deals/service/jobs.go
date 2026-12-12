@@ -15,34 +15,48 @@ import (
 
 var scheduled *Pipeline
 
+/*
+init
+@Description 注册模块初始化器和两个独立的分钟级定时入口。
+@Create ShirakawaTyu 2026-12-09 23:51:40
+*/
 func init() {
 	common.RegisterDBInitializer(InitializeDeals)
 	common.RegisterCronJob(time.Minute, recheckDeals)
 	common.RegisterCronJob(time.Minute, publishDeals)
 }
 
+/*
+InitializeDeals
+@Description 用公共 SQLite 恢复来源和开关，在关闭调度时保留管理能力。
+@Create ShirakawaTyu 2026-12-09 23:51:40
+@Param _ string 公共初始化器提供的数据库路径，当前复用公共连接
+@Return err error 失败原因，成功为 nil
+@Modify description 从 SQLite 加载配置，启停开关仅控制调度。
+*/
 func InitializeDeals(_ string) error {
-	settings := Settings{}
 	enabled, _ := strconv.ParseBool(os.Getenv("DEALS_ENABLED"))
-	modelURL := ""
+	// 总开关只控制定时任务，关闭采集后管理员仍可管理 SQLite 中的来源。
+	var modelURL string
 	if enabled {
-		loaded, err := LoadSettings(os.Getenv("DEALS_SOURCES_PATH"))
-		if err != nil {
-			log.Printf("deals disabled: %v", err)
-		} else {
-			settings = loaded
-			modelURL = firstText(strings.TrimSpace(os.Getenv("DEALS_LLM_URL")), config.Get().LLMBackendURL)
-		}
+		modelURL = firstText(strings.TrimSpace(os.Getenv("DEALS_LLM_URL")), config.Get().LLMBackendURL)
 	}
-	pipeline, err := Open(common.GetDB(), settings, modelURL, os.Getenv("DEALS_INTERNAL_TOKEN"), nil)
+	pipeline, err := Open(common.GetDB(), Settings{}, modelURL, os.Getenv("DEALS_INTERNAL_TOKEN"), nil)
 	if err == nil {
+		pipeline.enabled = enabled
 		scheduled = pipeline
 	}
 	return err
 }
 
+/*
+recheckDeals
+@Description 在独立超时内复查到期的活动及库存。
+@Create ShirakawaTyu 2026-12-12 15:44:19
+@Modify description 按全局调度开关决定是否运行。
+*/
 func recheckDeals() {
-	if scheduled == nil || len(scheduled.settings.Sources) == 0 {
+	if scheduled == nil || !scheduled.enabled {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
@@ -52,8 +66,14 @@ func recheckDeals() {
 	}
 }
 
+/*
+publishDeals
+@Description 先轮询来源，再异步处理上新批次，避免模型耗时阻塞下一轮采集。
+@Create ShirakawaTyu 2026-12-09 23:51:40
+@Modify description 允许空库启动后通过管理员导入来源。
+*/
 func publishDeals() {
-	if scheduled == nil || len(scheduled.settings.Sources) == 0 {
+	if scheduled == nil || !scheduled.enabled {
 		return
 	}
 	collect, cancelCollect := context.WithTimeout(context.Background(), 4*time.Minute)

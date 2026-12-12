@@ -2,122 +2,161 @@ package model
 
 import "time"
 
+// Document 交给提取或复查模型的证据快照。
 type Document struct {
-	URL          string            `json:"url"`
-	Text         string            `json:"text"`
-	Links        []string          `json:"links"`
-	Official     bool              `json:"official"`
-	PublishedAt  *time.Time        `json:"published_at,omitempty"`
-	Images       []string          `json:"images,omitempty"`
-	Labels       map[string]string `json:"labels,omitempty"`
-	Parent       string            `json:"parent,omitempty"`
-	View         string            `json:"view,omitempty"`
-	BeforeCoupon string            `json:"before_coupon,omitempty"`
+	URL          string            `json:"url"`                     // 公开来源链接
+	Text         string            `json:"text"`                    // 清洗后的正文
+	Links        []string          `json:"links"`                   // 正文中可追溯的链接
+	Official     bool              `json:"official"`                // 是否来自登记的官网
+	PublishedAt  *time.Time        `json:"published_at,omitempty"`  // 原文发布时间
+	Images       []string          `json:"images,omitempty"`        // 图片链接或内联图片快照
+	Labels       map[string]string `json:"labels,omitempty"`        // 链接对应的可见文字
+	Parent       string            `json:"parent,omitempty"`        // 上一跳证据地址
+	View         string            `json:"view,omitempty"`          // 浏览器视图或图片位置
+	BeforeCoupon string            `json:"before_coupon,omitempty"` // 匿名购物车用券前的价格证据
 }
 
+// Candidate 一个来源条目的当前版本、处理进度和重试状态。
 type Candidate struct {
-	Key            string `gorm:"primaryKey"`
-	SourceID       string `gorm:"index"`
-	ItemID         string
-	Title          string
-	Author         string
-	PublishedAt    time.Time
-	Document       Document `gorm:"serializer:json;type:text"`
-	PreviewHash    string
-	Hash           string
-	ProcessedHash  string
-	CollectedAt    time.Time `gorm:"index"`
-	ArticleReadAt  time.Time
-	ArticleTriedAt time.Time
-	RetryAfter     time.Time
-	Resume         []byte
+	Key            string    `gorm:"primaryKey"` // 业务去重键
+	SourceID       string    `gorm:"index"`      // 所属采集源 ID
+	ItemID         string    // 来源内稳定条目标识
+	Title          string    // 活动或条目标题
+	Author         string    // 原文发布账号
+	PublishedAt    time.Time // 原文发布时间
+	Document       Document  `gorm:"serializer:json;type:text"` // 本次采集的原文快照
+	PreviewHash    string    // 下钻和下载图片前的摘要指纹
+	Hash           string    // 当前交给模型的内容版本
+	ProcessedHash  string    // 已完成处理的内容版本
+	CollectedAt    time.Time `gorm:"index"` // 内容发生实质变化的时间
+	ImagesReadAt   time.Time // 最近一次成功获取快照，与内容发生变化的时间分开
+	ArticleReadAt  time.Time // 最近成功读取正文的时间
+	ArticleTriedAt time.Time // 最近一次尝试读取正文的时间
+	RetryAfter     time.Time // 最早重试时间
+	Resume         []byte    // 多轮提取的可恢复断点
 }
 
+/*
+TableName
+@Description 指定 Candidate 对应的 SQLite 表名。
+@Create ShirakawaTyu 2026-12-09 23:51:40
+@Return table string 数据库表名
+*/
 func (Candidate) TableName() string { return "deals_candidates" }
 
+// SourceProgress 独立于清单保存的来源开关、进度和健康指标。
 type SourceProgress struct {
-	SourceID      string `gorm:"primaryKey"`
-	Cursor        string
-	NextPoll      time.Time
-	Disabled      bool
-	Failures      int
-	EmptyPolls    int
-	Problem       string
-	LastSuccess   *time.Time
-	LastDiscovery *time.Time
-	LastAlert     *time.Time
-	Calls         int64
-	Tokens        int64
-	ScreenCalls   int64
-	ExtractCalls  int64
-	ReviewCalls   int64
-	ModelErrors   int64
+	SourceID      string     `gorm:"primaryKey"` // 所属采集源 ID
+	Cursor        string     // 上次成功采集的位置
+	NextPoll      time.Time  // 下次轮询时间
+	Disabled      bool       // 是否暂停该目标
+	Failures      int        // 连续采集失败次数
+	EmptyPolls    int        // 连续未发现条目的次数
+	Problem       string     // 当前需要排查的问题
+	LastSuccess   *time.Time // 最近采集成功时间
+	LastDiscovery *time.Time // 最近发布优惠时间
+	LastAlert     *time.Time // 最近故障告警时间
+	Calls         int64      // 模型调用总数
+	Tokens        int64      // 已消耗的模型 token
+	ScreenCalls   int64      // 批量初筛次数
+	ExtractCalls  int64      // 提取调用次数
+	ReviewCalls   int64      // 复查调用次数
+	ModelErrors   int64      // 模型调用失败次数
 }
 
+/*
+TableName
+@Description 指定 SourceProgress 对应的 SQLite 表名。
+@Create ShirakawaTyu 2026-12-09 23:51:40
+@Return table string 数据库表名
+*/
 func (SourceProgress) TableName() string { return "deals_source_progress" }
 
+// OfferTerms 套餐报价或无需指定套餐的通用活动条款。
 type OfferTerms struct {
-	Plan            string `json:"plan"`
-	SKU             string `json:"sku,omitempty"`
-	Region          string `json:"region,omitempty"`
-	Configuration   string `json:"configuration,omitempty"`
-	Price           string `json:"price"`
-	Currency        string `json:"currency"`
-	BillingMonths   *int   `json:"billing_months"`
-	RenewalPrice    string `json:"renewal_price,omitempty"`
-	RenewalCurrency string `json:"renewal_currency,omitempty"`
-	RenewalMonths   *int   `json:"renewal_months,omitempty"`
-	Coupon          string `json:"coupon,omitempty"`
-	Conditions      string `json:"conditions,omitempty"`
-	Eligibility     string `json:"eligibility,omitempty"`
-	PurchaseURL     string `json:"purchase_url,omitempty"`
+	Plan            string `json:"plan"`                       // 套餐名称
+	SKU             string `json:"sku,omitempty"`              // 商家标注的商品编号
+	Region          string `json:"region,omitempty"`           // 可用机房或区域
+	Configuration   string `json:"configuration,omitempty"`    // 套餐资源配置
+	Price           string `json:"price"`                      // 首期实付金额
+	Currency        string `json:"currency"`                   // 实付币种
+	BillingMonths   *int   `json:"billing_months"`             // 首期月数，未提供时为空
+	RenewalPrice    string `json:"renewal_price,omitempty"`    // 续费金额
+	RenewalCurrency string `json:"renewal_currency,omitempty"` // 续费币种
+	RenewalMonths   *int   `json:"renewal_months,omitempty"`   // 续费周期月数
+	Coupon          string `json:"coupon,omitempty"`           // 优惠码
+	Conditions      string `json:"conditions,omitempty"`       // 适用条件和限制
+	Eligibility     string `json:"eligibility,omitempty"`      // 适用人群
+	PurchaseURL     string `json:"purchase_url,omitempty"`     // 对应套餐的购买链接
 }
 
+// Offer 归属于单个活动的报价明细。
 type Offer struct {
-	ID           uint
-	CampaignID   uint   `gorm:"index"`
-	Key          string `gorm:"uniqueIndex"`
-	PlanKey      string `gorm:"index"`
-	ProductID    string
-	MerchantID   string
-	Merchant     string
-	Terms        OfferTerms `gorm:"embedded"`
-	ExpiresAt    *time.Time
-	Availability string
-	VerifiedAt   *time.Time
-	EvidenceRank int
-	OffersSeenAt time.Time
-	ChangedAt    time.Time `gorm:"index"`
+	ID           uint       // 记录标识
+	CampaignID   uint       `gorm:"index"`       // 所属活动 ID
+	Key          string     `gorm:"uniqueIndex"` // 业务去重键
+	PlanKey      string     `gorm:"index"`       // 活动内同款套餐的匹配键
+	ProductID    string     // 购买链接中的商品标识
+	MerchantID   string     // 商家注册标识
+	Merchant     string     // 商家名称
+	Terms        OfferTerms `gorm:"embedded"` // 价格与结算条款
+	ExpiresAt    *time.Time // 明确的截止时间
+	Availability string     // 当前库存或失效状态
+	VerifiedAt   *time.Time // 最近核验时间
+	EvidenceRank int        // 多来源冲突时的证据优先级
+	OffersSeenAt time.Time  // 当前条款的证据时间
+	ChangedAt    time.Time  `gorm:"index"` // 最近一次明细变更时间
 }
 
+/*
+TableName
+@Description 指定 Offer 对应的 SQLite 表名。
+@Create ShirakawaTyu 2026-12-09 23:51:40
+@Return table string 数据库表名
+*/
 func (Offer) TableName() string { return "deals_offers" }
 
+// SourceEvidence 将报价与可追溯的原文片段关联。
 type SourceEvidence struct {
-	DealID       uint      `gorm:"primaryKey" json:"-"`
-	Key          string    `gorm:"primaryKey;index" json:"-"`
-	Kind         string    `gorm:"index" json:"kind"`
-	Name         string    `json:"name"`
-	URL          string    `json:"url"`
-	Author       string    `json:"author,omitempty"`
-	Quote        string    `json:"quote,omitempty"`
-	SeenAt       time.Time `json:"seen_at"`
-	DocumentHash string    `json:"-"`
-	SourceID     string    `json:"-"`
-	Path         []string  `gorm:"serializer:json" json:"-"`
-	View         string    `json:"view,omitempty"`
+	DealID       uint      `gorm:"primaryKey" json:"-"`       // 对应报价明细 ID
+	Key          string    `gorm:"primaryKey;index" json:"-"` // 业务去重键
+	Kind         string    `gorm:"index" json:"kind"`         // 来源类别
+	Name         string    `json:"name"`                      // 展示名称
+	URL          string    `json:"url"`                       // 公开来源链接
+	Author       string    `json:"author,omitempty"`          // 原文发布账号
+	Quote        string    `json:"quote,omitempty"`           // 支撑结论的原文摘录
+	SeenAt       time.Time `json:"seen_at"`                   // 取得证据的时间
+	DocumentHash string    `json:"-"`                         // 证据快照指纹
+	SourceID     string    `json:"-"`                         // 所属采集源 ID
+	Path         []string  `gorm:"serializer:json" json:"-"`  // 跟进到当前证据的上游链接
+	View         string    `json:"view,omitempty"`            // 浏览器视图或图片位置
 }
 
+/*
+TableName
+@Description 指定 SourceEvidence 对应的 SQLite 表名。
+@Create ShirakawaTyu 2026-12-09 23:51:40
+@Return table string 数据库表名
+*/
 func (SourceEvidence) TableName() string { return "deals_evidence" }
 
+// OfferWithEvidence 一次发布需要共同提交的报价及其证据。
 type OfferWithEvidence struct {
-	Record      Offer
-	Evidence    SourceEvidence
-	CampaignKey string
-	Title       string
-	Host        string
-	Additional  []SourceEvidence
+	Record      Offer            // 待写入的套餐明细
+	Evidence    SourceEvidence   // 主要来源证据
+	CampaignKey string           // 跨源归并活动的业务键
+	Title       string           // 活动或条目标题
+	Host        string           // 注册官网域名
+	Additional  []SourceEvidence // 补充证据列表
 }
 
+/*
+IsInactive
+@Description 判断报价是否已售罄或失效，避免将其记为可买价格。
+@Create ShirakawaTyu 2026-12-09 23:51:40
+@Param availability string 当前明细的可用状态
+@Return inactive bool 是否不可购买
+*/
 func IsInactive(availability string) bool {
 	return availability == "sold_out" || availability == "expired"
 }

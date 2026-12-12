@@ -61,6 +61,9 @@ services:
       MCP_SERVER_URL: http://backend:12346/mcp
       REDIS_URL: ${DEV_REDIS_URL:?set DEV_REDIS_URL}
 
+  deals-browser:
+    image: ${DEALS_BROWSER_IMAGE:-ghcr.io/flben233/lolicon-vps/deals-browser:dev}
+
   frontend:
     image: ${FRONTEND_IMAGE:-ghcr.io/flben233/lolicon-vps/frontend:dev}
     ports: !reset []

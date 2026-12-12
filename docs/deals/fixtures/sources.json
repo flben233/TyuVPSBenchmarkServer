@@ -5,11 +5,11 @@
   "https://lowendtalk.com/discussions/feed.rss": "<rss><channel><item><title>Winter VPS</title><link>https://lowendtalk.com/discussion/12/winter</link></item><item><title>Which VPS?</title><link>https://lowendtalk.com/discussion/13/which</link></item></channel></rss>",
   "https://lowendtalk.com/discussion/12/winter": "<div class='ItemDiscussion'><div class='Message'>Winter VPS 25% off with coupon SNOW25</div></div><div class='Message'>Reply: unrelated plan $1</div>",
   "https://lowendtalk.com/discussion/13/which": "<div class='ItemDiscussion'><div class='Message'>Which VPS should I buy?</div></div>",
-  "https://www.racknerd.com/specials/": "<main><div id='plans'><h2>Specials</h2><p>Winter VPS $18 USD / year <a href='https://my.racknerd.com/cart.php?a=add&amp;pid=123'>Buy now</a></p></div></main>",
+  "https://www.racknerd.com/specials/": "<main><div id='plans'><h2>Specials</h2><article class='sn-plan'>Winter VPS $18 USD / year <a href='https://my.racknerd.com/cart.php?a=add&amp;pid=123'>Buy now</a></article><article class='sn-plan is-featured'>Winter VPS $26 USD / year <a href='https://my.racknerd.com/cart.php?a=add&amp;pid=456'>Buy now</a></article></div></main>",
   "https://greencloudvps.com/billing/store/budget-kvm-sale": "<div id='products'><div class='product' id='tokyo'><h3>Tokyo KVM</h3>Budget KVM Sale $20 USD / year sold out</div><div class='product' id='paris'><h3>Paris KVM</h3>Budget KVM Sale $21 USD / year in stock</div></div>",
-  "https://cloudcone.com/vps/": "<main>Winter Sale VPS $2 monthly equivalent. Charged USD 24 annually.</main>",
-  "https://buyvm.net/kvm-dedicated-server-slices/": "<main>Regular VPS Slice plans $3 per month. No special pricing.</main>",
-  "https://virmach.com/special-offers/": "<main data-elementor-type='wp-page'>Winter VPS Flash Sale. USD 14 yearly. Sold out.</main>",
+  "https://cloudcone.com/vps/": "<section><div class='pricing pricing-1'>Winter Sale VPS $2 monthly equivalent. Charged USD 24 annually.</div></section>",
+  "https://buyvm.net/kvm-dedicated-server-slices/": "<section class='stg-planwrap'><div class='plan fourplan'>Regular VPS Slice plans $3 per month. No special pricing.</div></section>",
+  "https://virmach.com/special-offers/": "<main data-elementor-type='wp-page'><div class='elementskit-single-pricing'>Winter VPS Flash Sale. USD 14 yearly. Sold out.</div></main>",
   "https://t.me/s/racknerd_promo": "<div class='tgme_widget_message' data-post='racknerd_promo/7'><div class='tgme_widget_message_text'>Winter VPS $18 per year. <a href='https://www.racknerd.com/specials/'>Specials</a></div></div>",
   "https://t.me/s/DMIT_INC": "<div class='tgme_widget_message' data-post='DMIT_INC/9'><div class='tgme_widget_message_text'>Planned network maintenance, no action required.</div></div>"
 }

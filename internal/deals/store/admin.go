@@ -13,26 +13,52 @@ import (
 	"gorm.io/gorm"
 )
 
+/*
+Vendor
+@Description 按注册 ID 查询单个商家。
+@Create ShirakawaTyu 2026-12-12 15:44:19
+@Param ctx context.Context 请求上下文和取消信号
+@Param id string 待查询的标识
+@Return vendor model.Vendor 商家记录，未登记时为零值
+@Return err error 失败原因，成功为 nil
+*/
 func (s *Store) Vendor(ctx context.Context, id string) (model.Vendor, error) {
 	var v model.Vendor
 	err := s.db.WithContext(ctx).Where("id = ?", id).Limit(1).Find(&v).Error
 	return v, err
 }
 
+// Overview 组装管理页面之前的持久化数据。
 type Overview struct {
-	Campaigns []model.Campaign
-	Merchants []model.Vendor
-	Sources   []model.SourceProgress
-	Pending   map[string]int64
-	Audit     []model.Audit
+	Campaigns []model.Campaign       // 活动记录
+	Merchants []model.Vendor         // 商家列表
+	Sources   []model.SourceProgress // 关联来源列表
+	Pending   map[string]int64       // 待处理候选数量
+	Audit     []model.Audit          // 近期管理操作
 }
 
+/*
+Vendors
+@Description 按展示名读取人工及 AI 登记的商家。
+@Create ShirakawaTyu 2026-12-12 15:44:19
+@Param ctx context.Context 请求上下文和取消信号
+@Return vendors []model.Vendor 商家注册表快照
+@Return err error 失败原因，成功为 nil
+*/
 func (s *Store) Vendors(ctx context.Context) ([]model.Vendor, error) {
 	var rows []model.Vendor
 	err := s.db.WithContext(ctx).Order("name").Find(&rows).Error
 	return rows, err
 }
 
+/*
+Overview
+@Description 读取活动、商家、来源进度、待处理数量和最近操作。
+@Create ShirakawaTyu 2026-12-12 15:44:19
+@Param ctx context.Context 请求上下文和取消信号
+@Return overview Overview 后台查询结果
+@Return err error 失败原因，成功为 nil
+*/
 func (s *Store) Overview(ctx context.Context) (Overview, error) {
 	db := s.db.WithContext(ctx)
 	var data Overview
@@ -46,9 +72,10 @@ func (s *Store) Overview(ctx context.Context) (Overview, error) {
 	if err := db.Find(&data.Sources).Error; err != nil {
 		return data, err
 	}
+	// 仅计入尚未处理当前内容版本的候选。
 	var counts []struct {
-		SourceID string
-		N        int64
+		SourceID string // 来源标识
+		N        int64  // 待处理数量
 	}
 	if err := db.Model(&model.Candidate{}).Select("source_id,count(*) as n").Where("processed_hash <> hash").Group("source_id").Scan(&counts).Error; err != nil {
 		return data, err
@@ -61,6 +88,15 @@ func (s *Store) Overview(ctx context.Context) (Overview, error) {
 	return data, err
 }
 
+/*
+Manage
+@Description 在一个事务中执行人工操作、更新追踪版本并记入审计日志。
+@Create ShirakawaTyu 2026-12-12 15:44:19
+@Param ctx context.Context 请求上下文和取消信号
+@Param actor int64 已认证的操作人 ID
+@Param r request.Manage 管理动作及目标参数
+@Return err error 失败原因，成功为 nil
+*/
 func (s *Store) Manage(ctx context.Context, actor int64, r request.Manage) error {
 	now := time.Now().UTC()
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {

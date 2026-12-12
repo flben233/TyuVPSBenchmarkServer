@@ -17,6 +17,11 @@ blocked = re.compile(r"checkout|payment|completeorder|placeorder|login|register|
 requires_login = re.compile(r"login required|sign in to|must (?:login|log in)|请先登录|登录后使用", re.I)
 
 
+@app.get("/healthz")
+async def healthz():
+    return {"ok": True}
+
+
 class Task(BaseModel):
     url: str
     hosts: list[str] = Field(min_length=1, max_length=16)

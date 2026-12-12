@@ -1,3 +1,4 @@
+// Package store 管理优惠业务的 SQLite 事务和查询。
 package store
 
 import (
@@ -15,51 +16,37 @@ import (
 	"gorm.io/gorm/clause"
 )
 
+// Store 优惠模块的数据访问入口及生命周期时长。
 type Store struct {
-	db                 *gorm.DB
-	Recheck, HideAfter time.Duration
+	db                 *gorm.DB      // SQLite 数据库连接
+	Recheck, HideAfter time.Duration // 复查间隔和暂时隐藏阈值
 }
 
+/*
+Open
+@Description 初始化优惠业务表并设置默认复查和隐藏间隔。
+@Create ShirakawaTyu 2026-12-09 23:51:40
+@Param db *gorm.DB 共用 SQLite 连接
+@Return store *Store 优惠数据访问入口
+@Return err error 失败原因，成功为 nil
+@Modify description 建立清单表并移除旧报价转换流程。
+*/
 func Open(db *gorm.DB) (*Store, error) {
-	if err := db.AutoMigrate(&model.Candidate{}, &model.SourceProgress{}, &model.Schedule{}, &model.Offer{}, &model.SourceEvidence{}, &model.Campaign{}, &model.PricePoint{}, &model.Vendor{}, &model.Audit{}); err != nil {
+	if err := db.AutoMigrate(&model.SourceRegistry{}, &model.Candidate{}, &model.SourceProgress{}, &model.Schedule{}, &model.Offer{}, &model.SourceEvidence{}, &model.Campaign{}, &model.PricePoint{}, &model.Vendor{}, &model.Audit{}); err != nil {
 		return nil, err
 	}
-	return &Store{db: db, Recheck: 6 * time.Hour, HideAfter: 7 * 24 * time.Hour}, db.Transaction(migrateOffers)
+	return &Store{db: db, Recheck: 6 * time.Hour, HideAfter: 7 * 24 * time.Hour}, nil
 }
 
-// Old rows lack campaign evidence. Never merge two events merely by SKU.
-func migrateOffers(tx *gorm.DB) error {
-	var old []model.Offer
-	if err := tx.Where("campaign_id IS NULL OR campaign_id = 0").Order("id").Find(&old).Error; err != nil {
-		return err
-	}
-	for _, o := range old {
-		c := model.Campaign{ID: o.ID, Key: "legacy:" + o.Key, Merchant: o.Merchant, MerchantID: o.MerchantID, Title: o.Terms.Plan, State: model.Active, FirstSeen: o.ChangedAt, Changed: o.ChangedAt, Confirmed: o.ChangedAt, Verified: o.VerifiedAt, ExpiresAt: o.ExpiresAt}
-		if o.VerifiedAt != nil {
-			c.Method = "website"
-			c.Confirmed = *o.VerifiedAt
-		}
-		if o.Availability == "expired" {
-			c.State = model.Ended
-		}
-		if o.Availability == "sold_out" {
-			c.State = model.Stock
-			c.TrackStock = true
-		}
-		if err := tx.Create(&c).Error; err != nil {
-			return err
-		}
-		o.CampaignID = c.ID
-		if err := tx.Model(&o).Update("campaign_id", c.ID).Error; err != nil {
-			return err
-		}
-		if err := recordPrice(tx, o, "legacy", c.Method); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
+/*
+Publish
+@Description 在同一事务中认领候选版本并写入活动、明细和证据。已变更或已停用的候选不会发布。
+@Create ShirakawaTyu 2026-12-09 23:51:40
+@Param ctx context.Context 请求上下文和取消信号
+@Param candidate model.Candidate 当前候选及其内容版本
+@Param items []model.OfferWithEvidence 通过核验的报价与证据
+@Return err error 失败原因，成功为 nil
+*/
 func (s *Store) Publish(ctx context.Context, candidate model.Candidate, items []model.OfferWithEvidence) error {
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		disabled := tx.Model(&model.SourceProgress{}).Select("source_id").Where("disabled")
@@ -82,6 +69,14 @@ func (s *Store) Publish(ctx context.Context, candidate model.Candidate, items []
 	})
 }
 
+/*
+saveOffer
+@Description 先按活动判重，再在活动内匹配套餐，避免同一商品跨期覆盖或复活已下架活动。
+@Create ShirakawaTyu 2026-12-12 15:44:19
+@Param tx *gorm.DB 当前数据库事务
+@Param item model.OfferWithEvidence 待保存条目
+@Return err error 失败原因，成功为 nil
+*/
 func (s *Store) saveOffer(tx *gorm.DB, item model.OfferWithEvidence) error {
 	o := item.Record
 	now := o.ChangedAt
@@ -201,6 +196,14 @@ func (s *Store) saveOffer(tx *gorm.DB, item model.OfferWithEvidence) error {
 	return nil
 }
 
+/*
+refreshStock
+@Description 仅在全部明细售罄时隐藏活动；部分售罄仍展示并追踪补货。
+@Create ShirakawaTyu 2026-12-12 15:44:19
+@Param tx *gorm.DB 当前数据库事务
+@Param c *model.Campaign 当前活动
+@Return err error 失败原因，成功为 nil
+*/
 func refreshStock(tx *gorm.DB, c *model.Campaign) error {
 	if c.Terminal() {
 		c.TrackStock = false
@@ -223,6 +226,13 @@ func refreshStock(tx *gorm.DB, c *model.Campaign) error {
 	return nil
 }
 
+/*
+comparison
+@Description 定义价格可比范围。无法确定同款配置时只比较当前明细的历史。
+@Create ShirakawaTyu 2026-12-12 15:44:19
+@Param o model.Offer 套餐明细
+@Return key string 价格历史分组键
+*/
 func comparison(o model.Offer) string {
 	t := o.Terms
 	id := cmp.Or(o.ProductID, t.Plan)
@@ -233,6 +243,16 @@ func comparison(o model.Offer) string {
 	return string(key)
 }
 
+/*
+recordPrice
+@Description 仅当可购买报价的比较口径、首付或续费发生变化时追加历史点。
+@Create ShirakawaTyu 2026-12-12 15:44:19
+@Param tx *gorm.DB 当前数据库事务
+@Param o model.Offer 套餐明细
+@Param source string 价格证据来源
+@Param method string 核验方式
+@Return err error 失败原因，成功为 nil
+*/
 func recordPrice(tx *gorm.DB, o model.Offer, source, method string) error {
 	if o.Terms.Price == "" || model.IsInactive(o.Availability) {
 		return nil
@@ -248,6 +268,17 @@ func recordPrice(tx *gorm.DB, o model.Offer, source, method string) error {
 	return tx.Create(&model.PricePoint{Comparison: key, OfferID: o.ID, CampaignID: o.CampaignID, At: o.ChangedAt, Price: o.Terms.Price, Renewal: o.Terms.RenewalPrice, Source: source, Method: method}).Error
 }
 
+/*
+ListCampaigns
+@Description 按明细条件筛选活动，再按活动分页，排除过期和应隐藏的记录。
+@Create ShirakawaTyu 2026-12-12 15:44:19
+@Param ctx context.Context 请求上下文和取消信号
+@Param f request.ListDealsRequest 列表筛选与分页条件
+@Param now time.Time 本轮处理时间
+@Return rows []model.Campaign 符合条件的活动
+@Return total int64 匹配条件的活动总数
+@Return err error 失败原因，成功为 nil
+*/
 func (s *Store) ListCampaigns(ctx context.Context, f request.ListDealsRequest, now time.Time) ([]model.Campaign, int64, error) {
 	db := s.db.WithContext(ctx)
 	q := db.Model(&model.Offer{})
@@ -274,20 +305,57 @@ func (s *Store) ListCampaigns(ctx context.Context, f request.ListDealsRequest, n
 	err := q.Order("changed DESC, id DESC").Offset((f.Page - 1) * f.PageSize).Limit(f.PageSize).Find(&rows).Error
 	return rows, total, err
 }
+
+/*
+containsPattern
+@Description 转义 SQLite 通配符后构造字面量子串查询。
+@Create ShirakawaTyu 2026-12-09 23:51:40
+@Param s string 需按字面量匹配的关键词
+@Return pattern string 转义后的 LIKE 模式
+*/
 func containsPattern(s string) string {
 	return "%" + strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s) + "%"
 }
 
+/*
+Options
+@Description 按活动 ID 批量查询套餐明细。
+@Create ShirakawaTyu 2026-12-12 15:44:19
+@Param ctx context.Context 请求上下文和取消信号
+@Param ids []uint 活动 ID 列表
+@Return options []model.Offer 对应活动的明细
+@Return err error 失败原因，成功为 nil
+*/
 func (s *Store) Options(ctx context.Context, ids []uint) ([]model.Offer, error) {
 	var rows []model.Offer
 	err := s.db.WithContext(ctx).Where("campaign_id IN ?", ids).Order("id").Find(&rows).Error
 	return rows, err
 }
+
+/*
+ListEvidence
+@Description 按套餐明细 ID 批量读取来源证据，最近观察的排在前面。
+@Create ShirakawaTyu 2026-12-09 23:51:40
+@Param ctx context.Context 请求上下文和取消信号
+@Param ids []uint 套餐明细 ID 列表
+@Return evidence []model.SourceEvidence 对应明细的证据
+@Return err error 失败原因，成功为 nil
+*/
 func (s *Store) ListEvidence(ctx context.Context, ids []uint) ([]model.SourceEvidence, error) {
 	var rows []model.SourceEvidence
 	err := s.db.WithContext(ctx).Where("deal_id IN ?", ids).Order("seen_at DESC").Find(&rows).Error
 	return rows, err
 }
+
+/*
+History
+@Description 按比较键汇总同款历史，再按当前明细 ID 返回。
+@Create ShirakawaTyu 2026-12-12 15:44:19
+@Param ctx context.Context 请求上下文和取消信号
+@Param options []model.Offer 当前套餐明细
+@Return history map[uint][]model.PricePoint 按明细 ID 归组的历史价格
+@Return err error 失败原因，成功为 nil
+*/
 func (s *Store) History(ctx context.Context, options []model.Offer) (map[uint][]model.PricePoint, error) {
 	var keys []string
 	for _, o := range options {

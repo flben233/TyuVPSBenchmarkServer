@@ -22,8 +22,15 @@ import (
 	"VPSBenchmarkBackend/internal/deals/store"
 )
 
-func TestDealsBundledWorkflowsReplay(t *testing.T) {
-	settings, err := service.LoadSettings("")
+/*
+TestDealsExampleWorkflowsReplay
+@Description 验证示例清单的全部来源可离线采集、按卡片拆分并跨订阅去重。
+@Create ShirakawaTyu 2026-12-12 15:44:19
+@Param t *testing.T 测试上下文
+@Modify description 验证同一页面的不同商品编号分别生成候选。
+*/
+func TestDealsExampleWorkflowsReplay(t *testing.T) {
+	settings, err := service.LoadSettings("../docs/deals/sources.example.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,8 +73,8 @@ func TestDealsBundledWorkflowsReplay(t *testing.T) {
 			t.Errorf("poll failed: %s", s.SourceID)
 		}
 	}
-	// Two GreenCloud options, two unique LET topics across three feed entries.
-	if len(rows) != 12 {
+	// Two RackNerd and two GreenCloud options, two unique LET topics across three feed entries.
+	if len(rows) != 13 {
 		t.Fatalf("got %d candidates", len(rows))
 	}
 	for _, c := range rows {
@@ -80,6 +87,12 @@ func TestDealsBundledWorkflowsReplay(t *testing.T) {
 	}
 }
 
+/*
+TestDealsCampaignLifecycle
+@Description 验证活动归并、状态转换和价格历史在多轮复查中的一致性。
+@Create ShirakawaTyu 2026-12-12 15:44:19
+@Param t *testing.T 测试上下文
+*/
 func TestDealsCampaignLifecycle(t *testing.T) {
 	t.Setenv("DEALS_UPDATE_INTERVAL", "2h")
 	t.Setenv("DEALS_RECHECK_INTERVAL", "10m")
@@ -179,6 +192,12 @@ func TestDealsCampaignLifecycle(t *testing.T) {
 	}
 }
 
+/*
+TestDealsImageMailRequiresPublicOffer
+@Description 验证图片邮件可交给模型且只有公开优惠允许发布。
+@Create ShirakawaTyu 2026-12-12 15:44:19
+@Param t *testing.T 测试上下文
+*/
 func TestDealsImageMailRequiresPublicOffer(t *testing.T) {
 	ctx := context.Background()
 	db := openDealsTestDB(t)
@@ -236,6 +255,12 @@ Content-Transfer-Encoding: base64
 	}
 }
 
+/*
+TestDealsSameProductDifferentCampaigns
+@Description 验证同一商品的不同促销活动保持独立。
+@Create ShirakawaTyu 2026-12-12 15:44:19
+@Param t *testing.T 测试上下文
+*/
 func TestDealsSameProductDifferentCampaigns(t *testing.T) {
 	ctx := context.Background()
 	db := openDealsTestDB(t)
@@ -302,6 +327,12 @@ func TestDealsSameProductDifferentCampaigns(t *testing.T) {
 	publish(9, 0)
 }
 
+/*
+TestDealsCartRequiresMatchingTerms
+@Description 验证匿名试券的商品、价格及适用条件必须一致。
+@Create ShirakawaTyu 2026-12-12 15:44:19
+@Param t *testing.T 测试上下文
+*/
 func TestDealsCartRequiresMatchingTerms(t *testing.T) {
 	db := openDealsTestDB(t)
 	ctx := context.Background()
@@ -367,6 +398,12 @@ func TestDealsCartRequiresMatchingTerms(t *testing.T) {
 	}
 }
 
+/*
+TestDealsStopTrackingAndMerchantCleanup
+@Description 验证停追边界和人工、动态商家的不同保留策略。
+@Create ShirakawaTyu 2026-12-12 15:44:19
+@Param t *testing.T 测试上下文
+*/
 func TestDealsStopTrackingAndMerchantCleanup(t *testing.T) {
 	db := openDealsTestDB(t)
 	s, err := store.Open(db)
@@ -415,26 +452,12 @@ func TestDealsStopTrackingAndMerchantCleanup(t *testing.T) {
 	}
 }
 
-func TestDealsMigration(t *testing.T) {
-	db := openDealsTestDB(t)
-	if err := db.AutoMigrate(&model.Offer{}); err != nil {
-		t.Fatal(err)
-	}
-	old := model.Offer{ID: 31, Key: "existing", Terms: model.OfferTerms{Price: "10", Plan: "Edge"}, ChangedAt: time.Now().UTC()}
-	if err := db.Create(&old).Error; err != nil {
-		t.Fatal(err)
-	}
-	for range 2 {
-		if _, err := store.Open(db); err != nil {
-			t.Fatal(err)
-		}
-	}
-	var rows []model.Campaign
-	if err := db.Find(&rows).Error; err != nil || len(rows) != 1 || rows[0].ID != old.ID {
-		t.Fatalf("migration %+v %v", rows, err)
-	}
-}
-
+/*
+TestDealsPromotionMail
+@Description 验证发件认证及公开促销正文的解析与过滤。
+@Create ShirakawaTyu 2026-12-12 15:44:19
+@Param t *testing.T 测试上下文
+*/
 func TestDealsPromotionMail(t *testing.T) {
 	s := service.Source{Kind: "email", Senders: []string{"sales@vendor.test"}}
 	m := service.Merchant{ID: "v", Hosts: []string{"vendor.test"}}
@@ -466,6 +489,12 @@ Content-Type: text/html; charset=utf-8
 	}
 }
 
+/*
+TestDealsRetryFromNewsCheckpoint
+@Description 验证访问商品详情失败后可复用已完成的公告访问路径。
+@Create ShirakawaTyu 2026-12-12 15:44:19
+@Param t *testing.T 测试上下文
+*/
 func TestDealsRetryFromNewsCheckpoint(t *testing.T) {
 	db := openDealsTestDB(t)
 	now := time.Now().UTC()
@@ -522,6 +551,12 @@ func TestDealsRetryFromNewsCheckpoint(t *testing.T) {
 	}
 }
 
+/*
+TestDealsDiscoveredMerchantStockAndCoupon
+@Description 验证自动登记商家的库存追踪与券码状态。
+@Create ShirakawaTyu 2026-12-12 15:44:19
+@Param t *testing.T 测试上下文
+*/
 func TestDealsDiscoveredMerchantStockAndCoupon(t *testing.T) {
 	ctx := context.Background()
 	db := openDealsTestDB(t)

@@ -1,12 +1,54 @@
 <script setup>
 import { ElMessage, ElMessageBox } from "element-plus";
-import { requestWithAuth } from "~/composables/useAuth.js";
+import { fetchWithAuth, requestWithAuth } from "~/composables/useAuth.js";
 
 const data = ref({});
 const busy = ref(false);
 const page = ref(1);
 const filter = reactive({ text: "", state: "", source: "" });
 const form = ref(null);
+const sourceFile = ref(null);
+const sourcesURL = "/admin/deals/sources";
+
+async function importSources(event) {
+  const file = event.target.files[0];
+  event.target.value = "";
+  if (!file) return;
+  if (file.size > 1024 * 1024) return ElMessage.error("来源文件不能超过 1 MiB");
+  try {
+    await ElMessageBox.confirm(
+      `用 ${file.name} 替换当前 ${data.value.sources?.length || 0} 个来源的配置？未列出的来源将停止采集，历史活动和商家记录会保留。`,
+      "导入来源配置", { confirmButtonText: "替换配置", cancelButtonText: "取消" });
+  } catch { return; }
+  busy.value = true;
+  try {
+    const body = new FormData();
+    body.append("file", file);
+    const response = await fetchWithAuth(sourcesURL, { method: "POST", body });
+    const result = await response.json();
+    if (!response.ok || result.code !== 0) return ElMessage.error(result.message || "来源导入失败");
+    ElMessage.success("来源配置已更新");
+    await load();
+  } catch {
+    ElMessage.error("来源导入失败，请检查网络或登录状态");
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function exportSources() {
+  try {
+    const response = await fetchWithAuth(sourcesURL);
+    if (!response.ok) throw new Error();
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(await response.blob());
+    link.download = "sources.json";
+    link.click();
+    URL.revokeObjectURL(link.href);
+  } catch {
+    ElMessage.error("来源导出失败");
+  }
+}
 const states = {
   active: "在架", hidden: "暂时隐藏", stock: "追踪补货", ended: "已结束",
   stopped: "停止追踪", removed: "人工下架",
@@ -108,6 +150,11 @@ onMounted(load);
         </el-table>
       </el-collapse-item>
       <el-collapse-item title="来源与采集状态">
+        <input ref="sourceFile" type="file" accept=".json,application/json" hidden @change="importSources" />
+        <el-button type="primary" @click="sourceFile.click()">上传 sources.json</el-button>
+        <el-button @click="exportSources">导出配置</el-button>
+        <p v-if="data.enabled === false">自动调度已关闭。设置 DEALS_ENABLED=1 后启用采集与复查。</p>
+        <p v-else-if="!data.sources?.length">尚未配置来源，请上传包含 merchants 和 sources 数组的 JSON 文件。</p>
         <el-table :data="data.sources">
           <el-table-column label="源 / 版本" min-width="190"><template #default="{row}">{{ row.id }} · {{ row.version }}</template></el-table-column>
           <el-table-column label="采集 / 发现" min-width="175"><template #default="{row}">{{ date(row.state.LastSuccess) }}<br>{{ date(row.state.LastDiscovery) }}</template></el-table-column>

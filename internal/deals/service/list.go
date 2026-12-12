@@ -12,6 +12,16 @@ import (
 
 var ErrStoreUnavailable = errors.New("deals store unavailable")
 
+/*
+ListDeals
+@Description 使用服务当前时钟查询公开活动。
+@Create ShirakawaTyu 2026-12-09 23:51:40
+@Param ctx context.Context 请求上下文和取消信号
+@Param f request.ListDealsRequest 列表筛选与分页条件
+@Return deals []response.Deal 活动及对应套餐
+@Return total int64 匹配条件的活动总数
+@Return err error 失败原因，成功为 nil
+*/
 func ListDeals(ctx context.Context, f request.ListDealsRequest) ([]response.Deal, int64, error) {
 	if scheduled == nil {
 		return nil, 0, ErrStoreUnavailable
@@ -19,7 +29,21 @@ func ListDeals(ctx context.Context, f request.ListDealsRequest) ([]response.Deal
 	return scheduled.List(ctx, f, time.Now())
 }
 
+/*
+List
+@Description 在同一配置版本下查询活动分页并生成购买链接。
+@Create ShirakawaTyu 2026-12-09 23:51:40
+@Param ctx context.Context 请求上下文和取消信号
+@Param f request.ListDealsRequest 列表筛选与分页条件
+@Param now time.Time 本轮处理时间
+@Return deals []response.Deal 活动及对应套餐
+@Return total int64 匹配条件的活动总数
+@Return err error 失败原因，成功为 nil
+@Modify description 固定本次查询使用的推广规则版本。
+*/
 func (p *Pipeline) List(ctx context.Context, f request.ListDealsRequest, now time.Time) ([]response.Deal, int64, error) {
+	p.configMu.RLock()
+	defer p.configMu.RUnlock()
 	rows, total, err := p.store.ListCampaigns(ctx, f, now)
 	if err != nil {
 		return nil, 0, err
@@ -28,6 +52,15 @@ func (p *Pipeline) List(ctx context.Context, f request.ListDealsRequest, now tim
 	return items, total, err
 }
 
+/*
+details
+@Description 批量关联套餐、价格和证据，在输出阶段应用推广规则。
+@Create ShirakawaTyu 2026-12-12 15:44:19
+@Param ctx context.Context 请求上下文和取消信号
+@Param rows []model.Campaign 待组装的活动列表
+@Return deals []response.Deal 活动及对应套餐
+@Return err error 失败原因，成功为 nil
+*/
 func (p *Pipeline) details(ctx context.Context, rows []model.Campaign) ([]response.Deal, error) {
 	result := make([]response.Deal, len(rows))
 	if len(rows) == 0 {

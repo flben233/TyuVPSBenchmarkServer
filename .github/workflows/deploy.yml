@@ -38,6 +38,7 @@ jobs:
           - { image: agent, context: ".", dockerfile: Dockerfile.agent }
           - { image: exporter, context: ".", dockerfile: Dockerfile.exporter }
           - { image: llm, context: ".", dockerfile: Dockerfile.llm }
+          - { image: deals-browser, context: deploy/deals-browser, dockerfile: deploy/deals-browser/Dockerfile }
           - { image: frontend, context: web/lolicon-vps, dockerfile: web/lolicon-vps/Dockerfile }
           - { image: souin, context: web/lolicon-vps, dockerfile: web/lolicon-vps/Dockerfile.souin }
     steps:
@@ -67,7 +68,9 @@ jobs:
         env:
           SERVICE: ${{ matrix.image }}
           DIGEST: ${{ steps.build.outputs.digest }}
-        run: printf '%s_IMAGE=%s/%s@%s\n' "${SERVICE^^}" "$IMAGE_ROOT" "$SERVICE" "$DIGEST" > "$SERVICE.env"
+        run: |
+          key=$(printf '%s' "$SERVICE" | tr '[:lower:]' '[:upper:]' | tr '-' '_')
+          printf '%s_IMAGE=%s/%s@%s\n' "$key" "$IMAGE_ROOT" "$SERVICE" "$DIGEST" > "$SERVICE.env"
       - uses: actions/upload-artifact@v4
         with:
           name: dev-image-${{ matrix.image }}
@@ -106,11 +109,11 @@ jobs:
             echo "This run was superseded by dev commit $head." >&2
             exit 1
           fi
-          cat digests/{agent,exporter,frontend,llm,server,souin}.env > images.env
+          cat digests/{agent,deals-browser,exporter,frontend,llm,server,souin}.env > images.env
           while IFS='=' read -r key image; do
-            service=${key%_IMAGE}
+            service=$(printf '%s' "${key%_IMAGE}" | tr '[:upper:]' '[:lower:]' | tr '_' '-')
             docker buildx imagetools create --prefer-index=false \
-              --tag "$IMAGE_ROOT/${service,,}:dev" "$image"
+              --tag "$IMAGE_ROOT/$service:dev" "$image"
           done < images.env
       - uses: actions/upload-artifact@v4
         with:
@@ -174,8 +177,9 @@ jobs:
           fi
           echo "Using images from dev run $dev_run_id ($DEV_SHA)."
           gh run download "$dev_run_id" --repo "$GITHUB_REPOSITORY" --name published-images
-          for service in agent exporter frontend llm server souin; do
-            image=$(sed -n "s/^${service^^}_IMAGE=//p" images.env)
+          for service in agent deals-browser exporter frontend llm server souin; do
+            key=$(printf '%s' "$service" | tr '[:lower:]' '[:upper:]' | tr '-' '_')
+            image=$(sed -n "s/^${key}_IMAGE=//p" images.env)
             [[ "${image%@*}" == "$IMAGE_ROOT/$service" && "${image##*@}" =~ ^sha256:[a-f0-9]{64}$ ]]
           done
       - uses: actions/setup-go@v5
@@ -208,8 +212,9 @@ jobs:
             echo "master advanced to $head; this merge is no longer the current release." >&2
             exit 1
           fi
-          for service in agent exporter frontend llm server souin; do
-            image=$(sed -n "s/^${service^^}_IMAGE=//p" images.env)
+          for service in agent deals-browser exporter frontend llm server souin; do
+            key=$(printf '%s' "$service" | tr '[:lower:]' '[:upper:]' | tr '-' '_')
+            image=$(sed -n "s/^${key}_IMAGE=//p" images.env)
             repository="$IMAGE_ROOT/$service"
             docker buildx imagetools create --prefer-index=false \
               --tag "$repository:prod-$RELEASE_SHA" --tag "$repository:latest" "$image"

@@ -1,3 +1,4 @@
+// Package service 协调优惠采集、提取、发布、复查与来源管理。
 package service
 
 import (
@@ -20,20 +21,37 @@ import (
 	"gorm.io/gorm"
 )
 
+// Pipeline 同一 SQLite 库上共享配置的采集、发布和复查任务。
 type Pipeline struct {
-	store                           *store.Store
-	settings                        Settings
-	collector                       collector
-	extractor                       extractor
-	sourceByID                      map[string]Source
-	merchantByID                    map[string]Merchant
-	merchantHost                    map[string]Merchant
-	update                          time.Duration
-	publishMu, recheckMu, collectMu sync.Mutex
+	store                           *store.Store        // 活动和采集状态的持久化入口
+	settings                        Settings            // 当前生效的只读配置
+	collector                       collector           // 来源抓取器
+	extractor                       extractor           // 私有模型客户端
+	sourceByID                      map[string]Source   // 按来源 ID 查询工作流
+	merchantByID                    map[string]Merchant // 按商家 ID 查询条款和推广规则
+	merchantHost                    map[string]Merchant // 域名到已确认商家的映射
+	update                          time.Duration       // 上新周期及高频来源的图片缓存时长
+	publishMu, recheckMu, collectMu sync.Mutex          // 各任务独立互斥，防止同类任务重叠
+	enabled                         bool                // 是否启用定时任务
+	configMu                        sync.RWMutex        // 保证同一任务只读取一版配置
+	importMu                        sync.Mutex          // 串行化配置替换请求
+	jobs                            context.Context     // 本版配置下所有任务的取消信号
+	stopJobs                        context.CancelFunc  // 导入前通知旧任务退出
 }
 
-// Open initializes the scheduled collection and publication pipeline.
-// A nil source client uses the production public-only HTTP transport.
+/*
+Open
+@Description 从 SQLite 恢复来源；显式传入的清单用于隔离预览和测试。空库不会自动导入来源。
+@Create ShirakawaTyu 2026-12-09 23:51:40
+@Param db *gorm.DB 共用 SQLite 连接
+@Param settings Settings 完整来源及商家配置
+@Param modelURL string 模型服务地址
+@Param modelToken string 内部访问令牌
+@Param sourceClient *http.Client 网页客户端，空值使用受限公网传输
+@Return pipeline *Pipeline 初始化后的任务管线
+@Return err error 失败原因，成功为 nil
+@Modify description 启动时从 SQLite 恢复配置，空库不自动添加来源。
+*/
 func Open(db *gorm.DB, settings Settings, modelURL, modelToken string, sourceClient *http.Client) (*Pipeline, error) {
 	if err := settings.validate(); err != nil {
 		return nil, err
@@ -46,13 +64,9 @@ func Open(db *gorm.DB, settings Settings, modelURL, modelToken string, sourceCli
 		sourceClient = publicHTTPClient()
 	}
 	pipeline := &Pipeline{
-		store:        dealStore,
-		settings:     settings,
-		collector:    collector{client: sourceClient},
-		extractor:    newExtractor(modelURL, modelToken),
-		sourceByID:   make(map[string]Source, len(settings.Sources)),
-		merchantByID: make(map[string]Merchant, len(settings.Merchants)),
-		merchantHost: make(map[string]Merchant),
+		store:     dealStore,
+		collector: collector{client: sourceClient},
+		extractor: newExtractor(modelURL, modelToken),
 	}
 	pipeline.update = 30 * time.Minute
 	for name, target := range map[string]*time.Duration{"DEALS_UPDATE_INTERVAL": &pipeline.update, "DEALS_RECHECK_INTERVAL": &dealStore.Recheck, "DEALS_HIDE_AFTER": &dealStore.HideAfter} {
@@ -64,27 +78,27 @@ func Open(db *gorm.DB, settings Settings, modelURL, modelToken string, sourceCli
 			*target = d
 		}
 	}
-	for _, source := range settings.Sources {
-		pipeline.sourceByID[source.ID] = source
-	}
-	for _, merchant := range settings.Merchants {
-		if err := dealStore.Register(model.Vendor{ID: merchant.ID, Name: merchant.Name, Host: merchant.Hosts[0], Manual: true}); err != nil {
-			return nil, err
-		}
-		pipeline.merchantByID[merchant.ID] = merchant
-		for _, host := range merchant.Hosts {
-			pipeline.merchantHost[host] = merchant
-		}
+	if err := pipeline.loadRegistry(settings); err != nil {
+		return nil, err
 	}
 	return pipeline, nil
 }
 
-// Collect fetches due sources without invoking the model.
+/*
+Collect
+@Description 并发轮询到期来源，同一轮邮件来源复用只读连接，不触发模型。
+@Create ShirakawaTyu 2026-12-09 23:51:40
+@Param ctx context.Context 请求上下文和取消信号
+@Param now time.Time 本轮处理时间
+@Modify description 将采集绑定到当前配置的取消信号。
+*/
 func (p *Pipeline) Collect(ctx context.Context, now time.Time) {
 	if !p.collectMu.TryLock() {
 		return
 	}
 	defer p.collectMu.Unlock()
+	ctx, done := p.jobContext(ctx)
+	defer done()
 	var wg sync.WaitGroup
 	parallel := make(chan struct{}, 4)
 	var mailSources []Source
@@ -122,6 +136,17 @@ func (p *Pipeline) Collect(ctx context.Context, now time.Time) {
 	wg.Wait()
 }
 
+/*
+collectSource
+@Description 跳过停用或未到期的源，成功保存所有条目后才推进游标。
+@Create ShirakawaTyu 2026-12-09 23:51:40
+@Param ctx context.Context 请求上下文和取消信号
+@Param source Source 当前来源配置
+@Param now time.Time 本轮处理时间
+@Param box *mailbox 共享只读邮箱会话，网页源传空
+@Return err error 失败原因，成功为 nil
+@Modify description 主动切换配置时不记录来源故障。
+*/
 func (p *Pipeline) collectSource(ctx context.Context, source Source, now time.Time, box *mailbox) error {
 	state, err := p.store.GetSourceProgress(ctx, source.ID)
 	if err != nil {
@@ -146,6 +171,10 @@ func (p *Pipeline) collectSource(ctx context.Context, source Source, now time.Ti
 		}
 	}
 	if ctx.Err() != nil {
+		// 热导入主动中断旧任务，不计入来源连续失败或发送告警。
+		if ctx.Err() == context.Canceled {
+			return ctx.Err()
+		}
 		fetchErr = ctx.Err()
 		// The timeout itself is a source failure. Give SQLite a separate deadline.
 		var cancel context.CancelFunc
@@ -186,6 +215,18 @@ func (p *Pipeline) collectSource(ctx context.Context, source Source, now time.Ti
 	return fetchErr
 }
 
+/*
+keepItem
+@Description 用论坛加主题 ID 跨订阅去重。先比较摘要决定是否下钻，再按实际交给模型的内容判重。
+@Create ShirakawaTyu 2026-12-09 23:51:40
+@Param ctx context.Context 请求上下文和取消信号
+@Param source Source 当前来源配置
+@Param item sourceItem 待保存条目
+@Param now time.Time 本轮处理时间
+@Param articleFailures *int 本轮正文访问失败计数
+@Return err error 失败原因，成功为 nil
+@Modify description 单独记录图片快照时间，复用缓存不再依赖内容变更时间。
+*/
 func (p *Pipeline) keepItem(ctx context.Context, source Source, item sourceItem, now time.Time, articleFailures *int) error {
 	if item.Document.Text == "" && len(item.Document.Images) == 0 {
 		return nil
@@ -229,18 +270,24 @@ func (p *Pipeline) keepItem(ctx context.Context, source Source, item sourceItem,
 		}
 	}
 	item.Document.Official = source.Merchant != "" && source.Kind != "telegram" && source.Kind != "email"
-	// Stable marketing image URLs can be overwritten in place. Snapshot the bytes
-	// used for hashing so the model sees exactly the same version.
+	// 海报可能原址换图。预览指纹含原始 URL，最终内容指纹使用下载后的图片字节。
+	// Telegram 和邮件轮询较频繁，只有预览未变且快照仍新鲜才复用。
+	var imagesReadAt time.Time
 	if len(item.Document.Images) > 0 {
-		if previous.PreviewHash == previewHash && (source.Kind == "telegram" || source.Kind == "email") && now.Sub(previous.CollectedAt) < p.update {
+		cached := previous.PreviewHash == previewHash && !previous.ImagesReadAt.IsZero() && len(previous.Document.Images) > 0
+		if cached && (source.Kind == "telegram" || source.Kind == "email") && now.Sub(previous.ImagesReadAt) < p.update {
 			item.Document.Images = previous.Document.Images
+			imagesReadAt = previous.ImagesReadAt
 		} else {
 			media := item.Document
 			p.images(ctx, source, &media)
 			if len(media.Images) > 0 {
 				item.Document.Images = media.Images
-			} else if previous.PreviewHash == previewHash && len(previous.Document.Images) > 0 {
+				imagesReadAt = now
+			} else if cached {
+				// 暂时下载失败时保留同一预览的快照，不延长缓存；没有可用快照则保留原 URL 供提取时重试。
 				item.Document.Images = previous.Document.Images
+				imagesReadAt = previous.ImagesReadAt
 			}
 		}
 	}
@@ -251,6 +298,7 @@ func (p *Pipeline) keepItem(ctx context.Context, source Source, item sourceItem,
 		collectedAt = previous.CollectedAt
 		retryAfter = previous.RetryAfter
 		if previewHash == previous.PreviewHash && item.PublishedAt.Equal(previous.PublishedAt) &&
+			imagesReadAt.Equal(previous.ImagesReadAt) &&
 			articleReadAt.Equal(previous.ArticleReadAt) &&
 			articleTriedAt.Equal(previous.ArticleTriedAt) {
 			return nil
@@ -267,12 +315,21 @@ func (p *Pipeline) keepItem(ctx context.Context, source Source, item sourceItem,
 		PreviewHash:    previewHash,
 		Hash:           newHash,
 		CollectedAt:    collectedAt,
+		ImagesReadAt:   imagesReadAt,
 		ArticleReadAt:  articleReadAt,
 		ArticleTriedAt: articleTriedAt,
 		RetryAfter:     retryAfter,
 	})
 }
 
+/*
+hashDocument
+@Description 规范空白和链接次序，对正文、图片和视图生成内容指纹。
+@Create ShirakawaTyu 2026-12-09 23:51:40
+@Param document model.Document 当前证据快照
+@Param author string 发布者账号
+@Return hash string 文档指纹
+*/
 func hashDocument(document model.Document, author string) string {
 	links := slices.Clone(document.Links)
 	slices.Sort(links)
@@ -280,6 +337,13 @@ func hashDocument(document model.Document, author string) string {
 	return hashText(document.URL, strings.Join(strings.Fields(document.Text), " "), string(encoded), author, strings.Join(document.Images, ","), document.View)
 }
 
+/*
+hashText
+@Description 用零字节分隔各段，计算 SHA-256，避免相邻字段边界混淆。
+@Create ShirakawaTyu 2026-12-09 23:51:40
+@Param parts ...string 按顺序参与计算的字段
+@Return hash string 十六进制摘要
+*/
 func hashText(parts ...string) string {
 	hash := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
 	return hex.EncodeToString(hash[:])

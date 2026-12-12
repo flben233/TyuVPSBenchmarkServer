@@ -13,11 +13,22 @@ import (
 	"VPSBenchmarkBackend/internal/deals/model"
 )
 
+/*
+Publish
+@Description 按持久化的上新截止时间分批消费候选；失败保留重试，不把超时视为无优惠。
+@Create ShirakawaTyu 2026-12-12 15:44:19
+@Param ctx context.Context 请求上下文和取消信号
+@Param now time.Time 本轮处理时间
+@Return err error 失败原因，成功为 nil
+@Modify description 导入时中止旧版提取任务。
+*/
 func (p *Pipeline) Publish(ctx context.Context, now time.Time) error {
 	if !p.publishMu.TryLock() {
 		return nil
 	}
 	defer p.publishMu.Unlock()
+	ctx, done := p.jobContext(ctx)
+	defer done()
 	cutoff, err := p.store.Cutoff(ctx, now, p.update)
 	if err != nil {
 		return err
@@ -79,6 +90,17 @@ func (p *Pipeline) Publish(ctx context.Context, now time.Time) error {
 	return nil
 }
 
+/*
+extractCandidate
+@Description 将候选快照、首发时间和当前核验时间组装为首轮提取请求。
+@Create ShirakawaTyu 2026-12-09 23:51:40
+@Param ctx context.Context 请求上下文和取消信号
+@Param source Source 当前来源配置
+@Param candidate model.Candidate 当前候选及其内容版本
+@Param now time.Time 本轮处理时间
+@Return items []model.OfferWithEvidence 已通过证据检查的报价
+@Return err error 失败原因，成功为 nil
+*/
 func (p *Pipeline) extractCandidate(ctx context.Context, source Source, candidate model.Candidate, now time.Time) ([]model.OfferWithEvidence, error) {
 	document := candidate.Document
 	if document.Links == nil {
@@ -97,6 +119,14 @@ func (p *Pipeline) extractCandidate(ctx context.Context, source Source, candidat
 	return p.explore(ctx, source, candidate, request)
 }
 
+/*
+observedLink
+@Description 将模型请求的链接映射回证据中实际观察到的地址。
+@Create ShirakawaTyu 2026-12-09 23:51:40
+@Param links []string 证据中出现的链接
+@Param requested string 模型请求的目标地址
+@Return url string 证据中的原始地址，未匹配则为空
+*/
 func observedLink(links []string, requested string) string {
 	target := canonicalURL(requested)
 	if target == "" {
@@ -116,6 +146,18 @@ var (
 	soldOutText  = regexp.MustCompile(`(?i)(sold[\s-]+out|out of stock|\b0 in stock|售罄|缺货|库存[：: ]*0\b)`)
 )
 
+/*
+acceptOffers
+@Description 逐条核对证据、币种账期、库存和商家归属，过滤无法支持的模型输出。
+@Create ShirakawaTyu 2026-12-09 23:51:40
+@Param source Source 当前来源配置
+@Param candidate model.Candidate 当前候选及其内容版本
+@Param documents []model.Document 可供引用的文档
+@Param offers []extractedOffer 模型提出的报价
+@Param now time.Time 本轮处理时间
+@Param merchants map[string]Merchant 按域名索引的商家
+@Return items []model.OfferWithEvidence 已通过证据检查的报价
+*/
 func (p *Pipeline) acceptOffers(source Source, candidate model.Candidate, documents []model.Document, offers []extractedOffer, now time.Time, merchants map[string]Merchant) []model.OfferWithEvidence {
 	results := make([]model.OfferWithEvidence, 0, len(offers))
 	for _, draft := range offers {
@@ -198,6 +240,14 @@ func (p *Pipeline) acceptOffers(source Source, candidate model.Candidate, docume
 	return results
 }
 
+/*
+containsPrice
+@Description 匹配完整金额，避免把长数字的子串当作报价。
+@Create ShirakawaTyu 2026-12-09 23:51:40
+@Param text string 证据正文
+@Param price string 待核验的金额
+@Return found bool 引文是否包含该金额
+*/
 func containsPrice(text, price string) bool {
 	value, err := strconv.ParseFloat(price, 64)
 	if err != nil || value < 0 {
@@ -211,6 +261,17 @@ func containsPrice(text, price string) bool {
 	return false
 }
 
+/*
+identifyMerchant
+@Description 根据登记域名、商家别名和论坛账号区分官方及社区来源。
+@Create ShirakawaTyu 2026-12-09 23:51:40
+@Param source Source 当前来源配置
+@Param author string 发布者账号
+@Param document model.Document 当前证据快照
+@Param modelName string 模型提供的商家名称
+@Return merchant Merchant 匹配的商家
+@Return kind string 来源分类
+*/
 func (p *Pipeline) identifyMerchant(source Source, author string, document model.Document, modelName string) (Merchant, string) {
 	if document.Official {
 		parsed, valid := publicURL(document.URL)
@@ -239,6 +300,14 @@ func (p *Pipeline) identifyMerchant(source Source, author string, document model
 	return Merchant{ID: labelKey(modelName), Name: strings.TrimSpace(modelName)}, "community"
 }
 
+/*
+findPurchaseURL
+@Description 只保留原文或已观察链接中出现的购买地址。
+@Create ShirakawaTyu 2026-12-09 23:51:40
+@Param raw string 原始地址
+@Param document model.Document 当前证据快照
+@Return url string 经证据确认的购买地址
+*/
 func findPurchaseURL(raw string, document model.Document) string {
 	if link := observedLink(document.Links, raw); link != "" {
 		if parsed, valid := publicURL(link); valid && parsed.Hostname() != "t.me" &&
@@ -252,6 +321,20 @@ func findPurchaseURL(raw string, document model.Document) string {
 	return ""
 }
 
+/*
+prepareOffer
+@Description 生成活动键、套餐键和来源引用，区分发布时间与核验时间。
+@Create ShirakawaTyu 2026-12-09 23:51:40
+@Param merchant Merchant 已识别的商家
+@Param kind string 判定的来源类型
+@Param source Source 当前来源配置
+@Param candidate model.Candidate 当前候选及其内容版本
+@Param document model.Document 当前证据快照
+@Param draft extractedOffer 待转换的报价草稿
+@Param quote string 引用的证据片段
+@Param now time.Time 本轮处理时间
+@Return item model.OfferWithEvidence 关联活动及来源的报价
+*/
 func prepareOffer(merchant Merchant, kind string, source Source, candidate model.Candidate, document model.Document, draft extractedOffer, quote string, now time.Time) model.OfferWithEvidence {
 	rank := 1
 	var verifiedAt *time.Time
@@ -343,6 +426,13 @@ func prepareOffer(merchant Merchant, kind string, source Source, candidate model
 	}
 }
 
+/*
+labelKey
+@Description 规范化用于名称或条款匹配的文字。
+@Create ShirakawaTyu 2026-12-09 23:51:40
+@Param name string 待规范化的名称
+@Return key string 规范化匹配键
+*/
 func labelKey(name string) string {
 	name = strings.ToLower(strings.TrimSpace(name))
 	return strings.Join(strings.Fields(name), "")

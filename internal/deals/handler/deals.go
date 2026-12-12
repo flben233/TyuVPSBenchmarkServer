@@ -1,7 +1,9 @@
+// Package handler 提供公开活动接口和管理员操作入口。
 package handler
 
 import (
 	"errors"
+	"io"
 	"log"
 	"net/http"
 	"strings"
@@ -13,6 +15,15 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+// ListDeals 分页查询公开活动及其套餐、来源和可比价格历史。
+// @Summary 查询 VPS 优惠活动
+// @Description 仅返回在架活动，可按关键词、区域、账期和来源筛选。
+// @Tags deals
+// @Produce json
+// @Param filters query request.ListDealsRequest false "筛选与分页"
+// @Success 200 {object} common.PaginatedResponse[[]response.Deal]
+// @Failure 400,500,503 {object} common.APIResponse[any]
+// @Router /deals [get]
 func ListDeals(ctx *gin.Context) {
 	req := request.ListDealsRequest{Page: 1, PageSize: 10}
 	if err := ctx.ShouldBindQuery(&req); err != nil {
@@ -34,6 +45,15 @@ func ListDeals(ctx *gin.Context) {
 	ctx.JSON(http.StatusOK, common.SuccessPaginated(items, total, req.Page, req.PageSize))
 }
 
+// Overview 返回管理员可见的活动证据、商家和来源健康状态。
+// @Summary 优惠管理概览
+// @Description 包含调度开关、来源版本与用量、活动及复查记录、商家和操作日志。
+// @Tags deals
+// @Produce json
+// @Security BearerAuth
+// @Success 200 {object} common.APIResponse[response.AdminOverview]
+// @Failure 401,403,500 {object} common.APIResponse[any]
+// @Router /admin/deals [get]
 func Overview(c *gin.Context) {
 	data, err := service.AdminOverview(c.Request.Context())
 	if err != nil {
@@ -43,6 +63,17 @@ func Overview(c *gin.Context) {
 	c.JSON(http.StatusOK, common.Success(data))
 }
 
+// Manage 执行单次管理操作，操作者从登录凭据获取。
+// @Summary 管理活动、商家或采集来源
+// @Description 活动使用 id，商家和来源使用 key。collect 和 check 由调度器异步执行。
+// @Tags deals
+// @Accept json
+// @Produce json
+// @Security BearerAuth
+// @Param body body request.Manage true "管理操作"
+// @Success 200 {object} common.APIResponse[bool]
+// @Failure 400,401,403 {object} common.APIResponse[any]
+// @Router /admin/deals [post]
 func Manage(c *gin.Context) {
 	var r request.Manage
 	if err := c.ShouldBindJSON(&r); err != nil || service.Manage(c.Request.Context(), c.GetInt64("user_id"), r) != nil {
@@ -50,4 +81,70 @@ func Manage(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, common.Success(true))
+}
+
+// ImportSources 整份校验后替换来源清单，限制上传大小且不保存客户端文件名。
+// @Summary 上传 sources.json
+// @Description 全量替换人工配置；保留历史活动、商家注册表和启停开关。文件最大 1 MiB。
+// @Tags deals
+// @Accept mpfd
+// @Produce json
+// @Security BearerAuth
+// @Param file formData file true "包含 merchants 和 sources 数组的 JSON 文件"
+// @Success 200 {object} common.APIResponse[bool]
+// @Failure 400,401,403,413,500 {object} common.APIResponse[any]
+// @Router /admin/deals/sources [post]
+func ImportSources(c *gin.Context) {
+	const limit = 1 << 20
+	// 总请求额外预留 16 KiB 给 multipart 边界和头部，文件本身仍限制为 1 MiB。
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit+(16<<10))
+	file, header, err := c.Request.FormFile("file")
+	if err == nil {
+		defer file.Close()
+	}
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) || (header != nil && header.Size > limit) {
+		c.JSON(http.StatusRequestEntityTooLarge, common.Error(common.LimitExceededCode, "来源文件不能超过 1 MiB"))
+		return
+	}
+	if err != nil {
+		c.JSON(http.StatusBadRequest, common.Error(common.InvalidParamCode, "请选择 sources.json 文件"))
+		return
+	}
+	raw, err := io.ReadAll(file)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, common.Error(common.InvalidParamCode, "无法读取来源文件"))
+		return
+	}
+	if err := service.ImportSources(c.Request.Context(), c.GetInt64("user_id"), raw); err != nil {
+		var invalid *common.InvalidParamError
+		if errors.As(err, &invalid) {
+			c.JSON(http.StatusBadRequest, common.Error(common.InvalidParamCode, invalid.Error()))
+			return
+		}
+		log.Printf("deals import: %v", err)
+		c.JSON(http.StatusInternalServerError, common.Error(common.InternalErrorCode, "保存来源失败"))
+		return
+	}
+	c.JSON(http.StatusOK, common.Success(true))
+}
+
+// ExportSources 下载可重新导入的清单，不包含凭据或任务运行状态。
+// @Summary 导出 sources.json
+// @Description 直接下载包含 merchants 和 sources 的 JSON 文件，不含邮箱凭据、模型令牌和任务状态。
+// @Tags deals
+// @Produce json
+// @Security BearerAuth
+// @Success 200 {object} service.Settings
+// @Failure 401,403,503 {object} common.APIResponse[any]
+// @Router /admin/deals/sources [get]
+func ExportSources(c *gin.Context) {
+	settings, err := service.ExportSources()
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, common.Error(common.InternalErrorCode, "deals store unavailable"))
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.Header("Content-Disposition", `attachment; filename="sources.json"`)
+	c.IndentedJSON(http.StatusOK, settings)
 }

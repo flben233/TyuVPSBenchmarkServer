@@ -30,15 +30,20 @@ var (
 	mailParam      = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,24}$`)
 )
 
-// One read-only session per polling pass, irrespective of merchant count.
+// mailbox 同一轮多来源共享的只读 IMAP 会话。
 type mailbox struct {
-	client  *imapclient.Client
-	prefix  string
-	auth    string
-	stop    func() bool
-	headers map[imap.UID][]byte
+	client  *imapclient.Client  // 访问服务的客户端
+	prefix  string              // 邮箱、文件夹与 UIDVALIDITY 组成的游标前缀
+	auth    string              // 受信任的收件认证服务器标识
+	stop    func() bool         // 停止监听会话取消信号
+	headers map[imap.UID][]byte // 按 UID 缓存已读信头
 }
 
+/*
+close
+@Description 注销取消回调并释放本轮共享的 IMAP 连接。
+@Create ShirakawaTyu 2026-12-12 15:44:19
+*/
 func (b *mailbox) close() {
 	if b.client != nil {
 		b.stop()
@@ -46,6 +51,13 @@ func (b *mailbox) close() {
 	}
 }
 
+/*
+open
+@Description 用 TLS 登录订阅邮箱，选择只读文件夹并构造可检测 UID 失效的游标前缀。
+@Create ShirakawaTyu 2026-12-12 15:44:19
+@Param ctx context.Context 请求上下文和取消信号
+@Return err error 失败原因，成功为 nil
+*/
 func (b *mailbox) open(ctx context.Context) error {
 	addr, user, pass := os.Getenv("DEALS_IMAP_ADDR"), os.Getenv("DEALS_IMAP_USER"), os.Getenv("DEALS_IMAP_PASSWORD")
 	folder := firstText(os.Getenv("DEALS_IMAP_FOLDER"), "INBOX")
@@ -72,6 +84,19 @@ func (b *mailbox) open(ctx context.Context) error {
 	return nil
 }
 
+/*
+read
+@Description 先用信头鉴别来源，再用 BODY.PEEK 读取匹配的正文。整批成功才推进该来源的 UID 游标。
+@Create ShirakawaTyu 2026-12-12 15:44:19
+@Param ctx context.Context 请求上下文和取消信号
+@Param s Source 当前来源配置
+@Param m Merchant 已登记商家
+@Param cursor string 上次成功轮询的游标
+@Param now time.Time 本轮处理时间
+@Return items []sourceItem 解析成功的候选条目
+@Return value string 处理后的文本
+@Return err error 失败原因，成功为 nil
+*/
 func (b *mailbox) read(ctx context.Context, s Source, m Merchant, cursor string, now time.Time) ([]sourceItem, string, error) {
 	if b.client == nil {
 		if err := b.open(ctx); err != nil {
@@ -134,6 +159,15 @@ func (b *mailbox) read(ctx context.Context, s Source, m Merchant, cursor string,
 	return items, fmt.Sprintf("%s%d", prefix, last), nil
 }
 
+/*
+allowedMessage
+@Description 精确核对发件地址，并只接受受信收件服务器提供的认证结果。
+@Create ShirakawaTyu 2026-12-12 15:44:19
+@Param data []byte 原始邮件信头
+@Param s Source 当前来源配置
+@Param auth string 受信任的认证服务器标识
+@Return trusted bool 发件人和认证结果是否匹配
+*/
 func allowedMessage(data []byte, s Source, auth string) bool {
 	r, err := mail.CreateReader(bytes.NewReader(data))
 	if err != nil {
@@ -167,7 +201,17 @@ func allowedMessage(data []byte, s Source, auth string) bool {
 	return false
 }
 
-// ParsePromotionMail is shared by IMAP ingestion and local offline replay.
+/*
+ParsePromotionMail
+@Description 校验邮件来源、过滤私人内容并返回可供提取的脱敏证据。
+@Create ShirakawaTyu 2026-12-12 15:44:19
+@Param data []byte 原始邮件内容
+@Param s Source 当前来源配置
+@Param m Merchant 已登记商家
+@Param auth string 受信任的认证服务器标识
+@Return doc model.Document 可引用的证据快照
+@Return accepted bool 邮件能否进入优惠提取
+*/
 func ParsePromotionMail(data []byte, s Source, m Merchant, auth string) (model.Document, bool) {
 	if len(m.Hosts) == 0 || auth == "" || !allowedMessage(data, s, auth) {
 		return model.Document{}, false
@@ -179,6 +223,15 @@ func ParsePromotionMail(data []byte, s Source, m Merchant, auth string) (model.D
 	return item.Document, ok
 }
 
+/*
+mailItem
+@Description 解析 MIME 正文和图片，按邮件身份生成候选并排除专属优惠。
+@Create ShirakawaTyu 2026-12-12 15:44:19
+@Param data []byte 原始 MIME 内容
+@Param m Merchant 已登记商家
+@Return item sourceItem 脱敏后的邮件条目
+@Return accepted bool 是否得到可采集的邮件条目
+*/
 func mailItem(data []byte, m Merchant) (sourceItem, bool) {
 	r, err := mail.CreateReader(bytes.NewReader(data))
 	if err != nil {

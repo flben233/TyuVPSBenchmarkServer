@@ -19,11 +19,22 @@ var availableText = regexp.MustCompile(`(?i)(\bin stock\b|\bavailable\b|order no
 var loginRequired = regexp.MustCompile(`(?i)(sign in to|login required|must (?:login|log in)|not eligible|minimum (?:order|spend)|请先登录|登录后使用|不符合条件)`)
 var couponApplied = regexp.MustCompile(`(?i)(applied|redeemed|accepted|折扣已生效|已使用|已应用)`)
 
+/*
+Recheck
+@Description 独立于上新周期，按活动复查在架、隐藏和售罄库存，共享本轮公开页面缓存。
+@Create ShirakawaTyu 2026-12-12 15:44:19
+@Param ctx context.Context 请求上下文和取消信号
+@Param now time.Time 本轮处理时间
+@Return err error 失败原因，成功为 nil
+@Modify description 复查期间固定来源配置，导入时取消旧任务。
+*/
 func (p *Pipeline) Recheck(ctx context.Context, now time.Time) error {
 	if !p.recheckMu.TryLock() {
 		return nil
 	}
 	defer p.recheckMu.Unlock()
+	ctx, done := p.jobContext(ctx)
+	defer done()
 	now = now.UTC()
 	rows, err := p.store.Due(ctx, now)
 	if err != nil {
@@ -54,12 +65,25 @@ func (p *Pipeline) Recheck(ctx context.Context, now time.Time) error {
 	return nil
 }
 
+// reviewOption 带本地明细 ID 的复查输入。
 type reviewOption struct {
-	ID uint `json:"id"`
-	model.OfferTerms
-	Stock string `json:"stock"`
+	ID               uint   `json:"id"` // 记录标识
+	model.OfferTerms        // 套餐及结算条款
+	Stock            string `json:"stock"` // 复查前的库存状态
 }
 
+/*
+review
+@Description 只采信本轮证据及当前活动的套餐 ID。无法确认券码、登录限制或条件不符时返回 unknown。
+@Create ShirakawaTyu 2026-12-12 15:44:19
+@Param ctx context.Context 请求上下文和取消信号
+@Param c model.Campaign 当前活动
+@Param now time.Time 本轮处理时间
+@Param cache map[string]model.Document 本轮共享的页面快照
+@Return result store.Review 活动与明细的核验结果
+@Return err error 失败原因，成功为 nil
+@Modify description 不再通过已移除的来源访问上游页面。
+*/
 func (p *Pipeline) review(ctx context.Context, c model.Campaign, now time.Time, cache map[string]model.Document) (store.Review, error) {
 	unknown := store.Review{Verdict: "unknown", Reason: "缺少当前活动的有效证据"}
 	rows, err := p.store.Options(ctx, []uint{c.ID})
@@ -120,6 +144,9 @@ func (p *Pipeline) review(ctx context.Context, c model.Campaign, now time.Time, 
 	enabled := false
 	for _, e := range ev {
 		if e.SourceID != "" {
+			if _, exists := p.sourceByID[e.SourceID]; !exists {
+				continue
+			}
 			progress, err := p.store.GetSourceProgress(ctx, e.SourceID)
 			if err != nil {
 				return unknown, err
@@ -245,6 +272,16 @@ func (p *Pipeline) review(ctx context.Context, c model.Campaign, now time.Time, 
 	return r, nil
 }
 
+/*
+tryCoupon
+@Description 匹配账期后请求匿名购物车试券，地区不符时放弃本次核验。
+@Create ShirakawaTyu 2026-12-12 15:44:19
+@Param ctx context.Context 请求上下文和取消信号
+@Param s Source 当前来源配置
+@Param t model.OfferTerms 待核验的报价条款
+@Return doc model.Document 可引用的证据快照
+@Return err error 失败原因，成功为 nil
+*/
 func (p *Pipeline) tryCoupon(ctx context.Context, s Source, t model.OfferTerms) (model.Document, error) {
 	u, ok := publicURL(t.PurchaseURL)
 	if !ok {
@@ -266,7 +303,15 @@ func (p *Pipeline) tryCoupon(ctx context.Context, s Source, t model.OfferTerms) 
 	return doc, err
 }
 
-// A bare number on a product page can be the RAM size or a monthly equivalent.
+/*
+comparablePrice
+@Description 同时核对金额、币种、周期和券码，避免误用配置数字或月均价。
+@Create ShirakawaTyu 2026-12-12 15:44:19
+@Param t model.OfferTerms 待核验的报价条款
+@Param quote string 引用的证据片段
+@Param price string 待核验的金额
+@Return comparable bool 当前引文能否支持调价
+*/
 func comparablePrice(t model.OfferTerms, quote, price string) bool {
 	if !containsPrice(quote, price) || t.BillingMonths == nil || t.Currency == "" {
 		return false
@@ -287,11 +332,32 @@ func comparablePrice(t model.OfferTerms, quote, price string) bool {
 	}
 	return months > 0 && strings.Contains(q, strconv.Itoa(months)+"month")
 }
+
+/*
+quoted
+@Description 折叠空白后检查引文是否在本次证据中连续出现。
+@Create ShirakawaTyu 2026-12-12 15:44:19
+@Param text string 证据正文
+@Param quote string 引用的证据片段
+@Return found bool 引文是否来自当前正文
+*/
 func quoted(text, quote string) bool {
 	q := strings.Join(strings.Fields(quote), " ")
 	return q != "" && strings.Contains(strings.Join(strings.Fields(text), " "), q)
 }
 
+/*
+render
+@Description 仅允许已登记域名和运营者指定的视图；验券时重建匿名加购参数，丢弃推广及会话信息。
+@Create ShirakawaTyu 2026-12-12 15:44:19
+@Param ctx context.Context 请求上下文和取消信号
+@Param s Source 当前来源配置
+@Param raw string 原始地址
+@Param view string 预先登记的浏览器视图
+@Param coupon string 匿名试用的优惠码
+@Return doc model.Document 可引用的证据快照
+@Return err error 失败原因，成功为 nil
+*/
 func (p *Pipeline) render(ctx context.Context, s Source, raw, view, coupon string) (model.Document, error) {
 	var d model.Document
 	u, ok := publicURL(raw)

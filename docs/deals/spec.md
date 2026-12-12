@@ -34,7 +34,7 @@ Go 复用 `internal/common/cron.go` 每分钟检查到期任务。SQLite 持久�
 每个套餐记录商家、套餐标识、机房、配置、**实付金额和周期**、续费价、优惠码、适用条件、截止时间、购买链接和来源证据。原文没写的字段留空；首购价和续费价分别记录。
 
 - **来源与核验状态独立。** 官方页面能核对价格和付款条件时，标「已核验」并显示核验时间。只有网友帖子、但套餐、价格和付款周期明确且有原文链接时，也可以公开为「网友分享 · 未核验」。
-- **同一活动合并。** 以商家、活动名、期次和券码归并。套餐、机房和账期是活动下的价格明细，通用券或全场折扣无需固定单价。旧库自动迁移为独立活动，保留原始证据和编号。首次升级前备份 SQLite。
+- **同一活动合并。** 以商家、活动名、期次和券码归并。套餐、机房和账期是活动下的价格明细，通用券或全场折扣无需固定单价。
 - **可用性按证据更新。** 部分售罄保留活动，全部售罄隐藏并继续检查库存。未核验达到隐藏阈值时暂时隐藏；超过 30 天、明确活动结束、优惠码失效或人工下架即停止追踪。普通调价不重置活动期次。
 
 ## AFF 链接
@@ -57,7 +57,7 @@ Agent 负责识别购买链接，并参考商家后台示例为新格式提出�
 
 在部署目录的 `.env` 中设置 `DEALS_ENABLED=1`，并为 LLM 容器提供 `DEALS_LLM_BASE_URL`（OpenAI 兼容地址，通常以 `/v1` 结尾）、`DEALS_LLM_API_KEY` 和 `DEALS_LLM_MODEL`。为 Go 和 LLM 配置同一个专用 `DEALS_INTERNAL_TOKEN`；Compose 默认通过 `http://llm:18000` 访问提取入口。重建 `backend` 和 `llm` 容器以应用环境变量。
 
-默认使用 [首批来源清单](../../internal/deals/service/sources.json)。自定义时，可复制该文件到部署目录的 `data/deals-sources.json`，设置 `DEALS_SOURCES_PATH=/app/data/deals-sources.json`。清单中的 `rss`、`forum`、`page` 和 `telegram` 分别对应公开订阅、论坛主题列表、官网页面和公开 Telegram 预览；`hosts` 指定经过确认的附加域名，`content_selector`、`item_selector` 可缩小网页提取范围。`workflow` 为当前源的短提示词，`image_hosts` 指定图片域名，`max_fetch` 控制单次跟进链接数（默认 4，最多 4 轮模型调用）。图片需使用支持图文输入的模型。
+新库没有采集来源。管理员在「个人中心 → 优惠管理 → 来源与采集状态」上传[示例清单](sources.example.json)或自定义文件。生产服务仅从 SQLite 恢复配置。`DEALS_ENABLED=0` 时可先导入和停用指定来源，定时任务在开关开启后运行。
 
 | 后端变量 | 默认 | 用途 |
 | --- | --- | --- |
@@ -68,6 +68,26 @@ Agent 负责识别购买链接，并参考商家后台示例为新格式提出�
 | `DEALS_NOTIFY_URL` | 空 | Apprise 接收地址，配合 `config.json` 的 `appriseUrl` |
 
 三个时长使用 Go 时长格式，最小 `1m`。个人中心管理员「优惠管理」Tab 可查看活动、证据和价格，管理商家与来源，触发采集和复查；管理接口为 `GET/POST /api/admin/deals`。
+
+### 来源配置与导入
+
+`GET /api/admin/deals/sources` 下载当前人工配置，`POST /api/admin/deals/sources` 上传整份 JSON（管理员 Bearer 认证，`multipart/form-data` 的 `file`，最大 1 MiB）。导出不包含独立注册的商家、开关、用量和凭据。顶层必须同时有 `merchants`、`sources` 两个数组。未知字段、重复 ID、域名冲突、无效选择器或不匹配的 AFF 样例会拒绝导入，保留原配置。
+
+导入是**全量替换**。成功后无需重启，旧任务中断，新任务使用新配置。未列出的源停止采集；删除来源或改变其工作流、选择器等采集规则会清除该源的候选、断点和游标。只改名称或间隔不清空候选。保留同 ID 的启停开关、累计用量、活动、证据和价格历史。上传 `{"merchants":[],"sources":[]}` 可清空人工配置。商家注册表独立保留；只在后台新增商家不会自动采集其官网。
+
+- `merchants`：`id`、`name`、`hosts` 必填，首个域名是注册表中的官网，保持 ID 和该域名稳定。可配置 `aliases`、`forum_accounts` 和经确认的 `affiliate`。
+- `sources`：`id`、`name`、`kind` 必填；非邮件使用公开 HTTPS `url`。`merchant` 引用本清单的商家 ID；`hosts` 为额外允许访问的域名。`forum` 用于跨订阅按主题去重，`categories` 过滤 RSS 分类。
+- `interval` 控制轮询频率，至少 `1m`；未设置时官网页及商家 RSS 跟随上新周期，其余默认 `5m`。`workflow` 是每源短提示词；`max_fetch` 是跟进链接上限（默认 4，最大 4）。`image_hosts` 可添加图片域名，海报识别需图文模型。`browser` 和 `views` 见下文。
+
+| `kind` | `item_selector` | `content_selector` |
+|---|---|---|
+| `page` | 在商品区内逐卡拆分，留空时整区为一个候选 | 商品区，例如 RackNerd 的 `#plans` |
+| `forum` | 主题链接 | 首帖正文 |
+| `rss` | 订阅按 XML 条目解析；只有额外配置 `index_url` 才填写索引页公告链接选择器 | 跟进文章或首帖的正文 |
+| `telegram` | 含 `data-post` 的消息容器 | 单条消息内的正文和海报 |
+| `email` | 不使用 CSS，按 `senders` 匹配 | 由 MIME 解析 |
+
+示例含 6 家商家、11 个公开来源。GreenCloud 的选择器只通过离线样本验证，实站曾返回 403。`views`、邮箱发件规则和 AFF 应按实际站点或账号配置。
 
 ### 可选：收信
 
@@ -81,7 +101,7 @@ Agent 负责识别购买链接，并参考商家后台示例为新格式提出�
 
 ### 可选：浏览器
 
-复制 `deploy/deals-browser/` 到服务器 Compose 文件旁，设置 `DEALS_BROWSER_URL=http://deals-browser:8080`。执行 `docker compose -f docker-compose.yml.server --profile deals-browser up -d --build deals-browser backend`，测试站同时传入开发覆盖文件。浏览器独立构建，更新脚本需重建。来源 `browser: true` 开放默认渲染；`views` 可映射其他视图名到站点的只读切换选择器，如 `{"annual":"button[data-cycle=annual]"}`。
+设置 `DEALS_BROWSER_URL=http://deals-browser:8080`，并让浏览器和 LLM 共用同一个 `DEALS_INTERNAL_TOKEN`。执行 `docker compose -f docker-compose.yml.server --profile deals-browser up -d deals-browser backend`，测试站同时传入开发覆盖文件。浏览器使用独立发布的 `deals-browser` 镜像，带 Watchtower 标签；离线环境可用仓库内 Dockerfile 自行构建，或通过 `DEALS_BROWSER_IMAGE` 固定版本。来源 `browser: true` 开放默认渲染；`views` 可映射其他视图名到站点的只读切换选择器，如 `{"annual":"button[data-cycle=annual]"}`。
 
 匿名验券首版支持有 `pid` 的 WHMCS `cart.php` 直链和可直接提交的优惠码表单。仅用临时会话，遇到登录、配置向导或不支持的表单保留未核验。未启动浏览器时仍可使用普通 Fetch。
 
@@ -92,9 +112,9 @@ Agent 负责识别购买链接，并参考商家后台示例为新格式提出�
 单源预览使用内存 SQLite，默认只采集。`-extract` 使用环境变量 `DEALS_LLM_URL` 和 `DEALS_INTERNAL_TOKEN` 调用内网服务。`-fixtures` 将网页访问限定在给出的 URL→正文样本中，禁用浏览器；模型调用仍需内网服务。
 
 ```sh
-go run ./cmd/deals-preview -source racknerd-sale
-go run ./cmd/deals-preview -source greencloud-sale -fixtures docs/deals/fixtures/sources.json
-go run ./cmd/deals-preview -source dmit-news -fixtures docs/deals/fixtures/dmit-news.json -extract
+go run ./cmd/deals-preview -config docs/deals/sources.example.json -source racknerd-sale
+go run ./cmd/deals-preview -config docs/deals/sources.example.json -source greencloud-sale -fixtures docs/deals/fixtures/sources.json
+go run ./cmd/deals-preview -config docs/deals/sources.example.json -source dmit-news -fixtures docs/deals/fixtures/dmit-news.json -extract
 go test ./test -run '^TestDeals'
 ```
 

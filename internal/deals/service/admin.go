@@ -13,13 +13,25 @@ import (
 	"VPSBenchmarkBackend/internal/config"
 	"VPSBenchmarkBackend/internal/deals/model"
 	"VPSBenchmarkBackend/internal/deals/request"
+	"VPSBenchmarkBackend/internal/deals/response"
 )
 
-func AdminOverview(ctx context.Context) (any, error) {
+/*
+AdminOverview
+@Description 合并来源配置、运行状态与活动证据，游标和内部访问路径不进入公开接口。
+@Create ShirakawaTyu 2026-12-12 15:44:19
+@Param ctx context.Context 请求上下文和取消信号
+@Return overview *response.AdminOverview 管理页面数据
+@Return err error 失败原因，成功为 nil
+@Modify description 返回调度开关和完整来源配置的版本指纹。
+*/
+func AdminOverview(ctx context.Context) (*response.AdminOverview, error) {
 	p := scheduled
 	if p == nil {
 		return nil, ErrStoreUnavailable
 	}
+	p.configMu.RLock()
+	defer p.configMu.RUnlock()
 	data, err := p.store.Overview(ctx)
 	if err != nil {
 		return nil, err
@@ -29,9 +41,12 @@ func AdminOverview(ctx context.Context) (any, error) {
 		v.Cursor = ""
 		statuses[v.SourceID] = v
 	}
-	var sources []any
+	sources := make([]response.SourceStatus, 0, len(p.settings.Sources))
 	for _, s := range p.settings.Sources {
-		sources = append(sources, map[string]any{"id": s.ID, "name": s.Name, "version": hashText(s.Workflow, s.ContentSelector, s.ItemSelector)[:8], "pending": data.Pending[s.ID], "state": statuses[s.ID]})
+		encoded, _ := json.Marshal(s)
+		sources = append(sources, response.SourceStatus{
+			ID: s.ID, Name: s.Name, Version: hashText(string(encoded))[:8], Pending: data.Pending[s.ID], State: statuses[s.ID],
+		})
 	}
 	details, err := p.details(ctx, data.Campaigns)
 	paths := map[uint][][]string{}
@@ -42,14 +57,29 @@ func AdminOverview(ctx context.Context) (any, error) {
 			}
 		}
 	}
-	return map[string]any{"campaigns": data.Campaigns, "details": details, "merchants": data.Merchants, "sources": sources, "audit": data.Audit, "paths": paths}, err
+	return &response.AdminOverview{
+		Enabled: p.enabled, Campaigns: data.Campaigns, Details: details, Merchants: data.Merchants,
+		Sources: sources, Audit: data.Audit, Paths: paths,
+	}, err
 }
 
+/*
+Manage
+@Description 根据操作类型验证目标、商家及公开链接，交由存储层执行。
+@Create ShirakawaTyu 2026-12-12 15:44:19
+@Param ctx context.Context 请求上下文和取消信号
+@Param actor int64 已认证的操作人 ID
+@Param r request.Manage 管理动作及目标参数
+@Return err error 失败原因，成功为 nil
+@Modify description 操作期间固定配置版本，避免目标在校验后被替换。
+*/
 func Manage(ctx context.Context, actor int64, r request.Manage) error {
 	p := scheduled
 	if p == nil {
 		return ErrStoreUnavailable
 	}
+	p.configMu.RLock()
+	defer p.configMu.RUnlock()
 	r.Title = strings.TrimSpace(r.Title)
 	switch r.Action {
 	case "source", "collect":
@@ -72,6 +102,14 @@ func Manage(ctx context.Context, actor int64, r request.Manage) error {
 	return p.store.Manage(ctx, actor, r)
 }
 
+/*
+alert
+@Description 合并连续故障，冷却期内不重复通知，恢复后清除告警标记。
+@Create ShirakawaTyu 2026-12-12 15:44:19
+@Param ctx context.Context 请求上下文和取消信号
+@Param state *model.SourceProgress 待更新的来源运行状态
+@Param now time.Time 本轮处理时间
+*/
 func (p *Pipeline) alert(ctx context.Context, state *model.SourceProgress, now time.Time) {
 	urls := os.Getenv("DEALS_NOTIFY_URL")
 	if urls == "" || config.Get().AppriseURL == "" {

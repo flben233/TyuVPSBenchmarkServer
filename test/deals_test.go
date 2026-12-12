@@ -1,3 +1,4 @@
+// Package test 验证后端模块行为及其集成边界。
 package test
 
 import (
@@ -27,6 +28,14 @@ import (
 
 type dealsTransport func(*http.Request) (*http.Response, error)
 
+/*
+RoundTrip
+@Description 将测试请求交给当前用例提供的模拟传输函数。
+@Create ShirakawaTyu 2026-12-09 23:51:40
+@Param request *http.Request 待回放的网络请求
+@Return response *http.Response 测试或回放响应
+@Return err error 失败原因，成功为 nil
+*/
 func (roundTrip dealsTransport) RoundTrip(request *http.Request) (*http.Response, error) {
 	return roundTrip(request)
 }
@@ -36,6 +45,13 @@ const (
 	testAFF     = "https://billing.vendor.test/cart.php?pid=42&promocode=VPS10&aff=ours"
 )
 
+/*
+openDealsTestDB
+@Description 创建单连接的临时 SQLite 库，并在用例结束后关闭连接。
+@Create ShirakawaTyu 2026-12-09 23:51:40
+@Param t *testing.T 测试上下文
+@Return db *gorm.DB 临时数据库连接
+*/
 func openDealsTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
 	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "deals.db")), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
@@ -51,8 +67,15 @@ func openDealsTestDB(t *testing.T) *gorm.DB {
 	return db
 }
 
+/*
+TestDealsRackNerdCollectsPriceSection
+@Description 验证只采集实际套餐卡片并保留价格和商品直链。
+@Create ShirakawaTyu 2026-12-09 23:51:40
+@Param t *testing.T 测试上下文
+@Modify description 显式载入示例工作流。
+*/
 func TestDealsRackNerdCollectsPriceSection(t *testing.T) {
-	registry, err := service.LoadSettings("")
+	registry, err := service.LoadSettings("../docs/deals/sources.example.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,6 +115,12 @@ func TestDealsRackNerdCollectsPriceSection(t *testing.T) {
 	}
 }
 
+/*
+TestDealsLETUsesFirstPostTime
+@Description 验证回复时间不能使旧的 LET 首帖重新上架。
+@Create ShirakawaTyu 2026-12-09 23:51:40
+@Param t *testing.T 测试上下文
+*/
 func TestDealsLETUsesFirstPostTime(t *testing.T) {
 	now := time.Date(2026, 12, 9, 1, 30, 0, 0, time.UTC)
 	fresh := now.Add(-36 * time.Hour)
@@ -167,6 +196,12 @@ func TestDealsLETUsesFirstPostTime(t *testing.T) {
 	}
 }
 
+/*
+TestDealsPipeline
+@Description 验证采集到发布的完整路径及来源异常时的行为。
+@Create ShirakawaTyu 2026-12-09 23:51:40
+@Param t *testing.T 测试上下文
+*/
 func TestDealsPipeline(t *testing.T) {
 	db := openDealsTestDB(t)
 
@@ -333,6 +368,13 @@ func TestDealsPipeline(t *testing.T) {
 	}
 }
 
+/*
+TestDealsPublicList
+@Description 验证公开活动分页和管理接口的未登录限制。
+@Create ShirakawaTyu 2026-12-09 23:51:40
+@Param t *testing.T 测试上下文
+@Modify description 覆盖来源清单接口的未登录请求。
+*/
 func TestDealsPublicList(t *testing.T) {
 	t.Setenv("DEALS_ENABLED", "0")
 	if err := common.InitDB(filepath.Join(t.TempDir(), "public-deals.db")); err != nil {
@@ -346,10 +388,12 @@ func TestDealsPublicList(t *testing.T) {
 	router := gin.New()
 	common.InitRouter("/api", router)
 	for _, method := range []string{"GET", "POST"} {
-		rec := httptest.NewRecorder()
-		router.ServeHTTP(rec, httptest.NewRequest(method, "/api/admin/deals", nil))
-		if rec.Code != http.StatusUnauthorized {
-			t.Fatalf("%s admin without credentials: %d", method, rec.Code)
+		for _, path := range []string{"/api/admin/deals", "/api/admin/deals/sources"} {
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, httptest.NewRequest(method, path, nil))
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("%s %s without credentials: %d", method, path, rec.Code)
+			}
 		}
 	}
 	response := httptest.NewRecorder()
@@ -364,10 +408,17 @@ func TestDealsPublicList(t *testing.T) {
 	}
 }
 
-func TestDealsBundledSourcesAndAffiliateFallback(t *testing.T) {
-	settings, err := service.LoadSettings("")
+/*
+TestDealsExampleSourcesAndAffiliateFallback
+@Description 验证示例清单和推广链接替换失败时的原链接回退。
+@Create ShirakawaTyu 2026-12-09 23:51:40
+@Param t *testing.T 测试上下文
+@Modify description 从文档样例读取配置。
+*/
+func TestDealsExampleSourcesAndAffiliateFallback(t *testing.T) {
+	settings, err := service.LoadSettings("../docs/deals/sources.example.json")
 	if err != nil || len(settings.Sources) < 10 {
-		t.Fatalf("invalid bundled sources: %d, %v", len(settings.Sources), err)
+		t.Fatalf("invalid example sources: %d, %v", len(settings.Sources), err)
 	}
 	merchant := service.Merchant{
 		Hosts: []string{"billing.vendor.test"},

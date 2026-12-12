@@ -1,3 +1,4 @@
+// Package model 定义优惠活动的持久化实体及领域状态。
 package model
 
 import "time"
@@ -12,70 +13,127 @@ const (
 	TrackingLimit = 30 * 24 * time.Hour
 )
 
+// Campaign 同一商家、活动、期次与优惠码下的追踪单元。
 type Campaign struct {
-	ID         uint
-	Key        string `gorm:"uniqueIndex" json:"-"`
-	MerchantID string `gorm:"index"`
-	Merchant   string
-	Title      string
-	State      string `gorm:"index"`
-	Reason     string
-	FirstSeen  time.Time
-	Changed    time.Time `gorm:"index"`
-	Confirmed  time.Time
-	Checked    *time.Time
-	Verified   *time.Time
-	Method     string
-	NextCheck  time.Time `gorm:"index"`
-	ExpiresAt  *time.Time
-	Revision   uint
-	TrackStock bool
+	ID         uint       // 记录标识
+	Key        string     `gorm:"uniqueIndex" json:"-"` // 业务去重键
+	MerchantID string     `gorm:"index"`                // 商家注册标识
+	Merchant   string     // 商家名称
+	Title      string     // 活动或条目标题
+	State      string     `gorm:"index"` // 当前追踪状态
+	Reason     string     // 状态变更或核验原因
+	FirstSeen  time.Time  // 首次发现时间
+	Changed    time.Time  `gorm:"index"` // 最近一次活动变化时间
+	Confirmed  time.Time  // 计算隐藏和停追期限的基准时间
+	Checked    *time.Time // 最近一次复查时间
+	Verified   *time.Time // 最近取得有效核验证据的时间
+	Method     string     // 核验方式
+	NextCheck  time.Time  `gorm:"index"` // 下次复查时间
+	ExpiresAt  *time.Time // 明确的截止时间
+	Revision   uint       // 拒绝过期复查结果的乐观锁版本
+	TrackStock bool       // 是否仍需追踪补货
 }
 
+/*
+TableName
+@Description 指定 Campaign 对应的 SQLite 表名。
+@Create ShirakawaTyu 2026-12-12 15:44:19
+@Return table string 数据库表名
+*/
 func (Campaign) TableName() string { return "deals_campaigns" }
+
+/*
+Terminal
+@Description 判断活动是否已结束、停追或人工下架。
+@Create ShirakawaTyu 2026-12-12 15:44:19
+@Return terminal bool 是否停止自动追踪
+*/
 func (c Campaign) Terminal() bool {
 	return c.State == Ended || c.State == Stopped || c.State == Removed
 }
 
+// PricePoint 同一可比口径下首次发现或价格变化的记录。
 type PricePoint struct {
-	ID         uint      `json:"-"`
-	OfferID    uint      `gorm:"index" json:"-"`
-	CampaignID uint      `json:"campaign_id"`
-	Comparison string    `gorm:"index" json:"-"`
-	At         time.Time `json:"at"`
-	Price      string    `json:"price"`
-	Renewal    string    `json:"renewal,omitempty"`
-	Method     string    `json:"method"`
-	Source     string    `json:"source"`
+	ID         uint      `json:"-"`                 // 记录标识
+	OfferID    uint      `gorm:"index" json:"-"`    // 套餐明细 ID
+	CampaignID uint      `json:"campaign_id"`       // 所属活动 ID
+	Comparison string    `gorm:"index" json:"-"`    // 同配置、地区、币种、周期及条件的可比键
+	At         time.Time `json:"at"`                // 记录时间
+	Price      string    `json:"price"`             // 首期实付金额
+	Renewal    string    `json:"renewal,omitempty"` // 续费金额
+	Method     string    `json:"method"`            // 核验方式
+	Source     string    `json:"source"`            // 来源类型
 }
 
+/*
+TableName
+@Description 指定 PricePoint 对应的 SQLite 表名。
+@Create ShirakawaTyu 2026-12-12 15:44:19
+@Return table string 数据库表名
+*/
 func (PricePoint) TableName() string { return "deals_prices" }
 
+// Vendor 人工或 AI 登记的商家，独立于采集入口存在。
 type Vendor struct {
-	ID       string `gorm:"primaryKey"`
-	Name     string
-	Host     string `gorm:"uniqueIndex"`
-	Manual   bool
-	Disabled bool
+	ID       string `gorm:"primaryKey"` // 记录标识
+	Name     string // 展示名称
+	Host     string `gorm:"uniqueIndex"` // 注册官网域名
+	Manual   bool   // 人工维护的商家不参与自动清理
+	Disabled bool   // 是否暂停该目标
 }
 
+/*
+TableName
+@Description 指定 Vendor 对应的 SQLite 表名。
+@Create ShirakawaTyu 2026-12-12 15:44:19
+@Return table string 数据库表名
+*/
 func (Vendor) TableName() string { return "deals_vendors" }
 
+// Audit 后台操作的可追溯摘要。
 type Audit struct {
-	ID        uint
-	Actor     int64
-	Action    string
-	Target    string
-	Detail    string
-	CreatedAt time.Time
+	ID        uint      // 记录标识
+	Actor     int64     // 执行操作的管理员 ID
+	Action    string    // 操作类型
+	Target    string    // 被操作的活动、商家或来源
+	Detail    string    // 操作摘要
+	CreatedAt time.Time // 操作时间
 }
 
+/*
+TableName
+@Description 指定 Audit 对应的 SQLite 表名。
+@Create ShirakawaTyu 2026-12-12 15:44:19
+@Return table string 数据库表名
+*/
 func (Audit) TableName() string { return "deals_admin_log" }
 
+// Schedule 上新截止点或当日模型预算计数。
 type Schedule struct {
-	ID     string `gorm:"primaryKey"`
-	Cutoff time.Time
-	Tokens int64
+	ID     string    `gorm:"primaryKey"` // 记录标识
+	Cutoff time.Time // 本轮可处理的候选截止时间
+	Tokens int64     // 已消耗的模型 token
 }
 
+/*
+TableName
+@Description 指定 Schedule 对应的 SQLite 表名。
+@Create ShirakawaTyu 2026-12-12 15:44:19
+@Return table string 数据库表名
+*/
 func (Schedule) TableName() string { return "deals_schedule" }
+
+// SourceRegistry 保存完整的人工配置。游标、启停状态和 AI 商家分别持久化，不随导入覆盖。
+type SourceRegistry struct {
+	ID        uint      `gorm:"primaryKey"`         // 记录标识
+	Content   string    `gorm:"type:text;not null"` // 校验后的完整清单 JSON
+	UpdatedAt time.Time // 最近更新时间
+}
+
+/*
+TableName
+@Description 指定 SourceRegistry 对应的 SQLite 表名。
+@Create OpenCode 2026-12-12 20:11:26
+@Return table string 数据库表名
+*/
+func (SourceRegistry) TableName() string { return "deals_source_registry" }

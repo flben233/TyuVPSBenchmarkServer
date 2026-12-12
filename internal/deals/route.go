@@ -1,3 +1,4 @@
+// Package deals 向主服务注册 VPS 优惠路由。
 package deals
 
 import (
@@ -8,13 +9,28 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+/*
+init
+@Description 向公共路由初始化器登记优惠模块。
+@Create ShirakawaTyu 2026-12-09 23:51:40
+*/
 func init() {
 	common.RegisterRoutes(RegisterRoute)
 }
 
+/*
+RegisterRoute
+@Description 分开注册公开列表与同时要求登录及管理员权限的接口。
+@Create ShirakawaTyu 2026-12-09 23:51:40
+@Param base string 接口路径前缀
+@Param r *gin.Engine 应用路由引擎
+@Modify description 将来源清单的上传与导出置于管理员鉴权组。
+*/
 func RegisterRoute(base string, r *gin.Engine) {
 	r.Group(base).GET("/deals", handler.ListDeals)
 	admin := r.Group(base+"/admin/deals", auth.GetJWTMiddleware(), auth.GetAdminMiddleware())
 	admin.GET("", handler.Overview)
 	admin.POST("", handler.Manage)
+	admin.GET("/sources", handler.ExportSources)
+	admin.POST("/sources", handler.ImportSources)
 }

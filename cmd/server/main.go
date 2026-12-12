@@ -1,6 +1,8 @@
+// Package main 启动 Lolicon VPS 后端服务。
 package main
 
 import (
+	_ "VPSBenchmarkBackend/docs"
 	"VPSBenchmarkBackend/internal/auth"
 	_ "VPSBenchmarkBackend/internal/auth"
 	"VPSBenchmarkBackend/internal/cache"
@@ -25,8 +27,15 @@ import (
 )
 
 // TODO: 优化SQL查询性能
+
+// main 启动服务并注册包括 Deals 在内的 Swagger 文档。
+// @Modify description 加载 Swagger 定义并声明管理接口的 Bearer 认证方式。
 // @title Lolicon VPS API
 // @BasePath /api
+// @securityDefinitions.apikey BearerAuth
+// @in header
+// @name Authorization
+// @description 使用 Bearer 加空格和登录令牌。
 func main() {
 	err := config.Load("config.json")
 	if err != nil {

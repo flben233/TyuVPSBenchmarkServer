@@ -26,6 +26,14 @@ import (
 
 type fixtures map[string]string
 
+/*
+RoundTrip
+@Description 从离线样本返回响应，未登记的 URL 不能回退到真实网络。
+@Create ShirakawaTyu 2026-12-12 15:44:19
+@Param r *http.Request 待回放的网络请求
+@Return response *http.Response 测试或回放响应
+@Return err error 失败原因，成功为 nil
+*/
 func (f fixtures) RoundTrip(r *http.Request) (*http.Response, error) {
 	body, ok := f[r.URL.String()]
 	if !ok {
@@ -35,12 +43,22 @@ func (f fixtures) RoundTrip(r *http.Request) (*http.Response, error) {
 	return &http.Response{StatusCode: 200, Request: r, Body: io.NopCloser(strings.NewReader(body))}, nil
 }
 
+/*
+main
+@Description 用显式清单在内存库预览单源，可选调用内网模型处理首批候选。
+@Create ShirakawaTyu 2026-12-12 15:44:19
+@Modify description 增加必填的清单文件参数。
+*/
 func main() {
 	id := flag.String("source", "", "single source ID (required)")
+	path := flag.String("config", "", "path to the sources.json to preview (required)")
 	fixture := flag.String("fixtures", "", "JSON file mapping URLs to source content")
 	extract := flag.Bool("extract", false, "use the configured internal Deals API")
 	flag.Parse()
-	cfg, err := service.LoadSettings(os.Getenv("DEALS_SOURCES_PATH"))
+	if *path == "" {
+		log.Fatal("specify -config sources.json")
+	}
+	cfg, err := service.LoadSettings(*path)
 	if err != nil {
 		log.Fatal(err)
 	}
