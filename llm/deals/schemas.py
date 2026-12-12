@@ -13,7 +13,12 @@ Months = Annotated[int, Field(ge=0, le=120)]
 
 class Document(BaseModel):
     url: URL
-    text: str = Field(min_length=1, max_length=16000)
+    text: str = Field(max_length=16000)
+    images: list[Annotated[str, Field(max_length=2800000, pattern=r"^data:image/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$")]] = Field(default_factory=list, max_length=3)
+    labels: dict[URL, ShortText] = Field(default_factory=dict, max_length=100)
+    view: ShortText = ""
+    before_coupon: str = Field(default="", max_length=4000)
+    parent: URL = ""
     links: list[URL] = Field(default_factory=list, max_length=100)
     official: bool = False
     published_at: AwareDatetime | None = None
@@ -21,12 +26,19 @@ class Document(BaseModel):
 
 class ExtractionRequest(BaseModel):
     as_of: AwareDatetime = Field(default_factory=lambda: datetime.now(timezone.utc))
-    documents: list[Document] = Field(min_length=1, max_length=3)
+    documents: list[Document] = Field(min_length=1, max_length=5)
+    workflow: str = Field(default="", max_length=2000)
+    views: list[ShortText] = Field(default_factory=list, max_length=16)
     verification_links: list[URL] = Field(default_factory=list, max_length=100)
     merchant_hint: ShortText = ""
 
 
 class Offer(BaseModel):
+    campaign: ShortText = ""
+    edition: ShortText = ""
+    official_url: URL = ""
+    public_promotion: bool = False
+    image: int = Field(default=0, ge=0, le=3)
     merchant: ShortText
     plan: ShortText
     sku: ShortText = ""
@@ -51,6 +63,42 @@ class Offer(BaseModel):
 class Extraction(BaseModel):
     offers: list[Offer] = Field(max_length=24)
     verify_links: list[URL] = Field(default_factory=list, max_length=2)
+    render: ShortText = ""
+
+
+class ScreenRequest(BaseModel):
+    as_of: AwareDatetime
+    items: dict[str, str] = Field(max_length=12)
+
+
+class Screen(BaseModel):
+    decisions: dict[str, Literal["keep", "skip"]]
+
+
+class ReviewRequest(BaseModel):
+    as_of: AwareDatetime
+    id: int
+    campaign: ShortText
+    merchant: ShortText
+    first_seen: AwareDatetime
+    options: list[dict]
+    documents: list[Document] = Field(min_length=1, max_length=5)
+
+
+class OptionReview(BaseModel):
+    id: int
+    availability: Literal["unknown", "available", "sold_out"] = "unknown"
+    price: Price | None = None
+    quote: str = Field(max_length=1000)
+
+
+class Review(BaseModel):
+    image: int = Field(default=0, ge=0, le=3)
+    verdict: Literal["valid", "invalid", "sold_out", "unknown"]
+    reason: str = Field(max_length=400)
+    url: URL = ""
+    quote: str = Field(default="", max_length=1000)
+    options: list[OptionReview] = Field(default_factory=list, max_length=100)
 
 
 class AffiliateExample(BaseModel):

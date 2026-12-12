@@ -19,6 +19,8 @@ const sourceLabels = {
   telegram: "官方 Telegram",
   merchant_forum: "商家发布",
   community: "网友分享",
+  email: "官方邮件",
+  manual: "站长发布",
 };
 const billingPeriods = [
   [1, "月付"], [3, "季付"], [6, "半年付"], [12, "年付"],
@@ -44,6 +46,7 @@ function applyFilters() {
 }
 
 function formatPrice(amount, currency, months) {
+  if (!amount) return "";
   const symbol = { USD: "$", CNY: "¥", EUR: "€", GBP: "£" }[currency];
   const price = symbol ? `${symbol}${amount}` : `${amount} ${currency}`;
   const period = { 0: "一次", 1: "月", 3: "季", 6: "半年", 12: "年", 24: "两年", 36: "三年" }[months];
@@ -76,44 +79,49 @@ function formatPrice(amount, currency, months) {
     <template v-else>
       <el-card v-for="offer in offers" :key="offer.id" class="deal-card" shadow="never">
         <div class="deal-header">
-          <div class="deal-name">{{ offer.merchant }} · {{ offer.plan }}</div>
-          <strong>{{ formatPrice(offer.price, offer.currency, offer.billing_months) }}</strong>
-        </div>
-        <div v-if="offer.region || offer.configuration" class="deal-spec">
-          {{ [offer.region, offer.configuration].filter(Boolean).join(" · ") }}
-        </div>
-        <div class="deal-meta">
-          续费：{{ offer.renewal_price ? formatPrice(offer.renewal_price, offer.renewal_currency || offer.currency, offer.renewal_months) : "未注明" }}
-          <span v-if="offer.coupon"> · 优惠码：<code>{{ offer.coupon }}</code></span>
-          <span v-if="offer.expires_at"> · 截止：{{ dateFormat.format(new Date(offer.expires_at)) }}</span>
-        </div>
-        <div v-if="offer.conditions" class="deal-meta">{{ offer.conditions }}</div>
-        <div class="deal-links">
+          <div class="deal-name">{{ offer.merchant }} · {{ offer.title || offer.plan }}</div>
           <el-tag size="small" effect="plain" :type="verificationLabels[offer.verification].type">
-            {{ verificationLabels[offer.verification].label }}
+            {{ offer.method === "cart" ? "购物车已核验" : verificationLabels[offer.verification].label }}
           </el-tag>
+        </div>
+        <section v-for="item in offer.options || [offer]" :key="item.id" class="deal-option">
+          <div class="deal-header">
+            <span>{{ [item.plan !== offer.title && item.plan, item.region, item.configuration].filter(Boolean).join(" · ") }}</span>
+            <strong v-if="item.price">{{ formatPrice(item.price, item.currency, item.billing_months) }}</strong>
+          </div>
+          <div v-if="item.conditions" class="deal-spec">{{ item.conditions }}</div>
+          <div class="deal-links">
+            <span v-if="item.coupon">优惠码：<code>{{ item.coupon }}</code></span>
+            <span v-if="item.renewal_price" class="deal-meta">续费：{{ formatPrice(item.renewal_price, item.renewal_currency || item.currency, item.renewal_months) }}</span>
+            <el-tag v-if="item.availability === 'sold_out'" type="warning" size="small">售罄 · 追踪补货中</el-tag>
+            <el-link v-else-if="item.purchase_url" :href="item.purchase_url" target="_blank" type="primary"
+              :rel="item.affiliate ? 'sponsored noopener' : 'noopener'">
+              {{ item.affiliate ? "前往商家（推广链接）" : "前往商家" }}
+            </el-link>
+          </div>
+          <details v-if="item.history?.length > 1" class="deal-meta">
+            <summary>历史最低 {{ formatPrice(Math.min(...item.history.map(p => Number(p.price))), item.currency, item.billing_months) }} · 查看价格变化</summary>
+            <div v-for="point in item.history" :key="`${point.campaign_id}-${point.at}`">
+              {{ dateFormat.format(new Date(point.at)) }} · {{ formatPrice(point.price, item.currency, item.billing_months) }}
+              <span v-if="point.renewal"> · 续费 {{ formatPrice(point.renewal, item.renewal_currency || item.currency, item.renewal_months) }}</span>
+            </div>
+          </details>
+        </section>
+        <div class="deal-links">
+          <span v-if="offer.first_seen" class="deal-meta">首次发现：{{ dateFormat.format(new Date(offer.first_seen)) }}</span>
+          <span v-if="offer.expires_at" class="deal-meta">截止：{{ dateFormat.format(new Date(offer.expires_at)) }}</span>
           <span v-if="offer.verified_at" class="deal-meta">
             核验：{{ dateFormat.format(new Date(offer.verified_at)) }}
           </span>
-          <el-link
-            v-for="source in offer.sources"
-            :key="`${source.kind}-${source.url}`"
-            :href="source.url"
-            :title="source.quote"
-            target="_blank"
-            rel="noopener"
-          >
-            {{ sourceLabels[source.kind] }} · {{ source.name }}
-          </el-link>
-          <el-link
-            v-if="offer.purchase_url"
-            :href="offer.purchase_url"
-            :rel="offer.affiliate ? 'sponsored noopener' : 'noopener'"
-            target="_blank"
-            type="primary"
-          >
-            {{ offer.affiliate ? "前往商家（推广链接）" : "前往商家" }}
-          </el-link>
+          <template v-for="(source, i) in offer.sources" :key="i">
+            <el-link v-if="source.url" :href="source.url" :title="source.quote" target="_blank" rel="noopener">
+              {{ sourceLabels[source.kind] }} · {{ source.name }}
+            </el-link>
+            <details v-else class="deal-meta">
+              <summary>{{ sourceLabels[source.kind] }} · {{ source.name }} · {{ dateFormat.format(new Date(source.seen_at)) }}</summary>
+              {{ source.quote }}
+            </details>
+          </template>
         </div>
       </el-card>
     </template>
@@ -159,6 +167,11 @@ function formatPrice(amount, currency, months) {
 .deal-card {
   overflow-wrap: anywhere;
 }
+.deal-option {
+  padding: 12px 0;
+  border-bottom: 1px solid var(--el-border-color-lighter);
+}
+summary { cursor: pointer; }
 .deal-header {
   justify-content: space-between;
 }

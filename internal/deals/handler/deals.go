@@ -33,3 +33,21 @@ func ListDeals(ctx *gin.Context) {
 	}
 	ctx.JSON(http.StatusOK, common.SuccessPaginated(items, total, req.Page, req.PageSize))
 }
+
+func Overview(c *gin.Context) {
+	data, err := service.AdminOverview(c.Request.Context())
+	if err != nil {
+		common.DefaultErrorHandler(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, common.Success(data))
+}
+
+func Manage(c *gin.Context) {
+	var r request.Manage
+	if err := c.ShouldBindJSON(&r); err != nil || service.Manage(c.Request.Context(), c.GetInt64("user_id"), r) != nil {
+		c.JSON(http.StatusBadRequest, common.Error(common.InvalidParamCode, "操作失败，请检查参数和活动状态"))
+		return
+	}
+	c.JSON(http.StatusOK, common.Success(true))
+}

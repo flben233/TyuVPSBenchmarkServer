@@ -50,6 +50,10 @@ const monitorHosts = computed(() => {
             <report-uploader :token="token" :hosts="monitorHosts" />
           </el-tab-pane>
 
+          <el-tab-pane label="优惠管理" name="deals" v-if="isAdmin" lazy>
+            <center-deals />
+          </el-tab-pane>
+
           <!-- Admin: User Management Tab -->
           <el-tab-pane label="用户管理" name="users" v-if="isAdmin">
             <center-users :token="token" />

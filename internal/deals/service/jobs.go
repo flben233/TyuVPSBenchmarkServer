@@ -17,7 +17,7 @@ var scheduled *Pipeline
 
 func init() {
 	common.RegisterDBInitializer(InitializeDeals)
-	common.RegisterCronJob(time.Minute, collectDeals)
+	common.RegisterCronJob(time.Minute, recheckDeals)
 	common.RegisterCronJob(time.Minute, publishDeals)
 }
 
@@ -41,22 +41,31 @@ func InitializeDeals(_ string) error {
 	return err
 }
 
-func collectDeals() {
+func recheckDeals() {
 	if scheduled == nil || len(scheduled.settings.Sources) == 0 {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer cancel()
-	scheduled.Collect(ctx, time.Now())
+	if err := scheduled.Recheck(ctx, time.Now().UTC()); err != nil {
+		log.Printf("deals recheck: %v", err)
+	}
 }
 
 func publishDeals() {
 	if scheduled == nil || len(scheduled.settings.Sources) == 0 {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-	defer cancel()
-	if err := scheduled.ProcessDaily(ctx, time.Now()); err != nil && !errors.Is(err, context.DeadlineExceeded) {
-		log.Printf("deals daily batch: %v", err)
-	}
+	collect, cancelCollect := context.WithTimeout(context.Background(), 4*time.Minute)
+	scheduled.Collect(collect, time.Now())
+	cancelCollect()
+	// Keep slow model rounds off the source polling ticker. Publish's TryLock
+	// ensures only one worker is active, even if the next tick arrives early.
+	go func(p *Pipeline) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		if err := p.Publish(ctx, time.Now()); err != nil && !errors.Is(err, context.DeadlineExceeded) {
+			log.Printf("deals update: %v", err)
+		}
+	}(scheduled)
 }

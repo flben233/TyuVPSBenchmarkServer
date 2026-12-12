@@ -85,7 +85,7 @@ type collector struct{ client *http.Client }
 
 func (c collector) fetch(ctx context.Context, rawURL string, hosts []string) ([]byte, *url.URL, error) {
 	initial, valid := publicURL(rawURL)
-	if !valid || !slices.Contains(hosts, initial.Hostname()) {
+	if !valid || !slices.Contains(hosts, initial.Hostname()) || !verificationPage(initial) {
 		return nil, nil, errors.New("URL outside configured hosts")
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, initial.String(), nil)
@@ -96,7 +96,7 @@ func (c collector) fetch(ctx context.Context, rawURL string, hosts []string) ([]
 	client := *c.client
 	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		target, valid := publicURL(req.URL.String())
-		if len(via) >= 4 || !valid || !slices.Contains(hosts, target.Hostname()) {
+		if len(via) >= 4 || !valid || !slices.Contains(hosts, target.Hostname()) || !verificationPage(target) {
 			return errors.New("redirect outside configured hosts")
 		}
 		return nil
@@ -121,6 +121,32 @@ func (c collector) fetch(ctx context.Context, rawURL string, hosts []string) ([]
 
 func (c collector) items(ctx context.Context, source Source, cursor string) ([]sourceItem, string, error) {
 	data, base, err := c.fetch(ctx, source.URL, source.allowedHosts())
+	if source.IndexURL != "" {
+		// Prefer feed dates and fill gaps from the static index by URL, not by slug date.
+		var items []sourceItem
+		if err == nil {
+			items, err = feedItems(data, base, source)
+		}
+		seen := map[string]bool{}
+		for i := range items {
+			items[i].ID = canonicalURL(items[i].Document.URL)
+			seen[items[i].ID] = true
+		}
+		index, u, indexErr := c.fetch(ctx, source.IndexURL, source.allowedHosts())
+		if indexErr == nil {
+			var links []sourceItem
+			links, indexErr = forumItems(index, u, source)
+			for _, item := range links {
+				if !seen[item.ID] {
+					items = append(items, item)
+				}
+			}
+		}
+		if len(items) == 0 {
+			return nil, cursor, errors.Join(err, indexErr)
+		}
+		return items, firstItemID(items, cursor), nil
+	}
 	if err != nil {
 		return nil, cursor, err
 	}
@@ -207,7 +233,7 @@ func feedItems(data []byte, base *url.URL, source Source) ([]sourceItem, error) 
 		}
 		title := strings.TrimSpace(html.UnescapeString(entry.Title))
 		content := makeDocument(parsed, title, document.Find("body"))
-		if source.Forum != "" && !vpsMention.MatchString(content.Text) {
+		if source.Forum != "" && !vpsMention.MatchString(content.Text) && len(content.Images) == 0 && !discountText.MatchString(content.Text) {
 			continue
 		}
 		items = append(items, sourceItem{
@@ -238,7 +264,11 @@ func forumItems(data []byte, base *url.URL, source Source) ([]sourceItem, error)
 			return
 		}
 		seen[id] = true
-		items = append(items, sourceItem{ID: id, Title: title, Document: model.Document{URL: link, Text: title}})
+		post := sourceItem{ID: id, Title: title, Document: model.Document{URL: link, Text: title}}
+		if source.IndexURL != "" {
+			post.PublishedAt = parseDate(item.Find("time[datetime]").First().AttrOr("datetime", ""))
+		}
+		items = append(items, post)
 	})
 	if len(items) == 0 {
 		return nil, errors.New("forum list contains no readable topics")
@@ -266,12 +296,12 @@ func pageItems(data []byte, base *url.URL, source Source) ([]sourceItem, error) 
 	parts.Each(func(i int, part *goquery.Selection) {
 		title := strings.TrimSpace(part.Find("h1, h2, h3, header").First().Text())
 		document := makeDocument(base, title, part)
-		if document.Text == "" {
+		if document.Text == "" && len(document.Images) == 0 {
 			return
 		}
 		id := "page"
 		if source.ItemSelector != "" {
-			id = firstText(part.AttrOr("id", ""), itemProductID(document.Links), fmt.Sprintf("item-%d", i))
+			id = firstText(part.AttrOr("id", ""), itemProductID(document.Links), title, fmt.Sprintf("item-%d", i))
 		}
 		items = append(items, sourceItem{ID: id, Title: title, Document: document})
 	})
@@ -306,7 +336,7 @@ func (c collector) telegram(ctx context.Context, source Source, data []byte, bas
 				newCursor = id
 			}
 			reachedCursor = reachedCursor || strings.EqualFold(id, cursor)
-			content := message.Find(".tgme_widget_message_text").First()
+			content := message.Find(".tgme_widget_message_text, .tgme_widget_message_photo_wrap")
 			if content.Length() == 0 {
 				continue
 			}
@@ -373,14 +403,31 @@ func makeDocument(base *url.URL, title string, selection *goquery.Selection) mod
 			links = append(links, link)
 		}
 	}
+	labels := map[string]string{}
 	selection.Find("a[href]").Each(func(_ int, anchor *goquery.Selection) {
-		add(anchor.AttrOr("href", ""))
+		raw := anchor.AttrOr("href", "")
+		add(raw)
+		if link := resolveLink(base, raw); link != "" && len(labels) < maxLinks {
+			labels[link] = limitText(strings.TrimSpace(anchor.Text()+" "+anchor.Parent().Find("h2,h3,h4").First().Text()), 100)
+		}
 	})
 	for _, link := range textLink.FindAllString(content, maxLinks) {
 		add(strings.TrimRight(link, ").,!?；，。]"))
 	}
-	return model.Document{URL: base.String(), Text: content, Links: links}
+	var images []string
+	selection.Find("img,.tgme_widget_message_photo_wrap").AddBackFiltered(".tgme_widget_message_photo_wrap").Each(func(_ int, n *goquery.Selection) {
+		raw := firstText(n.AttrOr("data-src", ""), n.AttrOr("src", ""))
+		if m := cssImage.FindStringSubmatch(n.AttrOr("style", "")); len(m) > 1 {
+			raw = m[1]
+		}
+		if link := resolveLink(base, raw); link != "" && len(images) < 3 && !slices.Contains(images, link) {
+			images = append(images, link)
+		}
+	})
+	return model.Document{URL: base.String(), Text: content, Links: links, Labels: labels, Images: images}
 }
+
+var cssImage = regexp.MustCompile(`url\(['"]?(https://[^'")]+)`)
 
 func writeText(out *strings.Builder, node *html.Node) {
 	if node.Type == html.TextNode {
@@ -435,9 +482,17 @@ func itemProductID(links []string) string {
 
 func verificationPage(link *url.URL) bool {
 	path := strings.ToLower(link.Path)
-	return !strings.Contains(path, "aff.php") && !strings.Contains(path, "checkout") &&
-		!strings.Contains(path, "cart.php") && !strings.Contains(path, "logout") &&
-		link.Query().Get("action") == "" && link.Query().Get("a") == ""
+	for _, part := range []string{"aff.php", "checkout", "cart.php", "logout", "unsubscribe", "payment", "/login", "/register", "/order/submit"} {
+		if strings.Contains(path, part) {
+			return false
+		}
+	}
+	for k := range link.Query() {
+		if slices.Contains([]string{"action", "a", "aff", "affiliate", "token", "session", "password"}, strings.ToLower(k)) {
+			return false
+		}
+	}
+	return true
 }
 
 func parseDate(raw string) time.Time {

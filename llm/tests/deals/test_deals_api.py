@@ -6,6 +6,58 @@ from openai import OpenAI
 
 import main
 from deals import router as deals_routes
+from deals.schemas import ExtractionRequest
+
+
+def test_image_only_evidence_is_a_multimodal_part_not_a_url():
+    image = "data:image/png;base64,aGVsbG8="
+    request = ExtractionRequest(documents=[{"url": "email:item", "text": "", "images": [image]}])
+    parts = deals_routes.model_input(request)
+    assert "base64" not in parts[0]["text"]
+    assert "email:item image 1" in parts[1]["text"]
+    assert parts[2]["image_url"]["url"] == image
+    with pytest.raises(ValueError):
+        ExtractionRequest(documents=[{"url": "email:item", "text": "", "images": ["https://example.test/pixel"]}])
+
+
+@pytest.mark.anyio
+async def test_review_and_screen_are_private_and_report_usage(monkeypatch):
+    monkeypatch.setenv("DEALS_INTERNAL_TOKEN", "test-internal")
+    monkeypatch.setenv("DEALS_LLM_BASE_URL", "https://private-model.test/v1")
+    monkeypatch.setenv("DEALS_LLM_API_KEY", "test-key")
+    monkeypatch.setenv("DEALS_LLM_MODEL", "test-model")
+
+    def respond(request):
+        payload = json.loads(json.loads(request.content)["messages"][1]["content"])
+        result = {"decisions": {"1": "skip"}} if "items" in payload else {
+            "verdict": "invalid", "reason": "已过期", "url": "https://example.test", "quote": "Sale expired",
+        }
+        return httpx.Response(200, json={
+            "id": "mock", "object": "chat.completion", "created": 1, "model": "test-model",
+            "usage": {"prompt_tokens": 40, "completion_tokens": 15, "total_tokens": 55},
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": json.dumps(result)},
+                         "finish_reason": "stop"}],
+        })
+
+    monkeypatch.setattr(deals_routes, "OpenAI", lambda **kw: OpenAI(
+        **kw, http_client=httpx.Client(transport=httpx.MockTransport(respond))))
+    now = "2026-12-09T00:00:00Z"
+    requests = {
+        "screen": {"as_of": now, "items": {"1": "maintenance"}},
+        "review": {"as_of": now, "id": 1, "first_seen": now, "merchant": "Shop", "campaign": "Sale",
+                   "options": [{"id": 1}], "documents": [{"url": "https://example.test", "text": "Sale expired"}]},
+    }
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as client:
+        for endpoint, payload in requests.items():
+            url = "/internal/deals/" + endpoint
+            assert (await client.post(url, json=payload)).status_code == 401
+            res = await client.post(url, json=payload, headers={"Authorization": "Bearer test-internal"})
+            assert res.status_code == 200
+            assert res.headers["X-Deals-Tokens"] == "55"
+            if endpoint == "review":
+                assert res.json()["verdict"] == "invalid"
+            else:
+                assert res.json()["decisions"] == {"1": "skip"}
 
 
 @pytest.mark.anyio

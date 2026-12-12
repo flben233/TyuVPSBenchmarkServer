@@ -3,11 +3,16 @@ package model
 import "time"
 
 type Document struct {
-	URL         string     `json:"url"`
-	Text        string     `json:"text"`
-	Links       []string   `json:"links"`
-	Official    bool       `json:"official"`
-	PublishedAt *time.Time `json:"published_at,omitempty"`
+	URL          string            `json:"url"`
+	Text         string            `json:"text"`
+	Links        []string          `json:"links"`
+	Official     bool              `json:"official"`
+	PublishedAt  *time.Time        `json:"published_at,omitempty"`
+	Images       []string          `json:"images,omitempty"`
+	Labels       map[string]string `json:"labels,omitempty"`
+	Parent       string            `json:"parent,omitempty"`
+	View         string            `json:"view,omitempty"`
+	BeforeCoupon string            `json:"before_coupon,omitempty"`
 }
 
 type Candidate struct {
@@ -25,24 +30,31 @@ type Candidate struct {
 	ArticleReadAt  time.Time
 	ArticleTriedAt time.Time
 	RetryAfter     time.Time
+	Resume         []byte
 }
 
 func (Candidate) TableName() string { return "deals_candidates" }
 
 type SourceProgress struct {
-	SourceID string `gorm:"primaryKey"`
-	Cursor   string
-	NextPoll time.Time
+	SourceID      string `gorm:"primaryKey"`
+	Cursor        string
+	NextPoll      time.Time
+	Disabled      bool
+	Failures      int
+	EmptyPolls    int
+	Problem       string
+	LastSuccess   *time.Time
+	LastDiscovery *time.Time
+	LastAlert     *time.Time
+	Calls         int64
+	Tokens        int64
+	ScreenCalls   int64
+	ExtractCalls  int64
+	ReviewCalls   int64
+	ModelErrors   int64
 }
 
 func (SourceProgress) TableName() string { return "deals_source_progress" }
-
-type PublishBatch struct {
-	Day    string `gorm:"primaryKey"`
-	Cutoff time.Time
-}
-
-func (PublishBatch) TableName() string { return "deals_batches" }
 
 type OfferTerms struct {
 	Plan            string `json:"plan"`
@@ -63,6 +75,7 @@ type OfferTerms struct {
 
 type Offer struct {
 	ID           uint
+	CampaignID   uint   `gorm:"index"`
 	Key          string `gorm:"uniqueIndex"`
 	PlanKey      string `gorm:"index"`
 	ProductID    string
@@ -89,13 +102,20 @@ type SourceEvidence struct {
 	Quote        string    `json:"quote,omitempty"`
 	SeenAt       time.Time `json:"seen_at"`
 	DocumentHash string    `json:"-"`
+	SourceID     string    `json:"-"`
+	Path         []string  `gorm:"serializer:json" json:"-"`
+	View         string    `json:"view,omitempty"`
 }
 
 func (SourceEvidence) TableName() string { return "deals_evidence" }
 
 type OfferWithEvidence struct {
-	Record   Offer
-	Evidence SourceEvidence
+	Record      Offer
+	Evidence    SourceEvidence
+	CampaignKey string
+	Title       string
+	Host        string
+	Additional  []SourceEvidence
 }
 
 func IsInactive(availability string) bool {

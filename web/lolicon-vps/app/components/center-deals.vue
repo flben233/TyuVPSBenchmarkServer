@@ -1,0 +1,156 @@
+<script setup>
+import { ElMessage, ElMessageBox } from "element-plus";
+import { requestWithAuth } from "~/composables/useAuth.js";
+
+const data = ref({});
+const busy = ref(false);
+const page = ref(1);
+const filter = reactive({ text: "", state: "", source: "" });
+const form = ref(null);
+const states = {
+  active: "在架", hidden: "暂时隐藏", stock: "追踪补货", ended: "已结束",
+  stopped: "停止追踪", removed: "人工下架",
+};
+const date = value => value ? new Date(value).toLocaleString("zh-CN") : "—";
+const campaigns = computed(() => (data.value.campaigns || []).map((c, i) => ({
+  ...c, detail: data.value.details[i], tracking: ["active", "stock", "hidden"].includes(c.State),
+})));
+const filtered = computed(() => campaigns.value.filter(c =>
+  (!filter.state || c.State === filter.state) &&
+  (!filter.source || c.detail.sources?.some(s => s.kind === filter.source)) &&
+  `${c.Merchant} ${c.Title}`.toLowerCase().includes(filter.text.trim().toLowerCase())));
+watch(filter, () => page.value = 1);
+async function load() {
+  busy.value = true;
+  try {
+    const res = await requestWithAuth("/admin/deals", "GET");
+    if (res?.code !== 0) throw new Error();
+    data.value = res.data;
+  } catch {
+    ElMessage.error("优惠管理数据加载失败");
+  } finally {
+    busy.value = false;
+  }
+}
+async function submit(body) {
+  if (body.action === "remove") {
+    try { await ElMessageBox.confirm("下架后将停止追踪，直至手动恢复。", "确认下架"); }
+    catch { return; }
+  }
+  try {
+    const res = await requestWithAuth("/admin/deals", "POST", { body });
+    if (res?.code !== 0) throw new Error();
+    form.value = null;
+    ElMessage.success(["collect", "check"].includes(body.action) ? "已加入调度" : "已保存");
+    await load();
+  } catch {
+    ElMessage.error("操作失败，请检查输入或活动状态");
+  }
+}
+onMounted(load);
+</script>
+
+<template>
+  <div v-loading="busy">
+    <el-form inline @submit.prevent>
+      <el-form-item><el-input v-model="filter.text" clearable placeholder="商家或活动" /></el-form-item>
+      <el-form-item>
+        <el-select v-model="filter.state" clearable placeholder="状态" style="width:140px">
+          <el-option v-for="(name, id) in states" :key="id" :label="name" :value="id" />
+        </el-select>
+      </el-form-item>
+      <el-form-item>
+        <el-select v-model="filter.source" clearable placeholder="来源" style="width:140px">
+          <el-option v-for="(name, id) in {website:'官网',community:'网友',merchant_forum:'商家',email:'邮件',telegram:'Telegram',manual:'手动'}" :key="id" :label="name" :value="id" />
+        </el-select>
+      </el-form-item>
+      <el-button type="primary" @click="form = {action:'create'}">新增活动</el-button>
+      <el-button @click="load">刷新</el-button>
+    </el-form>
+    <el-table :data="filtered.slice((page-1)*10, page*10)" row-key="ID">
+      <el-table-column type="expand">
+        <template #default="{row}">
+          <p>{{ row.Reason || '暂无复查结论' }} · 上次检查 {{ date(row.Checked) }} · 下次 {{ row.tracking ? date(row.NextCheck) : '—' }}</p>
+          <p v-for="(s, i) in row.detail.sources" :key="i">{{ s.name }} · {{ s.url }} · {{ s.quote }}</p>
+          <p v-for="(path, i) in data.paths?.[row.ID]" :key="`path-${i}`">访问路径：{{ path.join(" → ") }}</p>
+          <p v-for="o in row.detail.options" :key="o.id">{{ o.plan }} {{ o.region }} · {{ o.conditions }}
+            <span v-for="h in o.history" :key="h.at"> · {{ date(h.at) }} {{ h.price }} {{ o.currency }}</span>
+          </p>
+        </template>
+      </el-table-column>
+      <el-table-column prop="Merchant" label="商家" min-width="120" />
+      <el-table-column prop="Title" label="活动" min-width="180" />
+      <el-table-column label="状态" width="110"><template #default="{row}">{{ states[row.State] }}</template></el-table-column>
+      <el-table-column label="操作" width="190">
+        <template #default="{row}">
+          <el-button link type="primary" @click="form={action:'edit',id:row.ID,title:row.Title}">纠错</el-button>
+          <el-button v-if="row.tracking" link @click="submit({action:'check',id:row.ID})">复查</el-button>
+          <el-button link :type="row.tracking?'danger':'primary'" @click="submit({action:row.tracking?'remove':'restore',id:row.ID})">{{ row.tracking?'下架':'恢复' }}</el-button>
+        </template>
+      </el-table-column>
+    </el-table>
+    <el-pagination v-model:current-page="page" :total="filtered.length" layout="prev,pager,next" />
+    <el-collapse>
+      <el-collapse-item title="商家注册表">
+        <el-button @click="form={action:'register'}">新增商家</el-button>
+        <el-table :data="data.merchants" row-key="ID">
+          <el-table-column prop="Name" label="名称" />
+          <el-table-column prop="Host" label="官网" min-width="160" />
+          <el-table-column label="活动 / 库存追踪"><template #default="{row}">
+            {{ campaigns.filter(c=>c.MerchantID===row.ID && c.tracking).length }} /
+            {{ campaigns.filter(c=>c.MerchantID===row.ID && c.TrackStock).length }}
+          </template></el-table-column>
+          <el-table-column label="管理" width="190"><template #default="{row}">
+            <span v-if="row.Manual">人工</span>
+            <el-button v-else link type="primary" @click="submit({action:'promote',key:row.ID})">AI 转人工</el-button>
+            <el-button link @click="submit({action:'vendor',key:row.ID,disabled:!row.Disabled})">{{ row.Disabled?'启用':'停用' }}</el-button>
+          </template></el-table-column>
+        </el-table>
+      </el-collapse-item>
+      <el-collapse-item title="来源与采集状态">
+        <el-table :data="data.sources">
+          <el-table-column label="源 / 版本" min-width="190"><template #default="{row}">{{ row.id }} · {{ row.version }}</template></el-table-column>
+          <el-table-column label="采集 / 发现" min-width="175"><template #default="{row}">{{ date(row.state.LastSuccess) }}<br>{{ date(row.state.LastDiscovery) }}</template></el-table-column>
+          <el-table-column label="待处理 / 连续失败" min-width="165"><template #default="{row}">
+            {{ row.pending }} / {{ row.state.Failures }}
+            <div v-if="row.state.Problem"><el-text type="warning">{{ row.state.Problem }}</el-text></div>
+          </template></el-table-column>
+          <el-table-column label="初筛 / 提取 / 复查" min-width="158"><template #default="{row}">
+            {{ row.state.ScreenCalls }} / {{ row.state.ExtractCalls }} / {{ row.state.ReviewCalls }}
+            <br>失败 {{ row.state.ModelErrors }} · {{ row.state.Tokens }} token
+          </template></el-table-column>
+          <el-table-column label="操作" width="140"><template #default="{row}">
+            <el-button link :disabled="row.state.Disabled" @click="submit({action:'collect',key:row.id})">采集</el-button>
+            <el-button link @click="submit({action:'source',key:row.id,disabled:!row.state.Disabled})">{{ row.state.Disabled?'启用':'停用' }}</el-button>
+          </template></el-table-column>
+        </el-table>
+      </el-collapse-item>
+      <el-collapse-item title="操作记录">
+        <p v-for="entry in data.audit" :key="entry.ID">{{ date(entry.CreatedAt) }} · {{ entry.Actor }} · {{ entry.Action }} · {{ entry.Target }} · {{ entry.Detail }}</p>
+      </el-collapse-item>
+    </el-collapse>
+    <el-drawer :model-value="!!form" title="优惠管理" size="min(420px, 95vw)" @close="form=null">
+      <el-form v-if="form" label-position="top" @submit.prevent="submit(form)">
+        <template v-if="form.action==='register'">
+          <el-form-item label="商家"><el-input v-model="form.merchant" /></el-form-item>
+          <el-form-item label="官网域名"><el-input v-model="form.host" placeholder="example.com" /></el-form-item>
+        </template>
+        <template v-else>
+          <template v-if="form.action==='create'">
+            <el-form-item label="商家"><el-select v-model="form.key"><el-option v-for="v in data.merchants" :key="v.ID" :label="v.Name" :value="v.ID" /></el-select></el-form-item>
+            <el-form-item label="活动链接"><el-input v-model="form.url" /></el-form-item>
+            <el-form-item label="优惠码"><el-input v-model="form.coupon" /></el-form-item>
+          </template>
+          <el-form-item label="活动标题"><el-input v-model="form.title" /></el-form-item>
+          <el-form-item label="统一适用条件（留空不修改）"><el-input v-model="form.conditions" type="textarea" /></el-form-item>
+        </template>
+        <el-button type="primary" native-type="submit">保存</el-button>
+      </el-form>
+    </el-drawer>
+  </div>
+</template>
+
+<style scoped>
+p { padding: 0 12px; overflow-wrap: anywhere; }
+.el-pagination { margin: 16px 0; }
+</style>

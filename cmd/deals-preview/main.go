@@ -1,0 +1,121 @@
+// Preview one source in a disposable in-memory database. With -fixtures the
+// collector is limited to a JSON object mapping public URLs to HTML/RSS.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"slices"
+	"strings"
+	"time"
+
+	"VPSBenchmarkBackend/internal/deals/model"
+	"VPSBenchmarkBackend/internal/deals/request"
+	"VPSBenchmarkBackend/internal/deals/service"
+	"github.com/glebarez/sqlite"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
+)
+
+type fixtures map[string]string
+
+func (f fixtures) RoundTrip(r *http.Request) (*http.Response, error) {
+	body, ok := f[r.URL.String()]
+	if !ok {
+		return nil, errors.New("missing fixture")
+	}
+	log.Print("fixture: ", r.URL.Redacted())
+	return &http.Response{StatusCode: 200, Request: r, Body: io.NopCloser(strings.NewReader(body))}, nil
+}
+
+func main() {
+	id := flag.String("source", "", "single source ID (required)")
+	fixture := flag.String("fixtures", "", "JSON file mapping URLs to source content")
+	extract := flag.Bool("extract", false, "use the configured internal Deals API")
+	flag.Parse()
+	cfg, err := service.LoadSettings(os.Getenv("DEALS_SOURCES_PATH"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	i := slices.IndexFunc(cfg.Sources, func(s service.Source) bool { return s.ID == *id })
+	if i < 0 {
+		log.Fatal("choose -source from the registry")
+	}
+	cfg.Sources = cfg.Sources[i : i+1]
+	var client *http.Client
+	if *fixture != "" {
+		if cfg.Sources[0].Kind == "email" {
+			log.Fatal("IMAP cannot be replayed as HTML")
+		}
+		os.Unsetenv("DEALS_BROWSER_URL")
+		b, err := os.ReadFile(*fixture)
+		if err != nil {
+			log.Fatal(err)
+		}
+		var f fixtures
+		if err = json.Unmarshal(b, &f); err != nil {
+			log.Fatal(err)
+		}
+		client = &http.Client{Transport: f}
+	}
+	os.Unsetenv("DEALS_NOTIFY_URL")
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		log.Fatal(err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		log.Fatal(err)
+	}
+	sqlDB.SetMaxOpenConns(1)
+	defer sqlDB.Close()
+	p, err := service.Open(db, cfg, os.Getenv("DEALS_LLM_URL"), os.Getenv("DEALS_INTERNAL_TOKEN"), client)
+	if err != nil {
+		log.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	now := time.Now().UTC()
+	p.Collect(ctx, now)
+	var entries []model.Candidate
+	if err = db.Find(&entries).Error; err != nil {
+		log.Fatal(err)
+	}
+	for _, c := range entries {
+		fmt.Fprintf(os.Stderr, "%s %s (%d images)\n", c.Document.URL, c.Title, len(c.Document.Images))
+	}
+	if *extract {
+		if err = p.Publish(ctx, now); err != nil {
+			log.Fatal(err)
+		}
+	}
+	var progress model.SourceProgress
+	if err = db.First(&progress).Error; err != nil || progress.Failures != 0 {
+		log.Fatal("collection failed")
+	}
+	rows, total, err := p.List(ctx, request.ListDealsRequest{Page: 1, PageSize: 50}, now)
+	if err != nil {
+		log.Fatal(err)
+	}
+	for _, row := range rows {
+		for _, e := range row.Sources {
+			if len(e.Path) > 0 {
+				fmt.Fprintln(os.Stderr, "path:", strings.Join(append(e.Path, e.URL), " -> "))
+			}
+		}
+	}
+	var pending int64
+	if err = db.Model(&model.Candidate{}).Where("processed_hash <> hash").Count(&pending).Error; err != nil {
+		log.Fatal(err)
+	}
+	if err = json.NewEncoder(os.Stdout).Encode(map[string]any{"candidates": len(entries), "pending": pending, "calls": progress.Calls, "tokens": progress.Tokens, "total": total, "activities": rows}); err != nil {
+		log.Fatal(err)
+	}
+}

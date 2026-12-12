@@ -2,7 +2,7 @@
 
 ## 目标
 
-在 Lolicon VPS 增加公开页面 `/deals`，每天自动发现、整理并更新 VPS 优惠。覆盖商家一手发布和网友二手分享，让用户看清**实付金额、付款周期、续费条件、信息来源和核验状态**。对 AFF 白名单内的商家，在能够直达对应套餐时使用站主的推广链接。
+在 Lolicon VPS 的公开页面 `/deals` 定期发布 VPS 优惠活动，覆盖商家一手发布和网友二手分享，让用户看清**实付金额、付款周期、续费条件、信息来源和核验状态**。对 AFF 白名单内的商家，在能够直达对应套餐时使用站主的推广链接。完整目标和验收场景见[实施计划](workflows-plan.md)。
 
 ## 采集来源
 
@@ -11,8 +11,9 @@
 | NodeSeek、LowEndTalk（LET） | 从相关版块和 RSS 发现帖子，读取首帖；LET 按最后回复排序，采集以首帖发布时间和正文变化判断新增与编辑 | 已确认属于商家的账号标「商家发布」，其余标「网友分享」 |
 | 固定数十家商家官网 | 为每家配置活动页、公告页或特价商品页；检查价格、库存和活动正文的变化 | 「官网」 |
 | 商家官方 Telegram | 登记经官网链接或人工确认的公开公告频道；按消息 ID 增量读取，保留单条消息链接 | 「官方 Telegram」 |
+| 商家邮件 | 现有邮箱 IMAP over TLS 只读拉取，按发件地址与可信收件服务的 DMARC 结果筛选 | 官方邮件，展示脱敏摘录 |
 
-商家清单统一维护官网入口、官方频道和已确认的论坛账号。新增商家优先通过配置接入。公开来源请求统一使用桌面 Chrome 的 User-Agent。论坛和 Telegram 按来源窗口增量采集，官网默认每日检查；**每日汇总默认北京时间 09:00**。各来源独立记录进度和失败，重启后可补跑，重跑不产生重复优惠。
+公开来源请求统一使用桌面 Chrome 的 User-Agent。论坛和 Telegram 按来源窗口增量采集，官网默认跟随上新周期。各来源独立记录进度和失败。商家可由清单或后台人工加入；网友分享中识别的未知商家可按原文域名登记，最后一个活动及库存追踪结束后清理。后台转人工后保留。
 
 ## LLM 模块拆包与配置
 
@@ -26,15 +27,15 @@ Deals 使用站主配置的私有 OpenAI 兼容 API，通过部署环境注入 `
 
 ## Agent、核验与发布
 
-Go 复用 `internal/common/cron.go` 定时触发数据采集，记录各来源的进度并筛出新增或变化的候选。只有这些候选才送到 `llm/deals/`：Agent 识别 VPS 优惠、拆分同帖中的多个套餐、按需读取公开的官方商品页，并输出带原文证据的结构化结果。Go 使用现有 SQLite 保存候选、优惠、来源证据和采集进度，负责归并和每日发布。
+Go 复用 `internal/common/cron.go` 每分钟检查到期任务。SQLite 持久化候选哈希、上新截止时间、活动、套餐、价格、证据和下次复查时间。`llm/deals/` 通过 `/screen` 批量初筛、`/extract` 按源提示词提取和跟进链接、`/review` 独立复查。每次上新按 12 个候选分批续跑，复查每次最多取 24 个到期活动。Go 校验模型引用和版本，人工下架优先于尚未返回的复查结果。
 
 提取请求携带本次核验时间和可取得的首帖发布时间。Agent 用首发时间或首帖中明确注明的更新日期解释「今天」「明天」等相对日期，再用核验时间判断活动是否过期。仅有新回复的旧帖不重新提取；缺少日期依据时不补造截止时间。
 
 每个套餐记录商家、套餐标识、机房、配置、**实付金额和周期**、续费价、优惠码、适用条件、截止时间、购买链接和来源证据。原文没写的字段留空；首购价和续费价分别记录。
 
 - **来源与核验状态独立。** 官方页面能核对价格和付款条件时，标「已核验」并显示核验时间。只有网友帖子、但套餐、价格和付款周期明确且有原文链接时，也可以公开为「网友分享 · 未核验」。
-- **同一活动合并。** 按商家、套餐、机房、付款周期和活动条件归并。官网、论坛和 Telegram 的转载保留为同一优惠下的多条来源。调价更新已有记录；专属券价保留自己的适用条件。
-- **可用性按证据更新。** 明确到期或售罄的优惠退出可用列表。单次抓取失败保留上次结果和核验时间；长期无法复查的标为「待复核」。
+- **同一活动合并。** 以商家、活动名、期次和券码归并。套餐、机房和账期是活动下的价格明细，通用券或全场折扣无需固定单价。旧库自动迁移为独立活动，保留原始证据和编号。首次升级前备份 SQLite。
+- **可用性按证据更新。** 部分售罄保留活动，全部售罄隐藏并继续检查库存。未核验达到隐藏阈值时暂时隐藏；超过 30 天、明确活动结束、优惠码失效或人工下架即停止追踪。普通调价不重置活动期次。
 
 ## AFF 链接
 
@@ -56,11 +57,48 @@ Agent 负责识别购买链接，并参考商家后台示例为新格式提出�
 
 在部署目录的 `.env` 中设置 `DEALS_ENABLED=1`，并为 LLM 容器提供 `DEALS_LLM_BASE_URL`（OpenAI 兼容地址，通常以 `/v1` 结尾）、`DEALS_LLM_API_KEY` 和 `DEALS_LLM_MODEL`。为 Go 和 LLM 配置同一个专用 `DEALS_INTERNAL_TOKEN`；Compose 默认通过 `http://llm:18000` 访问提取入口。重建 `backend` 和 `llm` 容器以应用环境变量。
 
-默认使用 [首批来源清单](../../internal/deals/service/sources.json)。自定义时，可复制该文件到部署目录的 `data/deals-sources.json`，设置 `DEALS_SOURCES_PATH=/app/data/deals-sources.json`。清单中的 `rss`、`forum`、`page` 和 `telegram` 分别对应公开订阅、论坛主题列表、官网页面和公开 Telegram 预览；`hosts` 指定经过确认的附加域名，`content_selector`、`item_selector` 可缩小网页提取范围。
+默认使用 [首批来源清单](../../internal/deals/service/sources.json)。自定义时，可复制该文件到部署目录的 `data/deals-sources.json`，设置 `DEALS_SOURCES_PATH=/app/data/deals-sources.json`。清单中的 `rss`、`forum`、`page` 和 `telegram` 分别对应公开订阅、论坛主题列表、官网页面和公开 Telegram 预览；`hosts` 指定经过确认的附加域名，`content_selector`、`item_selector` 可缩小网页提取范围。`workflow` 为当前源的短提示词，`image_hosts` 指定图片域名，`max_fetch` 控制单次跟进链接数（默认 4，最多 4 轮模型调用）。图片需使用支持图文输入的模型。
+
+| 后端变量 | 默认 | 用途 |
+| --- | --- | --- |
+| `DEALS_UPDATE_INTERVAL` | `30m` | 增量上新 |
+| `DEALS_RECHECK_INTERVAL` | `6h` | 复查活动与库存 |
+| `DEALS_HIDE_AFTER` | `168h` | 暂时隐藏阈值，小于 `720h` |
+| `DEALS_DAILY_TOKENS` | `0` | 每 UTC 日按模型返回的 usage 计量；0 不限制 |
+| `DEALS_NOTIFY_URL` | 空 | Apprise 接收地址，配合 `config.json` 的 `appriseUrl` |
+
+三个时长使用 Go 时长格式，最小 `1m`。个人中心管理员「优惠管理」Tab 可查看活动、证据和价格，管理商家与来源，触发采集和复查；管理接口为 `GET/POST /api/admin/deals`。
+
+### 可选：收信
+
+在部署环境配置 `DEALS_IMAP_ADDR`（如 `imap.example.org:993`）、`DEALS_IMAP_USER`、`DEALS_IMAP_PASSWORD`（应用密码）、`DEALS_IMAP_FOLDER`（默认 `INBOX`）和 `DEALS_IMAP_AUTHSERV`（收件服务生成的第一条 `Authentication-Results` 中分号前的认证服务器 ID）。收件服务应覆盖伪造的同名认证头。在自定义清单的 `sources` 数组追加以下形式的来源，替换为确切的订阅发件地址：
+
+```json
+{"id":"vendor-newsletter","name":"商家订阅","kind":"email","merchant":"racknerd","senders":["newsletter@example.org"],"interval":"5m","workflow":"仅提取群发 VPS 促销，排除个人券。"}
+```
+
+首次回看 7 天；按邮箱、目录、UIDVALIDITY 和 UID 断点续收。使用只读模式与 BODY.PEEK，不更改已读状态。信件在本地解析，模型接收筛选后的内容和图片；建议指定仅存放商家营销邮件的目录。发件认证不通过或无法识别的邮件跳过。邮件来源不提供邮箱原文链接。
+
+### 可选：浏览器
+
+复制 `deploy/deals-browser/` 到服务器 Compose 文件旁，设置 `DEALS_BROWSER_URL=http://deals-browser:8080`。执行 `docker compose -f docker-compose.yml.server --profile deals-browser up -d --build deals-browser backend`，测试站同时传入开发覆盖文件。浏览器独立构建，更新脚本需重建。来源 `browser: true` 开放默认渲染；`views` 可映射其他视图名到站点的只读切换选择器，如 `{"annual":"button[data-cycle=annual]"}`。
+
+匿名验券首版支持有 `pid` 的 WHMCS `cart.php` 直链和可直接提交的优惠码表单。仅用临时会话，遇到登录、配置向导或不支持的表单保留未核验。未启动浏览器时仍可使用普通 Fetch。
 
 补充商家 AFF 时，可用真实的商品直链和对应推广链接请求内网 `POST /internal/deals/affiliate-rule`（字段 `example_product`、`example_result`，用 `DEALS_INTERNAL_TOKEN` 作 Bearer 认证）。核对草稿确实直达同一套餐后，将返回的 `rule` 填入对应商家的 `affiliate`。Go 启用清单时会校验转换后的链接能复现确认样例。
 
 ## 验收
+
+单源预览使用内存 SQLite，默认只采集。`-extract` 使用环境变量 `DEALS_LLM_URL` 和 `DEALS_INTERNAL_TOKEN` 调用内网服务。`-fixtures` 将网页访问限定在给出的 URL→正文样本中，禁用浏览器；模型调用仍需内网服务。
+
+```sh
+go run ./cmd/deals-preview -source racknerd-sale
+go run ./cmd/deals-preview -source greencloud-sale -fixtures docs/deals/fixtures/sources.json
+go run ./cmd/deals-preview -source dmit-news -fixtures docs/deals/fixtures/dmit-news.json -extract
+go test ./test -run '^TestDeals'
+```
+
+`fixtures/dmit-news.json` 模拟 RSS、静态索引和两次下钻；`fixtures/sources.json` 包含其余十个来源的合成小样本。它们用于复现选择器、条目归并和模型行为，不代表当前在售价格。`index_url` 配合 `item_selector` 可补充 RSS 未覆盖的公告，按目标 URL 去重。`-extract` 每次预览最多处理首批 12 条，`pending` 表示剩余或需重试的候选。
 
 Python 测试按 `llm/tests/webssh/` 和 `llm/tests/deals/` 分组，在 `llm/` 下运行 `python -m pytest`。
 

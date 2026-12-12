@@ -150,7 +150,7 @@ func TestDealsLETUsesFirstPostTime(t *testing.T) {
 	}
 	ctx := context.Background()
 	pipeline.Collect(ctx, now)
-	if err := pipeline.ProcessDaily(ctx, now); err != nil {
+	if err := pipeline.Publish(ctx, now); err != nil {
 		t.Fatal(err)
 	}
 	if calls.Load() != 1 {
@@ -162,7 +162,7 @@ func TestDealsLETUsesFirstPostTime(t *testing.T) {
 	tomorrow := now.Add(24 * time.Hour)
 	lastReply.Store(tomorrow.Unix())
 	pipeline.Collect(ctx, tomorrow)
-	if err := pipeline.ProcessDaily(ctx, tomorrow); err != nil || calls.Load() != 1 {
+	if err := pipeline.Publish(ctx, tomorrow); err != nil || calls.Load() != 1 {
 		t.Fatalf("a newer reply must not reprocess the original post: calls=%d, err=%v", calls.Load(), err)
 	}
 }
@@ -272,16 +272,13 @@ func TestDealsPipeline(t *testing.T) {
 	morning := before.Add(10 * time.Minute)
 	filter := request.ListDealsRequest{Page: 1, PageSize: 10}
 	pipeline.Collect(ctx, before)
-	if err := pipeline.ProcessDaily(ctx, before); err != nil || modelCalls.Load() != 0 {
-		t.Fatalf("before 09:00: calls=%d, err=%v", modelCalls.Load(), err)
-	}
-	if err := pipeline.ProcessDaily(ctx, morning); err == nil || modelCalls.Load() != 1 {
+	if err := pipeline.Publish(ctx, before); err == nil || modelCalls.Load() != 1 {
 		t.Fatalf("unavailable model should defer the item: calls=%d, err=%v", modelCalls.Load(), err)
 	}
 
 	modelReady.Store(true)
 	pipeline = open() // Reload the batch and pending candidates from SQLite.
-	if err := pipeline.ProcessDaily(ctx, morning.Add(16*time.Minute)); err != nil {
+	if err := pipeline.Publish(ctx, morning.Add(16*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	offers, total, err := pipeline.List(ctx, filter, morning)
@@ -302,7 +299,7 @@ func TestDealsPipeline(t *testing.T) {
 	}
 	calls := modelCalls.Load()
 	pipeline.Collect(ctx, morning.Add(18*time.Minute))
-	if err := pipeline.ProcessDaily(ctx, morning.Add(18*time.Minute)); err != nil || modelCalls.Load() != calls {
+	if err := pipeline.Publish(ctx, morning.Add(18*time.Minute)); err != nil || modelCalls.Load() != calls {
 		t.Fatalf("unchanged sources should not invoke the model again: calls=%d, err=%v", modelCalls.Load(), err)
 	}
 
@@ -314,11 +311,11 @@ func TestDealsPipeline(t *testing.T) {
 	sourceFails.Store(false)
 	updated.Store(true)
 	pipeline.Collect(ctx, morning.Add(time.Hour))
-	if err := pipeline.ProcessDaily(ctx, morning.Add(time.Hour)); err != nil || modelCalls.Load() != calls {
-		t.Fatalf("the next price change should wait for the next batch: calls=%d, err=%v", modelCalls.Load(), err)
+	if err := pipeline.Publish(ctx, morning.Add(time.Hour)); err != nil || modelCalls.Load() != calls+1 {
+		t.Fatalf("the next price change should publish within the hour: calls=%d, err=%v", modelCalls.Load(), err)
 	}
 	nextMorning := morning.Add(24 * time.Hour)
-	if err := pipeline.ProcessDaily(ctx, nextMorning); err != nil {
+	if err := pipeline.Publish(ctx, nextMorning); err != nil {
 		t.Fatal(err)
 	}
 	offers, total, err = pipeline.List(ctx, filter, nextMorning)
@@ -328,7 +325,7 @@ func TestDealsPipeline(t *testing.T) {
 	soldOut.Store(true)
 	pipeline.Collect(ctx, nextMorning.Add(time.Hour))
 	lastMorning := nextMorning.Add(24 * time.Hour)
-	if err := pipeline.ProcessDaily(ctx, lastMorning); err != nil {
+	if err := pipeline.Publish(ctx, lastMorning); err != nil {
 		t.Fatal(err)
 	}
 	if _, total, err := pipeline.List(ctx, filter, lastMorning); err != nil || total != 0 {
@@ -348,6 +345,13 @@ func TestDealsPublicList(t *testing.T) {
 	t.Cleanup(func() { db.Close() })
 	router := gin.New()
 	common.InitRouter("/api", router)
+	for _, method := range []string{"GET", "POST"} {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(method, "/api/admin/deals", nil))
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("%s admin without credentials: %d", method, rec.Code)
+		}
+	}
 	response := httptest.NewRecorder()
 	router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/deals?billing_months=0", nil))
 	if response.Code != 200 || !strings.Contains(response.Body.String(), `"data":[]`) {

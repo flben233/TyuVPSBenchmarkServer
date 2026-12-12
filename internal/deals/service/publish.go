@@ -13,35 +13,43 @@ import (
 	"VPSBenchmarkBackend/internal/deals/model"
 )
 
-// ProcessDaily opens one publish batch per local date at or after 09:00.
-// The stored cutoff makes retries and restarts continue the same batch.
-func (p *Pipeline) ProcessDaily(ctx context.Context, now time.Time) error {
-	batch, err := p.store.GetLatestBatch(ctx)
+func (p *Pipeline) Publish(ctx context.Context, now time.Time) error {
+	if !p.publishMu.TryLock() {
+		return nil
+	}
+	defer p.publishMu.Unlock()
+	cutoff, err := p.store.Cutoff(ctx, now, p.update)
 	if err != nil {
 		return err
 	}
-	local := now.In(shanghai)
-	day := local.Format(time.DateOnly)
-	if local.Hour() >= 9 && day != batch.Day {
-		cutoff := now.UTC().Truncate(time.Minute).Add(time.Minute)
-		batch, err = p.store.OpenBatch(ctx, model.PublishBatch{Day: day, Cutoff: cutoff})
+	pending, err := p.store.ListPendingCandidates(ctx, cutoff, now, 12)
+	if err != nil {
+		return err
+	}
+	var enabled []model.Candidate
+	for _, c := range pending {
+		state, err := p.store.GetSourceProgress(ctx, c.SourceID)
 		if err != nil {
 			return err
 		}
+		if state.Disabled || p.store.Disabled(ctx, p.sourceByID[c.SourceID].Merchant) {
+			if err := p.store.ScheduleRetry(ctx, c, now.Add(p.update)); err != nil {
+				return err
+			}
+			continue
+		}
+		enabled = append(enabled, c)
 	}
-	if batch.Cutoff.IsZero() {
-		return nil
-	}
-	pending, err := p.store.ListPendingCandidates(ctx, batch.Cutoff, now, 12)
+	skip, err := p.screen(ctx, enabled, now)
 	if err != nil {
 		return err
 	}
-	for _, candidate := range pending {
+	for _, candidate := range enabled {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		source, configured := p.sourceByID[candidate.SourceID]
-		if !configured {
+		if !configured || skip[candidate.Key] {
 			if err := p.store.Publish(ctx, candidate, nil); err != nil {
 				return err
 			}
@@ -56,6 +64,9 @@ func (p *Pipeline) ProcessDaily(ctx context.Context, now time.Time) error {
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if errors.Is(err, errBudget) {
+			return err
 		}
 		if err := p.store.ScheduleRetry(ctx, candidate, now.UTC().Add(15*time.Minute)); err != nil {
 			return err
@@ -83,55 +94,7 @@ func (p *Pipeline) extractCandidate(ctx context.Context, source Source, candidat
 		MerchantHint:      p.merchantByID[source.Merchant].Name,
 		VerificationLinks: make([]string, 0),
 	}
-	if !document.Official {
-		for _, link := range document.Links {
-			parsed, valid := publicURL(link)
-			if valid && p.merchantHost[parsed.Hostname()].ID != "" && verificationPage(parsed) {
-				request.VerificationLinks = append(request.VerificationLinks, link)
-			}
-		}
-	}
-	output, err := p.extractor.extract(ctx, request)
-	if err != nil {
-		return nil, err
-	}
-	results := p.acceptOffers(source, candidate, request.Documents, output.Offers, now)
-	for _, requested := range output.VerifyLinks[:min(2, len(output.VerifyLinks))] {
-		link := observedLink(request.VerificationLinks, requested)
-		parsed, valid := publicURL(link)
-		if !valid || slices.ContainsFunc(request.Documents, func(doc model.Document) bool { return doc.URL == link }) {
-			continue
-		}
-		merchant := p.merchantHost[parsed.Hostname()]
-		official, err := p.collector.article(ctx, link, "", merchant.Hosts, "")
-		if err != nil || official.Text == "" {
-			continue
-		}
-		official.Official = true
-		request.Documents = append(request.Documents, official)
-	}
-	if len(request.Documents) == 1 {
-		return results, nil
-	}
-	request.VerificationLinks = []string{}
-	verified, err := p.extractor.extract(ctx, request)
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		log.Printf("deals verify %s: %v", source.ID, err)
-		return results, nil
-	}
-	for _, item := range p.acceptOffers(source, candidate, request.Documents, verified.Offers, now) {
-		matches := len(results) == 0 || slices.ContainsFunc(results, func(original model.OfferWithEvidence) bool {
-			return (original.Record.Key == item.Record.Key || original.Record.PlanKey == item.Record.PlanKey) &&
-				original.Record.Terms.Price == item.Record.Terms.Price
-		})
-		if matches && item.Evidence.Kind == "website" && item.Record.VerifiedAt != nil {
-			results = append(results, item)
-		}
-	}
-	return results, nil
+	return p.explore(ctx, source, candidate, request)
 }
 
 func observedLink(links []string, requested string) string {
@@ -150,10 +113,10 @@ func observedLink(links []string, requested string) string {
 var (
 	moneyPattern = regexp.MustCompile(`[0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?`)
 	currencyCode = regexp.MustCompile(`^[A-Z]{3}$`)
-	soldOutText  = regexp.MustCompile(`(?i)(sold[\s-]+out|out of stock|0 in stock|售罄|缺货|库存[：: ]*0)`)
+	soldOutText  = regexp.MustCompile(`(?i)(sold[\s-]+out|out of stock|\b0 in stock|售罄|缺货|库存[：: ]*0\b)`)
 )
 
-func (p *Pipeline) acceptOffers(source Source, candidate model.Candidate, documents []model.Document, offers []extractedOffer, now time.Time) []model.OfferWithEvidence {
+func (p *Pipeline) acceptOffers(source Source, candidate model.Candidate, documents []model.Document, offers []extractedOffer, now time.Time, merchants map[string]Merchant) []model.OfferWithEvidence {
 	results := make([]model.OfferWithEvidence, 0, len(offers))
 	for _, draft := range offers {
 		index := slices.IndexFunc(documents, func(doc model.Document) bool { return doc.URL == draft.EvidenceURL })
@@ -163,8 +126,13 @@ func (p *Pipeline) acceptOffers(source Source, candidate model.Candidate, docume
 		document := documents[index]
 		quote := strings.Join(strings.Fields(draft.Quote), " ")
 		text := strings.Join(strings.Fields(document.Text), " ")
-		if quote == "" || !strings.Contains(text, quote) ||
-			(draft.Coupon != "" && !strings.Contains(text, draft.Coupon)) {
+		fromImage := draft.Image > 0 && draft.Image <= len(document.Images)
+		evidence := text
+		if fromImage {
+			evidence = quote
+		}
+		if quote == "" || (!fromImage && !strings.Contains(text, quote)) ||
+			(draft.Coupon != "" && !strings.Contains(evidence, draft.Coupon)) {
 			continue
 		}
 		if draft.Price != "" && !containsPrice(quote, draft.Price) {
@@ -173,27 +141,58 @@ func (p *Pipeline) acceptOffers(source Source, candidate model.Candidate, docume
 			}
 			draft.Price = ""
 		}
-		if draft.RenewalPrice != "" && !containsPrice(text, draft.RenewalPrice) {
+		if draft.RenewalPrice != "" && !containsPrice(text, draft.RenewalPrice) && !(fromImage && containsPrice(quote, draft.RenewalPrice)) {
 			draft.RenewalPrice, draft.RenewalCurrency, draft.RenewalMonths = "", "", nil
 		}
 		merchant, kind := p.identifyMerchant(source, candidate.Author, document, draft.Merchant)
-		if merchant.Name == "" || (draft.Price == "" && !model.IsInactive(draft.Availability)) {
+		if kind == "email" && (!draft.PublicPromotion || privateSubject.MatchString(quote) || privateLine.MatchString(quote)) {
 			continue
 		}
-		draft.PurchaseURL = findPurchaseURL(draft.PurchaseURL, documents)
+		general := draft.Price == "" && !model.IsInactive(draft.Availability) && (draft.Coupon != "" || discountText.MatchString(quote))
+		if merchant.Name == "" || (draft.Price == "" && !general && !model.IsInactive(draft.Availability)) {
+			continue
+		}
+		draft.PurchaseURL = findPurchaseURL(draft.PurchaseURL, document)
+		if u, ok := publicURL(draft.PurchaseURL); ok && len(merchant.Hosts) > 0 && !slices.Contains(merchant.Hosts, u.Hostname()) {
+			draft.PurchaseURL = ""
+		}
 		if draft.Availability == "sold_out" && !soldOutText.MatchString(quote) {
 			continue
 		}
+		if draft.Availability == "expired" && !endedText.MatchString(quote) {
+			at, err := time.Parse(time.RFC3339, draft.ExpiresAt)
+			if err != nil || at.After(now) {
+				continue
+			}
+		}
 		completeTerms := draft.BillingMonths != nil && *draft.BillingMonths >= 0 &&
 			*draft.BillingMonths <= 120 && currencyCode.MatchString(draft.Currency)
-		if !completeTerms && (kind == "community" || draft.Availability != "sold_out" ||
-			itemProductID([]string{draft.PurchaseURL}) == "") {
+		if !completeTerms && !general && !model.IsInactive(draft.Availability) {
 			continue
 		}
 		if !completeTerms {
 			draft.BillingMonths = nil
 		}
+		host := ""
+		if kind == "community" && p.merchantByID[merchant.ID].ID == "" {
+			if u, ok := publicURL(observedLink(document.Links, draft.OfficialURL)); ok && !slices.Contains([]string{"t.me", "bit.ly", "t.co", "tinyurl.com", "github.com", "linktr.ee"}, u.Hostname()) && !slices.Contains(source.allowedHosts(), u.Hostname()) && verificationPage(u) && !strings.Contains(strings.ToLower(u.RawQuery), "aff") {
+				host = u.Hostname()
+				if known := merchants[host]; known.ID != "" {
+					merchant = known
+				} else {
+					// Different domains can advertise under the same display name.
+					merchant.ID = "auto:" + strings.TrimPrefix(host, "www.")
+				}
+				if target, valid := publicURL(draft.PurchaseURL); !valid || target.Hostname() != host {
+					draft.PurchaseURL = u.String()
+				}
+			}
+		}
 		result := prepareOffer(merchant, kind, source, candidate, document, draft, quote, now)
+		result.Host = host
+		if fromImage {
+			result.Evidence.View = "image:" + strconv.Itoa(draft.Image)
+		}
 		results = append(results, result)
 	}
 	return results
@@ -221,8 +220,8 @@ func (p *Pipeline) identifyMerchant(source Source, author string, document model
 			}
 		}
 	}
-	if source.Kind == "telegram" {
-		return p.merchantByID[source.Merchant], "telegram"
+	if source.Kind == "telegram" || source.Kind == "email" {
+		return p.merchantByID[source.Merchant], source.Kind
 	}
 	for _, merchant := range p.settings.Merchants {
 		if author != "" && slices.ContainsFunc(merchant.ForumAccounts[source.Forum], func(account string) bool {
@@ -240,17 +239,15 @@ func (p *Pipeline) identifyMerchant(source Source, author string, document model
 	return Merchant{ID: labelKey(modelName), Name: strings.TrimSpace(modelName)}, "community"
 }
 
-func findPurchaseURL(raw string, documents []model.Document) string {
-	for _, document := range documents {
-		if link := observedLink(document.Links, raw); link != "" {
-			if parsed, valid := publicURL(link); valid && parsed.Hostname() != "t.me" &&
-				!strings.HasSuffix(parsed.Hostname(), "nodeseek.com") && parsed.Hostname() != "lowendtalk.com" {
-				return link
-			}
+func findPurchaseURL(raw string, document model.Document) string {
+	if link := observedLink(document.Links, raw); link != "" {
+		if parsed, valid := publicURL(link); valid && parsed.Hostname() != "t.me" &&
+			!strings.HasSuffix(parsed.Hostname(), "nodeseek.com") && parsed.Hostname() != "lowendtalk.com" {
+			return link
 		}
-		if document.Official && canonicalURL(raw) != "" && canonicalURL(raw) == canonicalURL(document.URL) {
-			return document.URL
-		}
+	}
+	if document.Official && canonicalURL(raw) != "" && canonicalURL(raw) == canonicalURL(document.URL) {
+		return document.URL
 	}
 	return ""
 }
@@ -260,7 +257,7 @@ func prepareOffer(merchant Merchant, kind string, source Source, candidate model
 	var verifiedAt *time.Time
 	if kind == "website" {
 		rank = 3
-		if draft.Price != "" {
+		if draft.Price != "" || draft.Coupon != "" || discountText.MatchString(quote) {
 			verifiedAt = &now
 		}
 	} else if kind != "community" {
@@ -276,18 +273,35 @@ func prepareOffer(merchant Merchant, kind string, source Source, candidate model
 	} else if draft.SKU != "" {
 		product = "sku:" + labelKey(draft.SKU)
 	}
+	title := firstText(draft.Campaign, draft.Plan)
+	edition := draft.Edition
+	if edition == "" {
+		at := candidate.PublishedAt
+		if at.IsZero() {
+			at = now
+		}
+		edition = strconv.Itoa(at.Year())
+	}
+	campaignKey := hashText(merchant.ID, labelKey(title), labelKey(edition), labelKey(draft.Coupon))
 	var key, planKey string
-	if draft.BillingMonths != nil && currencyCode.MatchString(draft.Currency) {
+	if draft.BillingMonths != nil || !model.IsInactive(draft.Availability) || product == "" {
 		eligibility := draft.Eligibility
 		if eligibility == "all" {
 			eligibility = ""
 		}
-		conditions := []string{merchant.ID, labelKey(draft.Region), strconv.Itoa(*draft.BillingMonths),
+		months := "none"
+		if draft.BillingMonths != nil {
+			months = strconv.Itoa(*draft.BillingMonths)
+		}
+		conditions := []string{campaignKey, labelKey(draft.Region), months,
 			draft.Currency, labelKey(draft.Coupon), eligibility}
 		key = hashText(append(conditions, firstText(product, labelKey(draft.Plan)))...)
 		planKey = hashText(append(conditions, labelKey(draft.Plan))...)
 	}
 	observedAt := candidate.CollectedAt
+	if kind == "email" && !candidate.PublishedAt.IsZero() {
+		observedAt = candidate.PublishedAt
+	}
 	if document.Official && document.URL != candidate.Document.URL {
 		observedAt = now
 	}
@@ -295,7 +309,12 @@ func prepareOffer(merchant Merchant, kind string, source Source, candidate model
 	if document.URL != candidate.Document.URL {
 		name, author = merchant.Name, ""
 	}
+	evidenceURL := canonicalURL(document.URL)
+	if kind == "email" {
+		evidenceURL = document.URL
+	}
 	return model.OfferWithEvidence{
+		CampaignKey: campaignKey, Title: title,
 		Record: model.Offer{
 			Key:          key,
 			PlanKey:      planKey,
@@ -311,7 +330,8 @@ func prepareOffer(merchant Merchant, kind string, source Source, candidate model
 			ChangedAt:    now,
 		},
 		Evidence: model.SourceEvidence{
-			Key:          hashText(kind, canonicalURL(document.URL)),
+			Key:      hashText(kind, evidenceURL, document.View),
+			SourceID: source.ID, View: document.View,
 			Kind:         kind,
 			Name:         name,
 			URL:          document.URL,

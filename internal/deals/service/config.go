@@ -24,17 +24,24 @@ type Settings struct {
 }
 
 type Source struct {
-	ID              string   `json:"id"`
-	Name            string   `json:"name"`
-	Kind            string   `json:"kind"`
-	URL             string   `json:"url"`
-	Merchant        string   `json:"merchant"`
-	Forum           string   `json:"forum"`
-	Categories      []string `json:"categories"`
-	Hosts           []string `json:"hosts"`
-	Interval        string   `json:"interval"`
-	ContentSelector string   `json:"content_selector"`
-	ItemSelector    string   `json:"item_selector"`
+	ID              string            `json:"id"`
+	Name            string            `json:"name"`
+	Kind            string            `json:"kind"`
+	URL             string            `json:"url"`
+	Merchant        string            `json:"merchant"`
+	Forum           string            `json:"forum"`
+	Categories      []string          `json:"categories"`
+	Hosts           []string          `json:"hosts"`
+	Interval        string            `json:"interval"`
+	ContentSelector string            `json:"content_selector"`
+	ItemSelector    string            `json:"item_selector"`
+	IndexURL        string            `json:"index_url"`
+	Workflow        string            `json:"workflow"`
+	Browser         bool              `json:"browser"`
+	Images          []string          `json:"image_hosts"`
+	Senders         []string          `json:"senders"`
+	Views           map[string]string `json:"views"`
+	MaxFetch        int               `json:"max_fetch"`
 }
 
 type Merchant struct {
@@ -106,10 +113,42 @@ func (settings Settings) validate() error {
 	ids := make(map[string]bool, len(settings.Sources))
 	for _, source := range settings.Sources {
 		parsed, valid := publicURL(source.URL)
-		if source.ID == "" || source.Name == "" || ids[source.ID] || !valid {
+		if source.ID == "" || source.Name == "" || ids[source.ID] || (!valid && source.Kind != "email") || source.MaxFetch < 0 || source.MaxFetch > 4 {
 			return fmt.Errorf("invalid or duplicate source %q", source.ID)
 		}
 		ids[source.ID] = true
+		if source.IndexURL != "" {
+			index, ok := publicURL(source.IndexURL)
+			if !ok || source.Kind != "rss" || source.ItemSelector == "" || !slices.Contains(source.allowedHosts(), index.Hostname()) {
+				return fmt.Errorf("invalid announcement index for %s", source.ID)
+			}
+		}
+		if source.Interval != "" {
+			interval, err := time.ParseDuration(source.Interval)
+			if err != nil || interval < time.Minute {
+				return fmt.Errorf("source %q interval must be at least one minute", source.ID)
+			}
+		}
+		for _, host := range source.Images {
+			if !validHost(host) {
+				return fmt.Errorf("invalid image host for %s", source.ID)
+			}
+		}
+		if len(source.Workflow) > 2000 || len(source.Views) > 15 {
+			return fmt.Errorf("workflow too large for %s", source.ID)
+		}
+		if source.Kind == "email" {
+			if _, ok := merchants[source.Merchant]; !ok || len(source.Senders) == 0 {
+				return fmt.Errorf("email source %s needs merchant and senders", source.ID)
+			}
+			for _, sender := range source.Senders {
+				name, domain, ok := strings.Cut(sender, "@")
+				if !ok || name == "" || sender != strings.ToLower(sender) || strings.ContainsAny(name, "* \t\r\n") || !validHost(domain) {
+					return fmt.Errorf("email source %s requires exact lowercase sender addresses", source.ID)
+				}
+			}
+			continue
+		}
 		switch source.Kind {
 		case "rss", "page", "forum", "telegram":
 		default:
@@ -135,12 +174,6 @@ func (settings Settings) validate() error {
 				return fmt.Errorf("invalid host %q for source %q", host, source.ID)
 			}
 		}
-		if source.Interval != "" {
-			interval, err := time.ParseDuration(source.Interval)
-			if err != nil || interval < time.Minute {
-				return fmt.Errorf("source %q interval must be at least one minute", source.ID)
-			}
-		}
 		for _, selector := range []string{source.ContentSelector, source.ItemSelector} {
 			if selector != "" {
 				if _, err := cascadia.Compile(selector); err != nil {
@@ -152,19 +185,22 @@ func (settings Settings) validate() error {
 	return nil
 }
 
-func (source Source) pollInterval() time.Duration {
+func (source Source) pollInterval(update time.Duration) time.Duration {
 	if source.Interval != "" {
 		interval, _ := time.ParseDuration(source.Interval)
 		return interval
 	}
 	if source.Kind == "page" || (source.Kind == "rss" && source.Merchant != "") {
-		return 24 * time.Hour
+		return update
 	}
 	return 5 * time.Minute
 }
 
 func (source Source) allowedHosts() []string {
 	parsed, _ := publicURL(source.URL)
+	if parsed == nil {
+		return source.Hosts
+	}
 	return append([]string{parsed.Hostname()}, source.Hosts...)
 }
 

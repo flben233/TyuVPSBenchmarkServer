@@ -1,0 +1,7 @@
+{
+  "https://dmit.news/": "<a href=\"/2026-winter\">Winter Sale</a>",
+  "https://dmit.news/feed.xml": "<rss><channel><item><guid>winter</guid><title>Winter Sale</title><link>https://dmit.news/2026-winter</link><description>Winter promotion</description></item></channel></rss>",
+  "https://dmit.news/2026-winter": "<main>2026 Winter VPS Sale. <a href=\"https://www.dmit.io/winter\">See campaign terms</a></main>",
+  "https://www.dmit.io/winter": "<main>2026 Winter VPS Sale is open to all customers. <a href=\"https://www.dmit.io/winter/plans\">See special VPS plans and pricing</a></main>",
+  "https://www.dmit.io/winter/plans": "<main>2026 Winter VPS Sale. Tokyo VPS $18 USD / year. 2 GB RAM. <a href=\"https://www.dmit.io/cart.php?a=add&amp;pid=42\">Order now</a></main>"
+}

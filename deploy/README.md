@@ -51,6 +51,8 @@ NextTrace 随 Agent 安装到 `/usr/local/libexec/inspector/nexttrace`，容器�
 
 在开发或生产部署的 `.env` 中给 Deals 配置独立的模型和内部凭据。变量、来源清单和 AFF 规则见 [Deals 部署配置](../docs/deals/spec.md#部署配置)。
 
+首次升级到活动版前备份 SQLite，并同步新的 Compose 文件。先用[单源预览](../docs/deals/spec.md#验收)检查效果，再重建 `backend` 和 `llm` 以应用配置。按需部署 `deals-browser` profile，邮箱凭据只交给 `backend`。Watchtower 不会同步 Compose 文件或构建浏览器服务。
+
 ## 正式切换和发布
 
 1. **首次合并前**，保留生产现有的 Compose 项目名、Watchtower、代理路由、配置和数据挂载。将 `NUXT_PUBLIC_GITHUB_CLIENT_ID` 设置为生产 `config.json` 里的 `clientId`，重建前端容器以应用该变量。检查各服务实际跟踪的 `:latest` 镜像地址；本流程将 Souin 发布到 `ghcr.io/flben233/lolicon-vps/souin`。
