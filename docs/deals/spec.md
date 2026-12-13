@@ -27,7 +27,7 @@ Deals 使用站主配置的私有 OpenAI 兼容 API，通过部署环境注入 `
 
 ## Agent、核验与发布
 
-Go 复用 `internal/common/cron.go` 每分钟检查到期任务。SQLite 持久化候选哈希、上新截止时间、活动、套餐、价格、证据和下次复查时间。每次上新最多取 12 个候选，复查最多取 24 个到期活动。未切换的来源保留 `/screen`、`/extract`、`/review`。Deep Agent 来源通过 `POST /internal/deals/tasks` 持久化接收整批任务，Go 每 3 秒同步增量事件，终态后获取结果、校验条目版本和证据，事务提交成功再确认回收。人工下架优先于尚未返回的复查结果。
+Go 复用 `internal/common/cron.go` 每分钟检查到期任务。SQLite 持久化候选哈希、上新截止时间、活动、套餐、价格、证据和下次复查时间。每次上新最多取 12 个候选，复查最多取 24 个到期活动。所有来源统一通过 `POST /internal/deals/tasks` 持久化接收整批任务，Go 每 3 秒同步增量事件，终态后获取结果、校验条目版本和证据，事务提交成功再确认回收。人工下架优先于尚未返回的复查结果。
 
 提取请求携带本次核验时间和可取得的首帖发布时间。Agent 用首发时间或首帖中明确注明的更新日期解释「今天」「明天」等相对日期，再用核验时间判断活动是否过期。仅有新回复的旧帖不重新提取；缺少日期依据时不补造截止时间。
 
@@ -55,7 +55,7 @@ Agent 负责识别购买链接，并参考商家后台示例为新格式提出�
 
 ## 部署配置
 
-在部署目录的 `.env` 中设置 `DEALS_ENABLED=1`，并为 LLM 容器提供 `DEALS_LLM_BASE_URL`（OpenAI 兼容地址，通常以 `/v1` 结尾）、`DEALS_LLM_API_KEY` 和 `DEALS_LLM_MODEL`。为 Go 和 LLM 配置同一个专用 `DEALS_INTERNAL_TOKEN`；Compose 默认通过 `http://llm:18000` 访问提取入口。重建 `backend` 和 `llm` 容器以应用环境变量。
+在部署目录的 `.env` 中设置 `DEALS_ENABLED=1`，并为 LLM 容器提供 `DEALS_LLM_BASE_URL`（OpenAI 兼容地址，通常以 `/v1` 结尾）、`DEALS_LLM_API_KEY` 和 `DEALS_LLM_MODEL`。为 Go 和 LLM 配置同一个专用 `DEALS_INTERNAL_TOKEN`；Compose 默认通过 `http://llm:18000` 访问异步任务接口。重建 `backend` 和 `llm` 容器以应用环境变量。
 
 新库没有采集来源。管理员在「个人中心 → 优惠管理 → 来源与采集状态」上传[示例清单](sources.example.json)或自定义文件。生产服务仅从 SQLite 恢复配置。`DEALS_ENABLED=0` 时可先导入和停用指定来源，定时任务在开关开启后运行。
 
@@ -73,22 +73,22 @@ Agent 负责识别购买链接，并参考商家后台示例为新格式提出�
 
 `GET /api/admin/deals/sources` 下载当前人工配置，`POST /api/admin/deals/sources` 上传整份 JSON（管理员 Bearer 认证，`multipart/form-data` 的 `file`，最大 1 MiB）。导出不包含独立注册的商家、开关、用量和凭据。顶层必须同时有 `merchants`、`sources` 两个数组。未知字段、重复 ID、域名冲突、无效选择器或不匹配的 AFF 样例会拒绝导入，保留原配置。
 
-导入是**全量替换**。成功后无需重启，旧任务中断，新任务使用新配置。未列出的源停止采集；删除来源或改变其工作流、选择器等采集规则会清除该源的候选、断点和游标。只改名称或间隔不清空候选。保留同 ID 的启停开关、累计用量、活动、证据和价格历史。上传 `{"merchants":[],"sources":[]}` 可清空人工配置。商家注册表独立保留；只在后台新增商家不会自动采集其官网。
+导入是**全量替换**。成功后无需重启，旧任务中断，新任务使用新配置。未列出的源停止采集；删除来源或改变其工作流、选择器等采集规则会清除该源的候选和游标。只改名称或间隔不清空候选。保留同 ID 的启停开关、累计用量、活动、证据和价格历史。上传 `{"merchants":[],"sources":[]}` 可清空人工配置。商家注册表独立保留；只在后台新增商家不会自动采集其官网。
 
 - `merchants`：`id`、`name`、`hosts` 必填，首个域名是注册表中的官网，保持 ID 和该域名稳定。可配置 `aliases`、`forum_accounts` 和经确认的 `affiliate`。
 - `sources`：`id`、`name`、`kind` 必填；非邮件使用公开 HTTPS `url`。`merchant` 引用本清单的商家 ID；`hosts` 为额外允许访问的域名。`forum` 用于跨订阅按主题去重，`categories` 过滤 RSS 分类。
 - `campaign_name`：可选，仅用于明确属于单个活动的商家 `page` 专页。论坛、Telegram 等引用同一官网 URL 作为证据时共用该名称，期次和券码仍独立。承载多个活动的入口请留空。
-- `interval` 控制轮询频率，至少 `1m`；未设置时官网页及商家 RSS 跟随上新周期，其余默认 `5m`。`workflow` 是来源的 Markdown 操作步骤（上限 16,000 字节），按任务生成独立虚拟 `SKILL.md`。`max_fetch` 是跟进页面预算（默认 4，最大 4）。`image_hosts` 可添加图片域名，海报识别需图文模型。`browser` 和 `views` 见下文。
+- `interval` 控制轮询频率，至少 `1m`；未设置时官网页及商家 RSS 跟随上新周期，其余默认 `5m`。`workflow` 是来源的 Markdown 操作步骤（上限 16,000 字节），按任务生成独立虚拟 `SKILL.md`。`max_fetch` 是跟进页面预算（默认 4，最大 4）。`image_hosts` 可添加图片域名，海报识别需图文模型。`browser` 允许 Agent 使用 Playwright MCP。历史清单的 `views` 仅兼容读写，不再触发点击。
 
 | `kind` | `item_selector` | `content_selector` |
 |---|---|---|
-| `page` | 在商品区内逐卡拆分，留空时整区为一个候选 | 商品区，例如 RackNerd 的 `#plans` |
+| `page` | Fetch MCP 读取全部匹配卡片，例如 `article.sn-plan`，由一个任务提取整页 | 无 `item_selector` 时用作 Fetch 选择器 |
 | `forum` | 主题链接 | 首帖正文 |
 | `rss` | 订阅按 XML 条目解析；只有额外配置 `index_url` 才填写索引页公告链接选择器 | 跟进文章或首帖的正文 |
 | `telegram` | 含 `data-post` 的消息容器 | 单条消息内的正文和海报 |
 | `email` | 不使用 CSS，按 `senders` 匹配 | 由 MIME 解析 |
 
-示例含 6 家商家、11 个公开来源。GreenCloud 的选择器只通过离线样本验证，实站曾返回 403。`views`、邮箱发件规则和 AFF 应按实际站点或账号配置。
+示例含 6 家商家、11 个公开来源。GreenCloud 的选择器只通过离线样本验证，实站曾返回 403。邮箱发件规则和 AFF 应按实际站点或账号配置。
 
 ### 可选：收信
 
@@ -100,16 +100,21 @@ Agent 负责识别购买链接，并参考商家后台示例为新格式提出�
 
 首次回看 7 天；按邮箱、目录、UIDVALIDITY 和 UID 断点续收。使用只读模式与 BODY.PEEK，不更改已读状态。信件在本地解析，模型接收筛选后的内容和图片；建议指定仅存放商家营销邮件的目录。发件认证不通过或无法识别的邮件跳过。邮件来源不提供邮箱原文链接。
 
-网关等待非流式响应超时时，可在部署 `.env` 设置 `DEALS_LLM_STREAM=1` 并重建 `llm`。仅改变 Deals 与模型之间的通信方式，需网关支持 OpenAI SSE 和 `stream_options.include_usage`；默认关闭。同步接口仍在收到完整结果并校验后才返回 JSON。
+网关等待非流式响应超时时，可在部署 `.env` 设置 `DEALS_LLM_STREAM=1` 并重建 `llm`。仅改变 Deals 与模型之间的通信方式，需网关支持 OpenAI SSE 和 `stream_options.include_usage`；默认关闭。无论是否开启流式响应，任务提交均异步返回 HTTP 202。
 
-- 如果流式首包很快，但模型长时间推理，可设置 `DEALS_LLM_REASONING_EFFORT=low`。同步接口和 Deep Agent 均使用该参数；留空时不传 `reasoning_effort`，由模型决定。同步流式请求仍有 100 秒总时限。
-- 对不支持图片的模型，可开启 `DEALS_EXTRACT_TEXT_ONLY=1`。仅同步 `/extract` 忽略配图，拒绝引用未发送的图片。带图邮件和带图且正文不足 20 个字符的文档仍需视觉模型，会保留待重试。原图快照仍在，纯文字提取可能遗漏仅在海报中标出的优惠。默认关闭。修改以上配置后重建 `llm`。
+### 模型思考强度
 
-### Deep Agent 灰度配置
+在「个人中心 → 优惠管理 → Agent 任务与执行时间线」选择思考强度并保存。管理员也可向 `POST /api/admin/deals` 发送 `{"action":"reasoning","key":"low"}`。可选 `none`、`minimal`、`low`、`medium`、`high`、`xhigh`，具体取决于模型支持。`none` 是显式关闭，`default` 则跟随 `DEALS_LLM_REASONING_EFFORT`；环境变量也为空时不发送该参数。
+
+后台设置保存在 SQLite，导入来源不会覆盖。新建任务和手动重试读取当前设置，已入队的任务保留入队时的覆盖值。调整后台设置无需重启；修改部署默认值需要重建 `llm`。若长时间等待首个正文，可先尝试 `low`。
+
+纯文本模型可设 `DEALS_EXTRACT_TEXT_ONLY=1`。Agent 不发送图片或浏览器截图，拒绝图片引用。带图邮件、图片为主且正文不足 20 个字符的候选保留待重试。
+
+### Deep Agent 配置
 
 1. 保持 `DEALS_LLM_BASE_URL`、`DEALS_LLM_API_KEY`、`DEALS_LLM_MODEL` 使用同一私有模型。Compose 读取部署目录 `.env`，`DEALS_INTERNAL_TOKEN` 供 Go 和 Python 内网通信。
 2. 在 `.env` 填写 `DEALS_FETCH_MCP_URL`、`DEALS_FETCH_MCP_TOKEN`、`DEALS_PLAYWRIGHT_MCP_URL`、`DEALS_PLAYWRIGHT_MCP_TOKEN`。使用 [ModelScope Fetch](https://www.modelscope.cn/mcp/servers/@modelcontextprotocol/fetch) 和 [Microsoft Playwright MCP](https://github.com/microsoft/playwright-mcp) **实例的连接地址**，不是详情页。默认读取 [独立配置模板](../../deploy/llm/deals-mcp.example.json)。若实例使用 SSE、不同认证头、无需令牌或自部署，复制为 `deploy/llm/deals-mcp.json`，设 `DEALS_MCP_FILE=./llm/deals-mcp.json`，修改 `transport`、`url`、`headers`；无认证时删除对应 `headers`。未填占位符的工具视作未配置。
-3. `DEALS_SHADOW_SOURCES=racknerd-sale,dmit-news` 只记录新流程结果，旧流程发布。通过后把已验收的 ID 移到 `DEALS_AGENT_SOURCES`，此时由 Agent 接管。两个列表默认空，`*` 匹配所有来源，接管优先。清空并重建容器即可回退。两套流程都计入模型用量。
+3. 所有启用的来源均使用 Agent。升级时同时更新 Go 和 Python，保留任务目录及 SQLite。历史对照任务会被取消，不能发布；如需暂停某一来源，使用后台来源开关。
 4. 在部署目录执行 `docker compose -f docker-compose.yml.server -f docker-compose.yml.dev up -d llm backend`。dev 连接线上 MCP，无需额外启动浏览器容器。进入「优惠管理 → Agent 任务与执行时间线 → 检查 MCP」检查认证和工具列表，再用单源预览验收实际页面。
 5. Python 使用单进程、单执行器，`./llm/data` 挂载到 `/app/data`，保存任务、事件、证据与 LangGraph SQLite 断点。不要启动多个 worker 共享该目录。入队上限 64，排队超过 30 分钟不执行；单次 MCP 最多 45 秒，模型请求超时 150 秒。`DEALS_AGENT_TIMEOUT=600` 为整任务秒数，`DEALS_AGENT_TOKENS=120000` 为任务推理前检查的 token 上限。正在执行的调用可能超出阈值。后台区分 10 秒心跳、45 秒失联和 120 秒无进展，支持取消及仅重试未通过的条目。
 
@@ -117,27 +122,23 @@ Agent 在 `page` 源直接读取整个入口，可按需用 `item_selector` 提�
 
 管理接口 `GET /api/admin/deals/tasks` 返回最近 100 条任务；`GET /api/admin/deals/mcp-health` 探测 MCP；`POST /api/admin/deals` 可用 `{"action":"cancel","key":"任务 ID"}` 或 `retry`。只向管理员提供脱敏时间线，不返回原始模型输入和断点。
 
-### 旧流程可选浏览器
-
-设置 `DEALS_BROWSER_URL=http://deals-browser:8080`，并让浏览器和 LLM 共用同一个 `DEALS_INTERNAL_TOKEN`。执行 `docker compose -f docker-compose.yml.server --profile deals-browser up -d deals-browser backend`，测试站同时传入开发覆盖文件。浏览器使用独立发布的 `deals-browser` 镜像，带 Watchtower 标签；离线环境可用仓库内 Dockerfile 自行构建，或通过 `DEALS_BROWSER_IMAGE` 固定版本。来源 `browser: true` 开放默认渲染；`views` 可映射其他视图名到站点的只读切换选择器，如 `{"annual":"button[data-cycle=annual]"}`。
-
 匿名验券首版支持有 `pid` 的 WHMCS `cart.php` 直链和可直接提交的优惠码表单。仅用临时会话，遇到登录、配置向导或不支持的表单保留未核验。未启动浏览器时仍可使用普通 Fetch。
 
 补充商家 AFF 时，可用真实的商品直链和对应推广链接请求内网 `POST /internal/deals/affiliate-rule`（字段 `example_product`、`example_result`，用 `DEALS_INTERNAL_TOKEN` 作 Bearer 认证）。核对草稿确实直达同一套餐后，将返回的 `rule` 填入对应商家的 `affiliate`。Go 启用清单时会校验转换后的链接能复现确认样例。
 
 ## 验收
 
-单源预览使用内存 SQLite，默认只采集。`-extract` 使用环境变量 `DEALS_LLM_URL` 和 `DEALS_INTERNAL_TOKEN` 调用内网服务。`-fixtures` 将网页访问限定在给出的 URL→正文样本中，禁用浏览器；模型调用仍需内网服务。
+单源预览使用内存 SQLite，默认只采集，官网页仅登记入口。`-fixtures` 可为 RSS、论坛、Telegram 指定 URL→正文样本，采集器不访问真实网络。官网发现需要 `-agent`。
 
 ```sh
 go run ./cmd/deals-preview -config docs/deals/sources.example.json -source racknerd-sale
 go run ./cmd/deals-preview -config docs/deals/sources.example.json -source racknerd-sale -agent
-go run ./cmd/deals-preview -config docs/deals/sources.example.json -source greencloud-sale -fixtures docs/deals/fixtures/sources.json
-go run ./cmd/deals-preview -config docs/deals/sources.example.json -source dmit-news -fixtures docs/deals/fixtures/dmit-news.json -extract
+go run ./cmd/deals-preview -config docs/deals/sources.example.json -source let-offers -fixtures docs/deals/fixtures/sources.json
+go run ./cmd/deals-preview -config docs/deals/sources.example.json -source dmit-news -fixtures docs/deals/fixtures/dmit-news.json
 go test ./test -run '^TestDeals'
 ```
 
-`-agent` 通过 `DEALS_LLM_URL` 和 `DEALS_INTERNAL_TOKEN` 提交异步任务，等待结果并打印时间线，不和 `-fixtures` 混用。`fixtures/dmit-news.json` 模拟 RSS、静态索引和两次下钻；`fixtures/sources.json` 包含其余十个来源的合成小样本。它们用于复现选择器、条目归并和模型行为，不代表当前在售价格。`index_url` 配合 `item_selector` 可补充 RSS 未覆盖的公告，按目标 URL 去重。`-extract` 每次预览最多处理首批 12 条，`pending` 表示剩余或需重试的候选。
+`-agent` 通过 `DEALS_LLM_URL` 和 `DEALS_INTERNAL_TOKEN` 提交异步任务，等待结果并打印时间线，不和 `-fixtures` 混用。`fixtures/dmit-news.json` 模拟 RSS、静态索引和两次下钻；`fixtures/sources.json` 包含其余十个来源的合成小样本。它们用于复现选择器、条目归并和模型行为，不代表当前在售价格。`index_url` 配合 `item_selector` 可补充 RSS 未覆盖的公告，按目标 URL 去重。`-agent` 每次预览最多处理首批 12 条，`pending` 表示剩余或需重试的候选。
 
 Python 测试按 `llm/tests/webssh/` 和 `llm/tests/deals/` 分组，在 `llm/` 下运行 `python -m pytest`。
 

@@ -4,25 +4,25 @@ import "time"
 
 // AgentTask 保存一次批处理的投递、执行和落库状态。原始输入仅供重投，禁止返回给后台。
 type AgentTask struct {
-	ID        string       `gorm:"primaryKey"` // 与 Python 共用的请求 ID
-	Source    string       // 来源 ID
-	Version   string       // 工作流和域名授权版本
-	Kind      string       // discover、extract 或 review
-	Merchant  string       // 商家 ID，社区来源可为空
-	Shadow    bool         // 对照任务只记录结果
-	Parent    string       // 人工重试关联的原任务
-	State     string       // Python 执行状态或投递状态
-	CreatedAt time.Time    // 排队时间
-	Started   *time.Time   // 开始执行时间
-	Heartbeat *time.Time   // 最近一次执行器心跳
-	Progress  *time.Time   // 最近实际进展
-	Finished  *time.Time   // 本地完成对账时间
-	Error     string       // 可公开的错误分类
-	Usage     AgentUsage   `gorm:"embedded"`                  // 已入账的累计用量
-	Events    []AgentEvent `gorm:"serializer:json;type:text"` // 有序脱敏事件
-	Items     []TaskItem   `gorm:"serializer:json;type:text"` // 逐项处理结果
-	Payload   []byte       `json:"-"`                         // 持久化待提交任务
-	Ack       bool         `json:"-"`                         // 远端是否已经确认回收
+	ID           string       `gorm:"primaryKey"` // 与 Python 共用的请求 ID
+	Source       string       // 来源 ID
+	Version      string       // 工作流和域名授权版本
+	Kind         string       // discover、extract 或 review
+	Merchant     string       // 商家 ID，社区来源可为空
+	LegacyShadow bool         `gorm:"column:shadow;->" json:"-"` // 拒绝升级前尚未结束的对照任务
+	Parent       string       // 人工重试关联的原任务
+	State        string       // Python 执行状态或投递状态
+	CreatedAt    time.Time    // 排队时间
+	Started      *time.Time   // 开始执行时间
+	Heartbeat    *time.Time   // 最近一次执行器心跳
+	Progress     *time.Time   // 最近实际进展
+	Finished     *time.Time   // 本地完成对账时间
+	Error        string       // 可公开的错误分类
+	Usage        AgentUsage   `gorm:"embedded"`                  // 已入账的累计用量
+	Events       []AgentEvent `gorm:"serializer:json;type:text"` // 有序脱敏事件
+	Items        []TaskItem   `gorm:"serializer:json;type:text"` // 逐项处理结果
+	Payload      []byte       `json:"-"`                         // 持久化待提交任务
+	Ack          bool         `json:"-"`                         // 远端是否已经确认回收
 }
 
 // AgentUsage Python 统计的模型和 MCP 实际使用量。
@@ -61,7 +61,6 @@ type TaskItem struct {
 type TaskClaim struct {
 	Key    string `gorm:"primaryKey"` // 候选键或活动 ID
 	TaskID string `gorm:"index"`      // 所属任务
-	Shadow bool   // 对照任务不影响旧链路
 }
 
 // TableName

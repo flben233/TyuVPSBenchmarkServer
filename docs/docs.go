@@ -63,7 +63,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "活动使用 id，商家和来源使用 key。collect 和 check 由调度器异步执行。cancel 和 retry 使用任务 ID 作为 key。",
+                "description": "活动使用 id，商家和来源使用 key。collect 和 check 由调度器异步执行。cancel 和 retry 使用任务 ID 作为 key。reasoning 的 key 为 default、none、minimal、low、medium、high 或 xhigh。",
                 "consumes": [
                     "application/json"
                 ],
@@ -2910,10 +2910,6 @@ const docTemplate = `{
                     "description": "最近实际进展",
                     "type": "string"
                 },
-                "shadow": {
-                    "description": "对照任务只记录结果",
-                    "type": "boolean"
-                },
                 "source": {
                     "description": "来源 ID",
                     "type": "string"
@@ -3765,11 +3761,6 @@ const docTemplate = `{
                     "type": "integer",
                     "format": "int64"
                 },
-                "screenCalls": {
-                    "description": "批量初筛次数",
-                    "type": "integer",
-                    "format": "int64"
-                },
                 "sourceID": {
                     "description": "所属采集源 ID",
                     "type": "string"
@@ -4120,7 +4111,8 @@ const docTemplate = `{
                         "source",
                         "collect",
                         "cancel",
-                        "retry"
+                        "retry",
+                        "reasoning"
                     ]
                 },
                 "conditions": {
@@ -4147,7 +4139,7 @@ const docTemplate = `{
                     "type": "integer"
                 },
                 "key": {
-                    "description": "商家或来源 ID",
+                    "description": "商家、来源、任务 ID，或 reasoning 操作的思考强度",
                     "type": "string",
                     "maxLength": 160
                 },
@@ -4320,6 +4312,10 @@ const docTemplate = `{
                             }
                         }
                     }
+                },
+                "reasoning_effort": {
+                    "description": "Agent 思考强度，default 表示跟随部署设置",
+                    "type": "string"
                 },
                 "sources": {
                     "description": "关联来源列表",

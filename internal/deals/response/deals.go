@@ -44,11 +44,12 @@ type SourceStatus struct {
 
 // AdminOverview 管理界面需要的活动、商家、来源及审计数据。
 type AdminOverview struct {
-	Enabled   bool                `json:"enabled"`   // 自动任务总开关
-	Campaigns []model.Campaign    `json:"campaigns"` // 活动记录
-	Details   []Deal              `json:"details"`   // 按活动顺序排列的展示详情
-	Merchants []model.Vendor      `json:"merchants"` // 商家列表
-	Sources   []SourceStatus      `json:"sources"`   // 关联来源列表
-	Audit     []model.Audit       `json:"audit"`     // 近期管理操作
-	Paths     map[uint][][]string `json:"paths"`     // 按活动 ID 归组的证据访问路径
+	ReasoningEffort string              `json:"reasoning_effort"` // Agent 思考强度，default 表示跟随部署设置
+	Enabled         bool                `json:"enabled"`          // 自动任务总开关
+	Campaigns       []model.Campaign    `json:"campaigns"`        // 活动记录
+	Details         []Deal              `json:"details"`          // 按活动顺序排列的展示详情
+	Merchants       []model.Vendor      `json:"merchants"`        // 商家列表
+	Sources         []SourceStatus      `json:"sources"`          // 关联来源列表
+	Audit           []model.Audit       `json:"audit"`            // 近期管理操作
+	Paths           map[uint][][]string `json:"paths"`            // 按活动 ID 归组的证据访问路径
 }

@@ -59,7 +59,8 @@ func AdminOverview(ctx context.Context) (*response.AdminOverview, error) {
 		}
 	}
 	return &response.AdminOverview{
-		Enabled: p.enabled, Campaigns: data.Campaigns, Details: details, Merchants: data.Merchants,
+		ReasoningEffort: firstText(p.reasoningEffort, "default"),
+		Enabled:         p.enabled, Campaigns: data.Campaigns, Details: details, Merchants: data.Merchants,
 		Sources: sources, Audit: data.Audit, Paths: paths,
 	}, err
 }
@@ -79,6 +80,18 @@ func Manage(ctx context.Context, actor int64, r request.Manage) error {
 	p := scheduled
 	if p == nil {
 		return ErrStoreUnavailable
+	}
+	if r.Action == "reasoning" {
+		p.configMu.Lock()
+		defer p.configMu.Unlock()
+		if err := p.store.Manage(ctx, actor, r); err != nil {
+			return err
+		}
+		p.reasoningEffort = r.Key
+		if r.Key == "default" {
+			p.reasoningEffort = ""
+		}
+		return nil
 	}
 	p.configMu.RLock()
 	defer p.configMu.RUnlock()
@@ -111,7 +124,7 @@ func Manage(ctx context.Context, actor int64, r request.Manage) error {
 				if err != nil {
 					return err
 				}
-				if c.Hash != item.Version || !t.Shadow && c.ProcessedHash == c.Hash {
+				if c.Hash != item.Version || c.ProcessedHash == c.Hash {
 					continue
 				}
 			}
@@ -124,7 +137,7 @@ func Manage(ctx context.Context, actor int64, r request.Manage) error {
 		batch.AsOf = time.Now().UTC()
 		return p.enqueue(ctx, batch, t.Merchant, t.ID, actor)
 	case "source", "collect":
-		if _, ok := p.sourceByID[r.Key]; !ok {
+		if _, ok := p.sourceByID[r.Key]; !ok || r.Key == manualReview {
 			return errors.New("unknown source")
 		}
 	case "register":
@@ -171,7 +184,7 @@ func MCPHealth(ctx context.Context) (map[string]string, error) {
 		return nil, ErrStoreUnavailable
 	}
 	var status map[string]string
-	_, err := scheduled.extractor.taskRequest(ctx, "GET", "/mcp-health", nil, &status)
+	_, err := scheduled.tasks.taskRequest(ctx, "GET", "/mcp-health", nil, &status)
 	return status, err
 }
 

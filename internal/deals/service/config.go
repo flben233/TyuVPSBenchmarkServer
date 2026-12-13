@@ -40,7 +40,7 @@ type Source struct {
 	Browser         bool              `json:"browser"`                 // 是否允许浏览器渲染
 	Images          []string          `json:"image_hosts"`             // 允许加载图片的附加域名
 	Senders         []string          `json:"senders"`                 // 邮件来源的精确发件地址
-	Views           map[string]string `json:"views"`                   // 只读视图名到页面选择器的映射
+	Views           map[string]string `json:"views"`                   // 仅兼容已保存的来源清单，不向 MCP 提供点击选择器
 	MaxFetch        int               `json:"max_fetch"`               // 跟进链接的数量上限
 }
 

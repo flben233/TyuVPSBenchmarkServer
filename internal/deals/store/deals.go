@@ -51,7 +51,7 @@ Publish
 func (s *Store) Publish(ctx context.Context, candidate model.Candidate, items []model.OfferWithEvidence) error {
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		disabled := tx.Model(&model.SourceProgress{}).Select("source_id").Where("disabled")
-		claim := tx.Model(&model.Candidate{}).Where("key = ? AND hash = ? AND processed_hash <> ? AND source_id NOT IN (?)", candidate.Key, candidate.Hash, candidate.Hash, disabled).Updates(map[string]any{"processed_hash": candidate.Hash, "resume": nil})
+		claim := tx.Model(&model.Candidate{}).Where("key = ? AND hash = ? AND processed_hash <> ? AND source_id NOT IN (?)", candidate.Key, candidate.Hash, candidate.Hash, disabled).Update("processed_hash", candidate.Hash)
 		if claim.Error != nil || claim.RowsAffected == 0 {
 			return claim.Error
 		}

@@ -22,7 +22,7 @@ Enqueue
 func (s *Store) Enqueue(ctx context.Context, task model.AgentTask, actor int64) error {
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		for _, item := range task.Items {
-			res := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&model.TaskClaim{Key: item.ID, TaskID: task.ID, Shadow: task.Shadow})
+			res := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&model.TaskClaim{Key: item.ID, TaskID: task.ID})
 			if res.Error != nil {
 				return res.Error
 			}
@@ -138,7 +138,7 @@ func (s *Store) SyncTask(ctx context.Context, old model.AgentTask, next *model.A
 				return err
 			}
 			// 官网入口仅由 Agent 访问，生成发现候选本身不算成功。
-			if !next.Shadow && next.Kind == "discover" && next.State != "cancelled" {
+			if next.Kind == "discover" && next.State != "cancelled" {
 				updates := map[string]any{"failures": gorm.Expr("failures + 1"), "problem": "Agent 官网核验未完成"}
 				if next.State == "succeeded" {
 					updates = map[string]any{"last_success": next.Finished, "failures": 0, "problem": ""}

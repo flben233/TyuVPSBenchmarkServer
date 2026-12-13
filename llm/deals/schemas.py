@@ -1,4 +1,3 @@
-from datetime import datetime, timezone
 from typing import Annotated, Literal
 
 from pydantic import AwareDatetime, BaseModel, Field
@@ -22,15 +21,6 @@ class Document(BaseModel):
     links: list[URL] = Field(default_factory=list, max_length=100)
     official: bool = False
     published_at: AwareDatetime | None = None
-
-
-class ExtractionRequest(BaseModel):
-    as_of: AwareDatetime = Field(default_factory=lambda: datetime.now(timezone.utc))
-    documents: list[Document] = Field(min_length=1, max_length=5)
-    workflow: str = Field(default="", max_length=16000)
-    views: list[ShortText] = Field(default_factory=list, max_length=16)
-    verification_links: list[URL] = Field(default_factory=list, max_length=100)
-    merchant_hint: ShortText = ""
 
 
 class Offer(BaseModel):
@@ -62,31 +52,6 @@ class Offer(BaseModel):
         description="One exact substring of the evidence. Copy just the price line or coupon sentence. "
                     "Never splice excerpts with ... or translate.",
     )
-
-
-class Extraction(BaseModel):
-    offers: list[Offer] = Field(max_length=24)
-    verify_links: list[URL] = Field(default_factory=list, max_length=2)
-    render: ShortText = ""
-
-
-class ScreenRequest(BaseModel):
-    as_of: AwareDatetime
-    items: dict[str, str] = Field(max_length=12)
-
-
-class Screen(BaseModel):
-    decisions: dict[str, Literal["keep", "skip"]]
-
-
-class ReviewRequest(BaseModel):
-    as_of: AwareDatetime
-    id: int
-    campaign: ShortText
-    merchant: ShortText
-    first_seen: AwareDatetime
-    options: list[dict]
-    documents: list[Document] = Field(min_length=1, max_length=5)
 
 
 class OptionReview(BaseModel):
@@ -138,6 +103,7 @@ class WorkItem(BaseModel):
 
 class Batch(BaseModel):
     task_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    reasoning_effort: Literal["", "none", "minimal", "low", "medium", "high", "xhigh"] = ""
     type: Literal["extract", "discover", "review"]
     as_of: AwareDatetime
     source: ShortText

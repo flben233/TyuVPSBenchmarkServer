@@ -62,13 +62,13 @@ taskRequest
 @Return code int HTTP 状态码
 @Return err error 传输或解码错误
 */
-func (e extractor) taskRequest(ctx context.Context, method, path string, body []byte, out any) (int, error) {
+func (e taskClient) taskRequest(ctx context.Context, method, path string, body []byte, out any) (int, error) {
 	if e.token == "" {
 		return 0, errModelUnavailable
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, method, e.endpoint+"tasks"+path, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, method, e.endpoint+path, bytes.NewReader(body))
 	if err != nil {
 		return 0, errModelUnavailable
 	}
@@ -202,8 +202,8 @@ taskAllowed
 */
 func (p *Pipeline) taskAllowed(ctx context.Context, db *store.Store, t model.AgentTask) bool {
 	s := p.sourceByID[t.Source]
-	mode := agentMode(t.Source)
-	if s.ID == "" || mode == "" || t.Shadow != (mode == "shadow") || p.taskVersion(s) != t.Version {
+	// 升级前未完成的对照任务只能取消，绝不能取得发布权。
+	if t.LegacyShadow || s.ID == "" || p.taskVersion(s) != t.Version {
 		return false
 	}
 	state, err := db.GetSourceProgress(ctx, s.ID)
@@ -220,7 +220,7 @@ syncOne
 */
 func (p *Pipeline) syncOne(ctx context.Context, old model.AgentTask) error {
 	path := "/" + old.ID
-	e := p.extractor
+	e := p.tasks
 	if old.Finished != nil {
 		code, err := e.taskRequest(ctx, "POST", path+"/ack", nil, nil)
 		if err != nil && code != 404 {

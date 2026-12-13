@@ -76,7 +76,7 @@ func (s *Store) Due(ctx context.Context, now time.Time) ([]model.Campaign, error
 	var rows []model.Campaign
 	disabled := db.Model(&model.Vendor{}).Select("id").Where("disabled")
 	err = db.Where("state IN ? AND next_check <= ? AND merchant_id NOT IN (?)", []string{model.Active, model.Hidden, model.Stock}, now, disabled).
-		Where("id NOT IN (?)", db.Model(&model.TaskClaim{}).Select("key").Where("shadow = false")).
+		Where("id NOT IN (?)", db.Model(&model.TaskClaim{}).Select("key")).
 		Order("next_check,id").Limit(24).Find(&rows).Error
 	return rows, err
 }

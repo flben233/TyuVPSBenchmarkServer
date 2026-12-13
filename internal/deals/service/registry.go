@@ -19,13 +19,14 @@ loadRegistry
 */
 func (p *Pipeline) loadRegistry(initial Settings) error {
 	ctx := context.Background()
-	content, err := p.store.Registry(ctx)
+	row, err := p.store.Registry(ctx)
 	if err != nil {
 		return err
 	}
 	settings := Settings{Sources: []Source{}, Merchants: []Merchant{}}
-	if content != "" {
-		settings, err = ParseSettings([]byte(content))
+	p.reasoningEffort = row.ReasoningEffort
+	if row.Content != "" {
+		settings, err = ParseSettings([]byte(row.Content))
 		if err != nil {
 			return err
 		}
@@ -44,6 +45,9 @@ func (p *Pipeline) loadRegistry(initial Settings) error {
 	return p.replaceSettings(ctx, 0, initial)
 }
 
+// 带空格的内部标识不会与导入的来源 ID 冲突。人工录入的活动仅访问已登记商家的公开链接。
+const manualReview = "manual review"
+
 /*
 indexSettings
 @Description 构建只读查找表。运行时仅在持有配置写锁且数据库提交成功后调用。
@@ -54,6 +58,7 @@ indexSettings
 func (p *Pipeline) indexSettings(settings Settings) {
 	p.settings = settings
 	p.sourceByID = make(map[string]Source, len(settings.Sources))
+	p.sourceByID[manualReview] = Source{ID: manualReview, Kind: "manual"}
 	p.campaignNames = make(map[string]string)
 	p.merchantByID = make(map[string]Merchant, len(settings.Merchants))
 	p.merchantHost = make(map[string]Merchant)
@@ -142,22 +147,16 @@ func (p *Pipeline) replaceSettings(ctx context.Context, actor int64, settings Se
 			update.Owners[host] = m.ID
 		}
 	}
-	for host, merchant := range p.merchantHost {
-		if update.Owners[host] != merchant.ID {
-			update.ResetCheckpoints = true
-			break
-		}
-	}
 	next := make(map[string]Source, len(settings.Sources))
 	for _, s := range settings.Sources {
 		next[s.ID] = s
 	}
-	for id, old := range p.sourceByID {
+	for _, old := range p.settings.Sources {
 		// 名称和频率变化不影响候选内容，也不应触发邮箱重新收信。
-		s := next[id]
+		s := next[old.ID]
 		old.Interval, old.Name = s.Interval, s.Name
 		if !reflect.DeepEqual(old, s) {
-			update.Reset = append(update.Reset, id)
+			update.Reset = append(update.Reset, old.ID)
 		}
 	}
 	if err = p.store.ReplaceRegistry(ctx, actor, update); err != nil {

@@ -11,22 +11,8 @@ import (
 	"VPSBenchmarkBackend/internal/deals/model"
 	"VPSBenchmarkBackend/internal/deals/request"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
-
-/*
-Vendor
-@Description 按注册 ID 查询单个商家。
-@Create ShirakawaTyu 2026-12-12 15:44:19
-@Param ctx context.Context 请求上下文和取消信号
-@Param id string 待查询的标识
-@Return vendor model.Vendor 商家记录，未登记时为零值
-@Return err error 失败原因，成功为 nil
-*/
-func (s *Store) Vendor(ctx context.Context, id string) (model.Vendor, error) {
-	var v model.Vendor
-	err := s.db.WithContext(ctx).Where("id = ?", id).Limit(1).Find(&v).Error
-	return v, err
-}
 
 // Overview 组装管理页面之前的持久化数据。
 type Overview struct {
@@ -103,6 +89,17 @@ func (s *Store) Manage(ctx context.Context, actor int64, r request.Manage) error
 		target := r.Key
 		var result *gorm.DB
 		switch r.Action {
+		case "reasoning":
+			effort := r.Key
+			switch effort {
+			case "default":
+				effort = ""
+			case "none", "minimal", "low", "medium", "high", "xhigh":
+			default:
+				return errors.New("invalid reasoning effort")
+			}
+			upsert := clause.OnConflict{Columns: []clause.Column{{Name: "id"}}, DoUpdates: clause.AssignmentColumns([]string{"reasoning_effort", "updated_at"})}
+			result = tx.Clauses(upsert).Create(&model.SourceRegistry{ID: 1, ReasoningEffort: effort})
 		case "source", "collect":
 			state := model.SourceProgress{SourceID: r.Key}
 			if err := tx.Where("source_id = ?", r.Key).FirstOrCreate(&state).Error; err != nil {

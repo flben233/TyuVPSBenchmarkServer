@@ -3,6 +3,7 @@ from dataclasses import dataclass, field
 from urllib.parse import urlparse
 
 from fastapi import HTTPException
+from langchain_openai import ChatOpenAI
 
 
 @dataclass(frozen=True)
@@ -12,6 +13,12 @@ class ModelSettings:
     api_key: str = field(repr=False)
     stream: bool = False
     reasoning_effort: str = ""
+
+    def chat_model(self, effort: str = "") -> ChatOpenAI:
+        """Use the queued override, then the deployment setting, then the provider default."""
+        return ChatOpenAI(base_url=self.base_url, api_key=self.api_key, model=self.model,
+                          reasoning_effort=effort or self.reasoning_effort or None,
+                          timeout=150, max_retries=0, streaming=self.stream, stream_usage=True)
 
     @classmethod
     def from_env(cls) -> "ModelSettings":

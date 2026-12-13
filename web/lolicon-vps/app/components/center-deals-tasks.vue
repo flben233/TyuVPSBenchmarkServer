@@ -26,7 +26,7 @@ const clock = ref(Date.now());
 const states = {
   pending: "等待投递", queued: "排队中", running: "执行中", cancelling: "取消中",
   succeeded: "已完成", partial: "部分完成", failed: "失败", timed_out: "超时", cancelled: "已取消",
-  applied: "已提交", skipped: "已跳过", validated: "对照通过", stale: "版本已失效", retry: "待重试",
+  applied: "已提交", skipped: "已跳过", validated: "仅校验", stale: "版本已失效", retry: "待重试",
 };
 const steps = {
   started: "开始执行", resumed: "从断点恢复", connecting: "连接 MCP", read_file: "读取工作流或上下文",
@@ -85,7 +85,7 @@ onBeforeUnmount(() => { disposed = true; clearTimeout(timer); });
     <el-table-column label="来源 / 类型" min-width="175">
       <template #default="{row}">
         {{ row.Source }} · {{ row.Kind }}
-        <div>{{ row.Shadow ? '对照' : '正式' }} · {{ row.Items.length }} 项 · {{ row.Parent ? '重试' : '调度' }}</div>
+        <div>{{ row.Items.length }} 项 · {{ row.Parent ? '重试' : '调度' }}</div>
       </template>
     </el-table-column>
     <el-table-column label="状态 / 最近步骤" min-width="165">

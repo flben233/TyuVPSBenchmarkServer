@@ -134,7 +134,7 @@ func (p *Pipeline) applyBatch(ctx context.Context, db *store.Store, task *model.
 			if err != nil {
 				return err
 			}
-			if c.ID == 0 || c.MerchantID != task.Merchant || !task.Shadow && (c.Terminal() || strconv.Itoa(int(c.Revision)) != item.Version) {
+			if c.ID == 0 || c.MerchantID != task.Merchant || c.Terminal() || strconv.Itoa(int(c.Revision)) != item.Version {
 				info.Status = "stale"
 				continue
 			}
@@ -156,16 +156,13 @@ func (p *Pipeline) applyBatch(ctx context.Context, db *store.Store, task *model.
 				info.Summary = r.Verdict
 				if r.Verdict != "unknown" {
 					recordEvidence(r.URL)
-					info.Status = "validated"
-					if !task.Shadow {
-						if err = db.Reviewed(ctx, c, r, now); err != nil {
-							return err
-						}
-						info.Status = "applied"
+					if err = db.Reviewed(ctx, c, r, now); err != nil {
+						return err
 					}
+					info.Status = "applied"
 				}
 			}
-			if info.Status == "retry" && !task.Shadow {
+			if info.Status == "retry" {
 				if err = db.DelayReview(ctx, c, now.Add(15*time.Minute)); err != nil {
 					return err
 				}
@@ -175,7 +172,7 @@ func (p *Pipeline) applyBatch(ctx context.Context, db *store.Store, task *model.
 			if err != nil {
 				return err
 			}
-			if c.Hash != item.Version || c.SourceID != batch.Source || !task.Shadow && c.ProcessedHash == c.Hash {
+			if c.Hash != item.Version || c.SourceID != batch.Source || c.ProcessedHash == c.Hash {
 				info.Status = "stale"
 				continue
 			}
@@ -189,26 +186,19 @@ func (p *Pipeline) applyBatch(ctx context.Context, db *store.Store, task *model.
 				offers = p.batchOffers(p.sourceByID[batch.Source], c, docs, d.Offers, batch.AsOf)
 				info.Count = len(offers)
 				if info.Count > 0 {
-					info.Status = "validated"
+					info.Status = "applied"
 					info.Summary = offers[0].Title
 					for _, offer := range offers {
 						recordEvidence(offer.Evidence.URL)
 					}
 				}
 			}
-			if !task.Shadow {
-				if info.Status == "retry" {
-					if err = db.ScheduleRetry(ctx, c, now.Add(15*time.Minute)); err != nil {
-						return err
-					}
-				} else {
-					if err = db.Publish(ctx, c, offers); err != nil {
-						return err
-					}
-					if info.Count > 0 {
-						info.Status = "applied"
-					}
+			if info.Status == "retry" {
+				if err = db.ScheduleRetry(ctx, c, now.Add(15*time.Minute)); err != nil {
+					return err
 				}
+			} else if err = db.Publish(ctx, c, offers); err != nil {
+				return err
 			}
 		}
 		if info.Status == "retry" {
@@ -248,11 +238,10 @@ func (p *Pipeline) batchOffers(s Source, c model.Candidate, docs []model.Documen
 			if d.URL != draft.EvidenceURL {
 				continue
 			}
-			items := p.acceptOffers(s, c, []model.Document{d}, []extractedOffer{draft}, at, p.merchantHost)
-			if len(items) == 0 {
+			o := p.acceptOffer(s, c, d, draft, at)
+			if o == nil {
 				continue
 			}
-			o := items[0]
 			parent := d.Parent
 			for j := i - 1; j >= 0 && parent != ""; j-- {
 				if docs[j].URL == parent {
@@ -269,7 +258,7 @@ func (p *Pipeline) batchOffers(s Source, c model.Candidate, docs []model.Documen
 					Name: s.Name, URL: c.Document.URL, Author: c.Author, SeenAt: c.CollectedAt, DocumentHash: hashDocument(c.Document, ""),
 				})
 			}
-			offers = append(offers, o)
+			offers = append(offers, *o)
 			break
 		}
 	}

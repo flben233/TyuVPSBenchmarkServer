@@ -11,7 +11,7 @@ GitHub Actions 只把镜像发到 GHCR。服务器上的 Watchtower 每 60 秒�
 
 ## GitHub 配置
 
-- 镜像发布优先使用仓库已有的 `GHCR_TOKEN`（有对应包的写权限）。若移除该 Secret，流水线会改用 `GITHUB_TOKEN`，此时需要在现有 GHCR 包（包括新增的 `deals-browser` 包）的 **Manage Actions access** 中授予本仓库写权限。正式 `production` Environment 可限制为 `master`；如之前配置了 **Required reviewers**，移除该规则才能在合并后自动发布。不需要服务器 SSH Secrets 或 `DEPLOY_*` 变量。
+- 镜像发布优先使用仓库已有的 `GHCR_TOKEN`（有对应包的写权限）。若移除该 Secret，流水线会改用 `GITHUB_TOKEN`，此时需要在现有 GHCR 包的 **Manage Actions access** 中授予本仓库写权限。正式 `production` Environment 可限制为 `master`；如之前配置了 **Required reviewers**，移除该规则才能在合并后自动发布。不需要服务器 SSH Secrets 或 `DEPLOY_*` 变量。
 - 若镜像为私有，在服务器上用负责运行 Compose 的账号登录 GHCR，使用仅有拉取权限的凭据，再将该账号的 Docker 配置挂载给 Watchtower（例如 `~/.docker/config.json:/config.json:ro`）。公开镜像可直接拉取。应用容器镜像为 `linux/amd64`，正式 Agent 二进制仍提供原有多架构资产。
 
 ## 测试服务器
@@ -49,7 +49,7 @@ NextTrace 随 Agent 安装到 `/usr/local/libexec/inspector/nexttrace`，容器�
 
 ## VPS 优惠
 
-使用 Deep Agent 时先按[灰度配置](../docs/deals/spec.md#deep-agent-灰度配置)填写线上 Fetch 和 Playwright MCP 连接及来源 ID。部署时同步 `llm/deals-mcp.example.json`，保留 `llm/data` 持久目录。下文 `deals-browser` 仅供旧链路使用。
+所有来源统一使用异步 Deep Agent。按[Agent 配置](../docs/deals/spec.md#deep-agent-配置)填写线上 Fetch 和 Playwright MCP 连接。部署时同步 `llm/deals-mcp.example.json`，保留 `llm/data` 持久目录。升级时同时重建 `backend` 和 `llm`，移除旧浏览器容器及其覆盖配置。
 
 开发环境可从 [dev.env.example](dev.env.example) 复制配置；已有 `.env` 只需追加其中的「VPS 优惠」部分。填写 `DEALS_INTERNAL_TOKEN`、`DEALS_LLM_BASE_URL`、`DEALS_LLM_API_KEY` 和 `DEALS_LLM_MODEL`，再设 `DEALS_ENABLED=1`。新库没有采集来源。管理员在「个人中心 → 优惠管理 → 来源与采集状态」上传[示例清单](../docs/deals/sources.example.json)或自定义清单，SQLite 保存后立即生效。邮件、浏览器和通知均可选，详见 [Deals 部署配置](../docs/deals/spec.md#部署配置)。
 
@@ -59,13 +59,7 @@ NextTrace 随 Agent 安装到 `/usr/local/libexec/inspector/nexttrace`，容器�
 docker compose -f docker-compose.yml.server -f docker-compose.yml.dev up -d backend llm
 ```
 
-动态页面和匿名验券由可选的 `deals-browser` 镜像提供，不需要复制源码。设置 `DEALS_BROWSER_URL=http://deals-browser:8080` 后改用下列命令；容器带 Watchtower 标签，后续随镜像更新：
-
-```sh
-docker compose -f docker-compose.yml.server -f docker-compose.yml.dev --profile deals-browser up -d deals-browser backend llm
-```
-
-需要固定浏览器版本时，把对应的 `DEALS_BROWSER_IMAGE` 与其它 `*_IMAGE` 一起通过 `--env-file` 传入。
+`DEALS_LLM_REASONING_EFFORT` 设置思考强度默认值，留空使用模型默认。管理员可在「优惠管理 → Agent 任务与执行时间线」为新任务设置覆盖值，也可恢复跟随部署配置。
 
 ## 正式切换和发布
 
@@ -75,4 +69,4 @@ docker compose -f docker-compose.yml.server -f docker-compose.yml.dev --profile 
 
 ## 恢复和回滚
 
-需要回滚时，暂停该环境的 Watchtower，将上一版 `published-images` 中的 `SERVER_IMAGE`、`FRONTEND_IMAGE`、`LLM_IMAGE`、`SOUIN_IMAGE` 作为额外的 Compose `--env-file` 传入，然后仅重建这四个应用服务（`up -d --no-deps backend frontend llm souin`）。启用了浏览器服务的环境同时传入 `DEALS_BROWSER_IMAGE` 并重建 `deals-browser`。恢复自动更新前先修正 GHCR 通道标签，再按原 Compose 配置重建服务。如果迁移后的数据不兼容旧版本，先按数据库备份恢复。
+需要回滚时，暂停该环境的 Watchtower，将上一版 `published-images` 中的 `SERVER_IMAGE`、`FRONTEND_IMAGE`、`LLM_IMAGE`、`SOUIN_IMAGE` 作为额外的 Compose `--env-file` 传入，然后仅重建这四个应用服务（`up -d --no-deps backend frontend llm souin`）。恢复自动更新前先修正 GHCR 通道标签，再按原 Compose 配置重建服务。如果迁移后的数据不兼容旧版本，先按数据库备份恢复。

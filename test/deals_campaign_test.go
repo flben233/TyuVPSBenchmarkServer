@@ -10,7 +10,6 @@ import (
 	"image/png"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
@@ -68,18 +67,25 @@ func TestDealsExampleWorkflowsReplay(t *testing.T) {
 	if len(sources) != len(settings.Sources) {
 		t.Fatalf("only %d polls", len(sources))
 	}
+	pages := map[string]bool{}
+	for _, src := range settings.Sources {
+		pages[src.ID] = src.Kind == "page"
+	}
 	for _, s := range sources {
-		if s.Failures != 0 || s.LastSuccess == nil {
+		if s.Failures != 0 || (s.LastSuccess == nil) != pages[s.SourceID] {
 			t.Errorf("poll failed: %s", s.SourceID)
 		}
 	}
-	// Two RackNerd and two GreenCloud options, two unique LET topics across three feed entries.
-	if len(rows) != 13 {
+	// 每个官网只登记一个入口，实际页面由 MCP 读取。
+	if len(rows) != 11 {
 		t.Fatalf("got %d candidates", len(rows))
 	}
 	for _, c := range rows {
 		if strings.Contains(c.Document.Text, "unrelated plan") {
 			t.Fatal("reply leaked into first post")
+		}
+		if pages[c.SourceID] && (c.ItemID != "discover" || c.Document.URL == "") {
+			t.Fatal("missing discovery entry")
 		}
 		if c.SourceID == "dmit-news" && !strings.Contains(c.Document.Text, "Winter VPS Sale") {
 			t.Fatal("did not reach the announcement")
@@ -98,47 +104,43 @@ func TestDealsCampaignLifecycle(t *testing.T) {
 	t.Setenv("DEALS_RECHECK_INTERVAL", "10m")
 	t.Setenv("DEALS_HIDE_AFTER", "1h")
 	db := openDealsTestDB(t)
-	now := time.Date(2026, 12, 11, 23, 59, 0, 0, time.UTC)
+	now := time.Now().UTC()
 	ctx := context.Background()
 	url := "https://shop.example/sale"
 	stock := "Tokyo $18 / year in stock"
-	client := &http.Client{Transport: dealsTransport(func(req *http.Request) (*http.Response, error) {
-		text := "<main>Winter VPS Sale " + stock + " Paris $16 / year in stock</main>"
-		return &http.Response{StatusCode: 200, Request: req, Body: io.NopCloser(strings.NewReader(text))}, nil
-	})}
 	var tokyo uint
 	var paris uint
 	reviews := 0
-	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/internal/deals/extract":
-			fmt.Fprintf(w, `{"offers":[
+	api := taskServer(t, func(b testBatch, item testItem) (any, []model.Document) {
+		docs := []model.Document{{URL: url, Text: "Winter VPS Sale " + stock + " Paris $16 / year in stock"}}
+		if b.Type == "discover" {
+			return json.RawMessage(fmt.Sprintf(`[
     {"campaign":"Winter VPS Sale","merchant":"Shop","plan":"Tokyo","price":"18","currency":"USD","billing_months":12,"evidence_url":%q,"quote":"Tokyo $18 / year in stock"},
-    {"campaign":"Winter VPS Sale","merchant":"Shop","plan":"Paris","price":"16","currency":"USD","billing_months":12,"evidence_url":%q,"quote":"Paris $16 / year in stock"}]}`, url, url)
-		case "/internal/deals/review":
-			reviews++
-			verdict := "valid"
-			status := "available"
-			price := "20"
-			if strings.Contains(stock, "sold out") {
-				status = "sold_out"
-				price = ""
-			}
-			if strings.Contains(stock, "expired") {
-				verdict = "invalid"
-			}
-			if stock == "missing" {
-				fmt.Fprint(w, `{"verdict":"invalid","quote":"sale expired","url":"https://shop.example/sale"}`)
-				return
-			}
-			fmt.Fprintf(w, `{"verdict":%q,"reason":"review","url":%q,"quote":%q,"options":[{"id":%d,"availability":%q,"price":%q,"quote":%q}]}`, verdict, url, stock, tokyo, status, price, stock)
-		default:
-			t.Errorf("unexpected model action %s", r.URL.Path)
+    {"campaign":"Winter VPS Sale","merchant":"Shop","plan":"Paris","price":"16","currency":"USD","billing_months":12,"evidence_url":%q,"quote":"Paris $16 / year in stock"}]`, url, url)), docs
 		}
-	}))
+		reviews++
+		verdict := "valid"
+		status := "available"
+		price := "20"
+		if strings.Contains(stock, "sold out") {
+			status = "sold_out"
+			price = ""
+		}
+		if strings.Contains(stock, "expired") {
+			verdict = "invalid"
+		}
+		if stock == "missing" {
+			return store.Review{Verdict: "invalid", Quote: "sale expired", URL: url}, docs
+		}
+		quote := "Winter VPS Sale " + stock
+		if verdict == "invalid" {
+			quote = stock
+		}
+		return store.Review{Verdict: verdict, URL: url, Quote: quote, Options: []store.OptionReview{{ID: tokyo, Availability: status, Price: price, Quote: stock}}}, docs
+	})
 	defer api.Close()
 	cfg := service.Settings{Merchants: []service.Merchant{{ID: "shop", Name: "Shop", Hosts: []string{"shop.example"}}}, Sources: []service.Source{{ID: "news", Kind: "page", URL: url, Merchant: "shop", Name: "Shop"}}}
-	p, err := service.Open(db, cfg, api.URL, "internal", client)
+	p, err := service.Open(db, cfg, api.URL, "internal", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,6 +148,7 @@ func TestDealsCampaignLifecycle(t *testing.T) {
 	if err := p.Publish(ctx, now); err != nil {
 		t.Fatal(err)
 	}
+	syncTasks(t, p)
 	f := request.ListDealsRequest{Page: 1, PageSize: 10}
 	deals, total, err := p.List(ctx, f, now)
 	if err != nil || total != 1 || len(deals[0].Options) != 2 {
@@ -161,6 +164,7 @@ func TestDealsCampaignLifecycle(t *testing.T) {
 		if err := p.Recheck(ctx, now.Add(offset)); err != nil {
 			t.Fatal(err)
 		}
+		syncTasks(t, p)
 		var row model.Campaign
 		if err := db.First(&row).Error; err != nil || row.State != expected {
 			t.Fatalf("at %s want %s, got %+v (%v)", offset, expected, row, err)
@@ -171,8 +175,8 @@ func TestDealsCampaignLifecycle(t *testing.T) {
 		t.Fatalf("checked before due")
 	}
 	stock = "Tokyo sold out"
-	check(10*time.Minute, model.Active)
-	deals, total, err = p.List(ctx, f, now.Add(10*time.Minute))
+	check(11*time.Minute, model.Active)
+	deals, total, err = p.List(ctx, f, now.Add(11*time.Minute))
 	if err != nil || total != 1 || deals[0].Options[0].Availability != "sold_out" {
 		t.Fatalf("partial stock %+v %v", deals, err)
 	}
@@ -180,7 +184,8 @@ func TestDealsCampaignLifecycle(t *testing.T) {
 	check(71*time.Minute, model.Hidden)
 	stock = "Tokyo $20 / year in stock"
 	check(82*time.Minute, model.Active)
-	deals, total, err = p.List(ctx, f, now.Add(82*time.Minute))
+	// 复查确认时间由实际收到异步结果的时刻决定。
+	deals, total, err = p.List(ctx, f, time.Now().UTC())
 	if err != nil || total != 1 || deals[0].Options[0].Price != "20" || len(deals[0].Options[0].History) != 2 {
 		t.Fatalf("recovery %+v %v", deals, err)
 	}
@@ -226,18 +231,15 @@ Content-Transfer-Encoding: base64
 	if !ok || len(doc.Images) != 1 || !strings.HasPrefix(doc.Images[0], "data:image/png;base64,") {
 		t.Fatal("lost image-only email")
 	}
-	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var input struct {
-			Documents []model.Document `json:"documents"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&input); err != nil || len(input.Documents) != 1 || len(input.Documents[0].Images) != 1 {
+	api := taskServer(t, func(b testBatch, item testItem) (any, []model.Document) {
+		if b.Type != "extract" || len(item.Document.Images) != 1 {
 			t.Error("missing image evidence")
 		}
-		fmt.Fprintf(w, `{"offers":[
+		return json.RawMessage(fmt.Sprintf(`[
 			{"campaign":"Winter","plan":"All VPS","coupon":"SAVE25","public_promotion":true,"image":1,"quote":"All customers 25%% off SAVE25","evidence_url":%q},
 			{"campaign":"Private","plan":"VPS","coupon":"MY20","image":1,"quote":"20%% off MY20","evidence_url":%q},
-			{"campaign":"Wrong code","plan":"VPS","coupon":"OTHER","public_promotion":true,"image":1,"quote":"25%% off SAVE25","evidence_url":%q}]}`, doc.URL, doc.URL, doc.URL)
-	}))
+{"campaign":"Wrong code","plan":"VPS","coupon":"OTHER","public_promotion":true,"image":1,"quote":"25%% off SAVE25","evidence_url":%q}]`, doc.URL, doc.URL, doc.URL)), nil
+	})
 	defer api.Close()
 	p, err := service.Open(db, service.Settings{Sources: []service.Source{source}, Merchants: []service.Merchant{merchant}}, api.URL, "test", nil)
 	if err != nil {
@@ -249,6 +251,7 @@ Content-Transfer-Encoding: base64
 	if err := p.Publish(ctx, now); err != nil {
 		t.Fatal(err)
 	}
+	syncTasks(t, p)
 	items, total, err := p.List(ctx, request.ListDealsRequest{Source: "email", Page: 1, PageSize: 10}, now)
 	if err != nil || total != 1 || items[0].Coupon != "SAVE25" || items[0].Verification != "unverified" || items[0].Sources[0].URL != "" || !items[0].Sources[0].SeenAt.Equal(*doc.PublishedAt) {
 		t.Fatalf("unexpected email publication %+v %v", items, err)
@@ -267,29 +270,22 @@ func TestDealsSameProductDifferentCampaigns(t *testing.T) {
 	now := time.Now().UTC()
 	url := "https://shop.test/specials"
 	page := "Winter sale $20 / year"
-	client := &http.Client{Transport: dealsTransport(func(req *http.Request) (*http.Response, error) {
-		body := `<main>` + page + `<a href="/cart.php?pid=23">Buy</a></main>`
-		return &http.Response{StatusCode: 200, Request: req, Body: io.NopCloser(strings.NewReader(body))}, nil
-	})}
-	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/internal/deals/review" {
-			fmt.Fprintf(w, `{"verdict":"invalid","url":%q,"quote":"Spring sale expired"}`, url)
-			return
+	api := taskServer(t, func(b testBatch, item testItem) (any, []model.Document) {
+		const product = "https://shop.test/cart.php?pid=23"
+		docs := []model.Document{{URL: url, Text: page, Links: []string{product}}}
+		if b.Type == "review" {
+			return store.Review{Verdict: "invalid", URL: url, Quote: "Spring sale expired"}, docs
 		}
-		fmt.Fprint(w, `{"offers":[`)
-		for i, name := range []string{"Winter", "Spring"} {
-			if !strings.Contains(page, name) {
-				continue
+		var offers []map[string]any
+		for _, name := range []string{"Winter", "Spring"} {
+			if strings.Contains(page, name) {
+				offers = append(offers, map[string]any{"campaign": name + " sale", "plan": "KVM", "merchant": "Shop", "price": "20", "currency": "USD", "billing_months": 12, "purchase_url": product, "evidence_url": url, "quote": name + " sale $20 / year"})
 			}
-			if i > 0 {
-				fmt.Fprint(w, ",")
-			}
-			fmt.Fprintf(w, `{"campaign":"%s sale","plan":"KVM","merchant":"Shop","price":"20","currency":"USD","billing_months":12,"purchase_url":"https://shop.test/cart.php?pid=23","evidence_url":%q,"quote":"%s sale $20 / year"}`, name, url, name)
 		}
-		fmt.Fprint(w, `]}`)
-	}))
+		return offers, docs
+	})
 	defer api.Close()
-	p, err := service.Open(db, service.Settings{Sources: []service.Source{{ID: "shop", Kind: "page", URL: url, Name: "Shop", Merchant: "shop"}}, Merchants: []service.Merchant{{ID: "shop", Name: "Shop", Hosts: []string{"shop.test"}}}}, api.URL, "test", client)
+	p, err := service.Open(db, service.Settings{Sources: []service.Source{{ID: "shop", Kind: "page", URL: url, Name: "Shop", Merchant: "shop"}}, Merchants: []service.Merchant{{ID: "shop", Name: "Shop", Hosts: []string{"shop.test"}}}}, api.URL, "test", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -300,6 +296,7 @@ func TestDealsSameProductDifferentCampaigns(t *testing.T) {
 		if err := p.Publish(ctx, at); err != nil {
 			t.Fatal(err)
 		}
+		syncTasks(t, p)
 		_, total, err := p.List(ctx, request.ListDealsRequest{Page: 1, PageSize: 10}, at)
 		if err != nil || total != want {
 			t.Fatalf("want %d activities, got %d: %v", want, total, err)
@@ -312,6 +309,7 @@ func TestDealsSameProductDifferentCampaigns(t *testing.T) {
 	if err := p.Recheck(ctx, now.Add(8*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
+	syncTasks(t, p)
 	var winter model.Campaign
 	if err := db.Where("title = ?", "Winter sale").First(&winter).Error; err != nil || winter.State != model.Active {
 		t.Fatal("another campaign's expiry affected Winter")
@@ -341,39 +339,20 @@ func TestDealsCartRequiresMatchingTerms(t *testing.T) {
 	const product = "https://shop.test/cart.php?a=add&pid=5&aff=other"
 	t.Setenv("DEALS_RECHECK_INTERVAL", "1m")
 	settings := service.Settings{Merchants: []service.Merchant{{ID: "shop", Name: "Shop", Hosts: []string{"shop.test"}}}, Sources: []service.Source{{ID: "sale", Name: "Shop", URL: sale, Merchant: "shop", Browser: true, Kind: "page"}}}
-	client := &http.Client{Transport: dealsTransport(func(req *http.Request) (*http.Response, error) {
-		if req.URL.String() != sale {
-			t.Errorf("ordinary fetch touched cart: %s", req.URL)
-		}
-		body := `<main>Winter VPS SAVE25 $15 / year <a href="` + product + `">Buy</a></main>`
-		return &http.Response{StatusCode: 200, Request: req, Body: io.NopCloser(strings.NewReader(body))}, nil
-	})}
 	text := "Login required. Coupon SAVE25 expired"
 	verdict := "invalid"
-	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/internal/deals/extract":
-			fmt.Fprintf(w, `{"offers":[{"campaign":"Winter","merchant":"Shop","plan":"VPS","coupon":"SAVE25","price":"15","currency":"USD","billing_months":12,"quote":"Winter VPS SAVE25 $15 / year","evidence_url":%q,"purchase_url":%q}]}`, sale, product)
-		case "/internal/deals/render":
-			var input struct{ URL, Coupon string }
-			if err := json.NewDecoder(r.Body).Decode(&input); err != nil || input.URL != "https://shop.test/cart.php?a=add&billingcycle=annually&pid=5" || input.Coupon != "SAVE25" {
-				t.Errorf("incorrect cart task: %+v, %v", input, err)
-			}
-			json.NewEncoder(w).Encode(model.Document{URL: input.URL, Text: text, BeforeCoupon: "VPS $20 / year", Links: []string{}})
-		case "/internal/deals/review":
-			var req struct{ Documents []model.Document }
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Documents) != 2 || req.Documents[1].BeforeCoupon == "" {
-				t.Errorf("bad review %v", err)
-				return
-			}
-			json.NewEncoder(w).Encode(store.Review{URL: req.Documents[1].URL, Quote: text, Verdict: verdict})
-		default:
-			t.Error(r.URL.Path)
+	api := taskServer(t, func(b testBatch, item testItem) (any, []model.Document) {
+		if b.Type == "discover" {
+			return []map[string]any{{"campaign": "Winter", "merchant": "Shop", "plan": "VPS", "coupon": "SAVE25", "price": "15", "currency": "USD", "billing_months": 12, "quote": "Winter VPS SAVE25 $15 / year", "evidence_url": sale, "purchase_url": product}}, []model.Document{{URL: sale, Text: "Winter VPS SAVE25 $15 / year", Links: []string{product}}}
 		}
-	}))
+		if len(item.Options) != 1 || item.Options[0].Coupon != "SAVE25" || item.Options[0].BillingMonths == nil || *item.Options[0].BillingMonths != 12 {
+			t.Error("bad cart input")
+		}
+		const cart = "https://shop.test/cart.php?a=add&billingcycle=annually&pid=5#cart"
+		return store.Review{URL: cart, Quote: text, Verdict: verdict}, []model.Document{{URL: cart, View: "cart", Text: text, BeforeCoupon: "VPS $20 / year"}}
+	})
 	defer api.Close()
-	t.Setenv("DEALS_BROWSER_URL", api.URL)
-	p, err := service.Open(db, settings, api.URL, "test", client)
+	p, err := service.Open(db, settings, api.URL, "test", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -381,6 +360,7 @@ func TestDealsCartRequiresMatchingTerms(t *testing.T) {
 	if err := p.Publish(ctx, now); err != nil {
 		t.Fatal(err)
 	}
+	syncTasks(t, p)
 	for i, step := range []struct{ message, verdict, state, method string }{
 		{text, "invalid", model.Active, "website"},
 		{"Coupon OTHER expired", "invalid", model.Active, "website"},
@@ -390,9 +370,10 @@ func TestDealsCartRequiresMatchingTerms(t *testing.T) {
 		{"Coupon SAVE25 expired", "invalid", model.Ended, "cart"},
 	} {
 		text, verdict = step.message, step.verdict
-		if err := p.Recheck(ctx, now.Add(time.Duration(i+1)*time.Minute)); err != nil {
+		if err := p.Recheck(ctx, now.Add(time.Duration(i+1)*16*time.Minute)); err != nil {
 			t.Fatal(err)
 		}
+		syncTasks(t, p)
 		var c model.Campaign
 		if err := db.First(&c).Error; err != nil || c.State != step.state || c.Method != step.method {
 			t.Fatalf("after %q: %+v %v", text, c, err)
@@ -492,47 +473,29 @@ Content-Type: text/html; charset=utf-8
 }
 
 /*
-TestDealsRetryFromNewsCheckpoint
-@Description 验证访问商品详情失败后可复用已完成的公告访问路径。
+TestDealsNewsTaskRecovery
+@Description 重启后继续处理已入队的官网任务，核对多跳证据路径。
 @Create ShirakawaTyu 2026-12-12 15:44:19
 @Param t *testing.T 测试上下文
 */
-func TestDealsRetryFromNewsCheckpoint(t *testing.T) {
+func TestDealsNewsTaskRecovery(t *testing.T) {
 	db := openDealsTestDB(t)
 	now := time.Now().UTC()
 	ctx := context.Background()
 	const news = "https://shop.example/news"
 	const details = "https://shop.example/offer"
 	cfg := service.Settings{Merchants: []service.Merchant{{ID: "shop", Name: "Shop", Hosts: []string{"shop.example"}}}, Sources: []service.Source{{ID: "news", Kind: "page", URL: news, Merchant: "shop", Name: "Shop"}}}
-	fetches := 0
-	client := &http.Client{Transport: dealsTransport(func(req *http.Request) (*http.Response, error) {
-		text := `<main>Winter sale <a href="/offer">Offer</a></main>`
-		if req.URL.Path == "/offer" {
-			fetches++
-			text = `<main>Save 30% with SAVE30</main>`
-		}
-		return &http.Response{StatusCode: 200, Request: req, Body: io.NopCloser(strings.NewReader(text))}, nil
-	})}
 	calls := 0
-	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	api := taskServer(t, func(b testBatch, item testItem) (any, []model.Document) {
 		calls++
-		var req struct {
-			Documents []model.Document `json:"documents"`
+		if b.Type != "discover" || len(item.URLs) != 1 || item.URLs[0] != news {
+			t.Error("invalid discovery")
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			t.Error(err)
-		}
-		if len(req.Documents) == 1 {
-			fmt.Fprintf(w, `{"offers":[],"verify_links":[%q,"https://other.example/ignored"]}`, details)
-		} else if calls == 2 {
-			w.WriteHeader(502)
-		} else {
-			fmt.Fprintf(w, `{"offers":[{"campaign":"Winter","merchant":"Shop","plan":"All","coupon":"SAVE30","quote":"Save 30%% with SAVE30","evidence_url":%q}]}`, details)
-		}
-	}))
+		return []map[string]any{{"campaign": "Winter", "merchant": "Shop", "plan": "All", "coupon": "SAVE30", "quote": "Save 30% with SAVE30", "evidence_url": details}}, []model.Document{{URL: news, Text: "Winter sale", Links: []string{details}}, {URL: details, Text: "Save 30% with SAVE30"}}
+	})
 	defer api.Close()
 	open := func() *service.Pipeline {
-		p, err := service.Open(db, cfg, api.URL, "internal", client)
+		p, err := service.Open(db, cfg, api.URL, "internal", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -547,9 +510,10 @@ func TestDealsRetryFromNewsCheckpoint(t *testing.T) {
 	if err := p.Publish(ctx, now.Add(16*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
+	syncTasks(t, p)
 	deals, n, err := p.List(ctx, request.ListDealsRequest{Page: 1, PageSize: 10}, now.Add(16*time.Minute))
-	if err != nil || calls != 3 || fetches != 1 || n != 1 || deals[0].Coupon != "SAVE30" || deals[0].Price != "" {
-		t.Fatalf("resume calls=%d fetches=%d deals=%+v err=%v", calls, fetches, deals, err)
+	if err != nil || calls != 1 || n != 1 || deals[0].Coupon != "SAVE30" || deals[0].Price != "" || len(deals[0].Sources[0].Path) != 1 || deals[0].Sources[0].Path[0] != news {
+		t.Fatalf("resume calls=%d deals=%+v err=%v", calls, deals, err)
 	}
 }
 
@@ -574,19 +538,13 @@ func TestDealsDiscoveredMerchantStockAndCoupon(t *testing.T) {
 		}
 		return &http.Response{StatusCode: 200, Request: req, Body: io.NopCloser(strings.NewReader(body))}, nil
 	})}
-	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/internal/deals/extract" {
-			fmt.Fprintf(w, `{"offers":[{"campaign":"Winter","plan":"VPS","merchant":"NewVendor","coupon":"SAVE25","evidence_url":"https://forum.example/post-42","official_url":%q,"quote":"25%% off with SAVE25"}]}`, url)
-			return
+	api := taskServer(t, func(b testBatch, req testItem) (any, []model.Document) {
+		if b.Type == "extract" {
+			return []map[string]any{{"campaign": "Winter", "plan": "VPS", "merchant": "NewVendor", "coupon": "SAVE25", "evidence_url": "https://forum.example/post-42", "official_url": url, "quote": "25% off with SAVE25"}}, nil
 		}
-		var req struct {
-			Options []struct {
-				ID uint `json:"id"`
-			} `json:"options"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Options) != 1 {
-			t.Errorf("bad review input")
-			return
+		if len(req.Options) != 1 {
+			t.Error("bad review input")
+			return nil, nil
 		}
 		verdict := "sold_out"
 		if strings.Contains(page, "in stock") {
@@ -599,8 +557,8 @@ func TestDealsDiscoveredMerchantStockAndCoupon(t *testing.T) {
 		if verdict == "valid" {
 			options = append(options, map[string]any{"id": req.Options[0].ID, "availability": "available", "quote": page})
 		}
-		json.NewEncoder(w).Encode(map[string]any{"verdict": verdict, "url": url, "quote": page, "options": options})
-	}))
+		return map[string]any{"verdict": verdict, "url": url, "quote": page, "options": options}, []model.Document{{URL: url, Text: page}}
+	})
 	defer api.Close()
 	p, err := service.Open(db, cfg, api.URL, "internal", client)
 	if err != nil {
@@ -610,12 +568,14 @@ func TestDealsDiscoveredMerchantStockAndCoupon(t *testing.T) {
 	if err = p.Publish(ctx, when); err != nil {
 		t.Fatal(err)
 	}
+	syncTasks(t, p)
 	check := func(minutes int, state string, count int64) {
 		t.Helper()
 		now := when.Add(time.Duration(minutes) * time.Minute)
 		if err := p.Recheck(ctx, now); err != nil {
 			t.Fatal(err)
 		}
+		syncTasks(t, p)
 		var c model.Campaign
 		if err := db.First(&c).Error; err != nil || c.State != state {
 			t.Fatalf("want %s, got %+v %v", state, c, err)

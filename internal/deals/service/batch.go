@@ -9,7 +9,6 @@ import (
 	"os"
 	"slices"
 	"strconv"
-	"strings"
 	"time"
 
 	"VPSBenchmarkBackend/internal/deals/model"
@@ -29,41 +28,22 @@ type agentItem struct {
 
 // agentBatch 仅发送模型所需的来源配置，不传递发件人、AFF 规则或 MCP 凭据。
 type agentBatch struct {
-	ID       string      `json:"task_id"`            // 幂等键
-	Kind     string      `json:"type"`               // 任务类型
-	Source   string      `json:"source"`             // 来源 ID
-	Merchant string      `json:"merchant"`           // 商家名称
-	Workflow string      `json:"workflow"`           // 来源 Skill
-	Selector string      `json:"selector,omitempty"` // 可选的原始 HTML 条目选择器
-	Hosts    []string    `json:"hosts"`              // 已授权站点
-	Browser  bool        `json:"browser"`            // 允许浏览器
-	Email    bool        `json:"email"`              // 禁止外发邮件链接
-	MaxFetch int         `json:"max_fetch"`          // 页面预算
-	AsOf     time.Time   `json:"as_of"`              // 核验时间
-	Items    []agentItem `json:"items"`              // 输入批次
+	ReasoningEffort string      `json:"reasoning_effort,omitempty"` // 当前批次的推理强度覆盖
+	ID              string      `json:"task_id"`                    // 幂等键
+	Kind            string      `json:"type"`                       // 任务类型
+	Source          string      `json:"source"`                     // 来源 ID
+	Merchant        string      `json:"merchant"`                   // 商家名称
+	Workflow        string      `json:"workflow"`                   // 来源 Skill
+	Selector        string      `json:"selector,omitempty"`         // 可选的原始 HTML 条目选择器
+	Hosts           []string    `json:"hosts"`                      // 已授权站点
+	Browser         bool        `json:"browser"`                    // 允许浏览器
+	Email           bool        `json:"email"`                      // 禁止外发邮件链接
+	MaxFetch        int         `json:"max_fetch"`                  // 页面预算
+	AsOf            time.Time   `json:"as_of"`                      // 核验时间
+	Items           []agentItem `json:"items"`                      // 输入批次
 }
 
-/*
-agentMode
-@Description 按来源选择发布权，正式接管优先于对照。
-@Create OpenCode 2026-12-12
-@Param id string 来源 ID
-@Return mode string live、shadow 或空
-*/
-func agentMode(id string) string {
-	for _, mode := range []string{"AGENT", "SHADOW"} {
-		for _, v := range strings.Split(os.Getenv("DEALS_"+mode+"_SOURCES"), ",") {
-			v = strings.TrimSpace(v)
-			if id != "" && (v == id || v == "*") {
-				if mode == "AGENT" {
-					return "live"
-				}
-				return "shadow"
-			}
-		}
-	}
-	return ""
-}
+var errBudget = errors.New("daily deals token budget exhausted")
 
 /*
 taskVersion
@@ -99,9 +79,10 @@ func (p *Pipeline) enqueue(ctx context.Context, batch agentBatch, merchant, pare
 		return err
 	}
 	batch.ID = hex.EncodeToString(id)
+	batch.ReasoningEffort = p.reasoningEffort
 	batch.Workflow = s.Workflow
 	if s.Kind == "page" {
-		batch.Selector = s.ItemSelector
+		batch.Selector = firstText(s.ItemSelector, s.ContentSelector)
 	}
 	batch.Email = s.Kind == "email"
 	batch.Browser = s.Browser
@@ -110,7 +91,7 @@ func (p *Pipeline) enqueue(ctx context.Context, batch agentBatch, merchant, pare
 		batch.MaxFetch = 4
 	}
 	batch.MaxFetch *= len(batch.Items)
-	t := model.AgentTask{ID: batch.ID, Source: s.ID, Merchant: merchant, Version: p.taskVersion(s), Kind: batch.Kind, State: "pending", Shadow: agentMode(s.ID) == "shadow", Parent: parent}
+	t := model.AgentTask{ID: batch.ID, Source: s.ID, Merchant: merchant, Version: p.taskVersion(s), Kind: batch.Kind, State: "pending", Parent: parent}
 	for _, i := range batch.Items {
 		t.Items = append(t.Items, model.TaskItem{ID: i.ID, Version: i.Version, Status: "pending"})
 	}
@@ -194,43 +175,27 @@ func (p *Pipeline) groupTasks(ctx context.Context, s Source, merchant string, ba
 
 /*
 batchCandidates
-@Description 提交增量候选，返回仍由旧链路发布的候选。
+@Description 将增量候选按来源分批提交给 Agent。
 @Create OpenCode 2026-12-12
 @Param ctx context.Context 调度上下文
 @Param rows []model.Candidate 到期候选
 @Param now time.Time 核验时间
-@Return legacy []model.Candidate 旧链路候选
 @Return err error 入队错误
 */
-func (p *Pipeline) batchCandidates(ctx context.Context, rows []model.Candidate, now time.Time) ([]model.Candidate, error) {
-	var legacy []model.Candidate
+func (p *Pipeline) batchCandidates(ctx context.Context, rows []model.Candidate, now time.Time) error {
 	groups := map[string][]agentItem{}
 	for _, c := range rows {
 		s := p.sourceByID[c.SourceID]
-		mode := agentMode(s.ID)
-		if mode != "live" {
-			if c.ItemID == "discover" && s.Kind == "page" {
-				if err := p.store.Publish(ctx, c, nil); err != nil {
-					return nil, err
-				}
-				continue
+		// 历史官网卡片由同一入口的整页任务覆盖，不能逐卡重复访问。
+		if s.ID == "" || (s.Kind == "page" && c.ItemID != "discover") {
+			if err := p.store.Publish(ctx, c, nil); err != nil {
+				return err
 			}
-			legacy = append(legacy, c)
-		}
-		if mode == "" {
 			continue
 		}
 		i := agentItem{ID: c.Key, Version: c.Hash, Title: limitText(c.Title, 900)}
 		if s.Kind == "page" {
 			i.URLs = []string{s.URL}
-			if len(groups[s.ID]) > 0 {
-				if mode == "live" && c.ItemID != "discover" {
-					if err := p.store.Publish(ctx, c, nil); err != nil {
-						return nil, err
-					}
-				}
-				continue
-			}
 		} else {
 			d := c.Document
 			if d.Links == nil {
@@ -242,10 +207,8 @@ func (p *Pipeline) batchCandidates(ctx context.Context, rows []model.Candidate, 
 			if len(d.Images) > 0 {
 				p.images(ctx, s, &d)
 				if len(d.Images) == 0 && (len(d.Text) < 20 || s.Kind == "email") {
-					if mode == "live" {
-						if err := p.store.ScheduleRetry(ctx, c, now.Add(15*time.Minute)); err != nil {
-							return nil, err
-						}
+					if err := p.store.ScheduleRetry(ctx, c, now.Add(15*time.Minute)); err != nil {
+						return err
 					}
 					continue
 				}
@@ -261,10 +224,10 @@ func (p *Pipeline) batchCandidates(ctx context.Context, rows []model.Candidate, 
 			kind = "discover"
 		}
 		if err := p.groupTasks(ctx, s, s.Merchant, agentBatch{AsOf: now, Kind: kind, Items: items}); err != nil {
-			return nil, err
+			return err
 		}
 	}
-	return legacy, nil
+	return nil
 }
 
 /*
@@ -274,19 +237,14 @@ batchReviews
 @Param ctx context.Context 调度上下文
 @Param rows []model.Campaign 到期活动
 @Param now time.Time 核验时间
-@Return legacy []model.Campaign 旧链路活动
 @Return err error 查询或入队错误
 */
-func (p *Pipeline) batchReviews(ctx context.Context, rows []model.Campaign, now time.Time) ([]model.Campaign, error) {
-	if os.Getenv("DEALS_AGENT_SOURCES") == "" && os.Getenv("DEALS_SHADOW_SOURCES") == "" {
-		return rows, nil
-	}
-	var legacy []model.Campaign
+func (p *Pipeline) batchReviews(ctx context.Context, rows []model.Campaign, now time.Time) error {
 	groups := map[[2]string][]agentItem{}
 	for _, c := range rows {
 		opts, err := p.store.Options(ctx, []uint{c.ID})
 		if err != nil {
-			return nil, err
+			return err
 		}
 		var ids []uint
 		i := agentItem{ID: strconv.Itoa(int(c.ID)), Version: strconv.Itoa(int(c.Revision)), Title: c.Title, FirstSeen: &c.FirstSeen}
@@ -301,13 +259,14 @@ func (p *Pipeline) batchReviews(ctx context.Context, rows []model.Campaign, now 
 		}
 		ev, err := p.store.ListEvidence(ctx, ids)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		var src Source
 		enabled := len(ev) == 0
 		for _, e := range ev {
 			if e.SourceID == "" && e.Kind == "manual" {
 				enabled = true
+				src = p.sourceByID[manualReview]
 				add(e.URL)
 				continue
 			}
@@ -317,7 +276,7 @@ func (p *Pipeline) batchReviews(ctx context.Context, rows []model.Campaign, now 
 			}
 			state, err := p.store.GetSourceProgress(ctx, s.ID)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			if state.Disabled {
 				continue
@@ -334,16 +293,12 @@ func (p *Pipeline) batchReviews(ctx context.Context, rows []model.Campaign, now 
 			}
 		}
 		// 不能用同商家其他页面绕过所有原始来源的停用或移除。
-		if !enabled {
-			legacy = append(legacy, c)
-			continue
-		}
-		if src.ID == "" || !src.Browser {
+		if enabled && !src.Browser {
 			for _, s := range p.settings.Sources {
-				if s.Merchant == c.MerchantID && s.Kind == "page" && agentMode(s.ID) != "" {
+				if s.Merchant == c.MerchantID && s.Kind == "page" {
 					state, err := p.store.GetSourceProgress(ctx, s.ID)
 					if err != nil {
-						return nil, err
+						return err
 					}
 					if !state.Disabled {
 						src = s
@@ -353,23 +308,23 @@ func (p *Pipeline) batchReviews(ctx context.Context, rows []model.Campaign, now 
 				}
 			}
 		}
-		mode := agentMode(src.ID)
-		if mode != "live" {
-			legacy = append(legacy, c)
-		}
-		if mode != "" {
-			// 优先保留活动页和原始证据路径，避免套餐链接耗尽入口上限。
-			for _, o := range opts {
-				add(o.Terms.PurchaseURL)
+		if src.ID == "" || (src.ID == manualReview && len(i.URLs) == 0) {
+			if err := p.store.DelayReview(ctx, c, now.Add(p.store.Recheck)); err != nil {
+				return err
 			}
-			key := [2]string{src.ID, c.MerchantID}
-			groups[key] = append(groups[key], i)
+			continue
 		}
+		// 优先保留活动页和原始证据路径，避免套餐链接耗尽入口上限。
+		for _, o := range opts {
+			add(o.Terms.PurchaseURL)
+		}
+		key := [2]string{src.ID, c.MerchantID}
+		groups[key] = append(groups[key], i)
 	}
 	for key, items := range groups {
 		if err := p.groupTasks(ctx, p.sourceByID[key[0]], key[1], agentBatch{AsOf: now, Kind: "review", Items: items}); err != nil {
-			return nil, err
+			return err
 		}
 	}
-	return legacy, nil
+	return nil
 }

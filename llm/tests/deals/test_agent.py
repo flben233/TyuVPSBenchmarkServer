@@ -23,6 +23,36 @@ def sample():
 
 
 @pytest.mark.anyio
+async def test_text_only_agent_retries_unseen_images_and_keeps_readable_items(tmp_path, monkeypatch):
+    monkeypatch.setenv("DEALS_EXTRACT_TEXT_ONLY", "1")
+    batch = sample()
+    batch.items[1].document = batch.items[0].document.model_copy(update={"text": "Winter sale VPS $12 per year"})
+    batch.items.append(batch.items[1].model_copy(update={"id": "three"}))
+
+    async def graph(filtered, run):
+        assert [i.id for i in filtered.items] == ["two", "three"]
+        assert "base64" not in str(initial(filtered))
+        return BatchResult(results=[
+            Decision(item_id="one", status="skipped"),
+            Decision(item_id="two", status="skipped"),
+            Decision(item_id="three", status="accepted", offers=[dict(
+                merchant="Shop", plan="VPS", image=1, quote="unseen", evidence_url="https://shop.test/sale")]),
+        ])
+
+    monkeypatch.setattr("deals.agent.run_graph", graph)
+    q = Queue(tmp_path, execute)
+    try:
+        q.submit(batch)
+        await q.process(q.row(batch.task_id))
+        out = json.loads(q.row(batch.task_id)["result"])
+        assert [item["status"] for item in out["results"]] == ["retry", "skipped", "retry"]
+        batch.email = True
+        assert not (await execute(batch, None)).results
+    finally:
+        q.db.close()
+
+
+@pytest.mark.anyio
 async def test_task_api_idempotency_recovery_partial_and_ack(tmp_path, monkeypatch):
     async def execute(batch, run):
         run.charge(80, 10)
@@ -40,6 +70,7 @@ async def test_task_api_idempotency_recovery_partial_and_ack(tmp_path, monkeypat
         client.headers["Authorization"] = "Bearer test-internal"
         for _ in range(2):
             assert (await client.post(url, json=payload)).status_code == 202
+        assert (await client.post(url, json=payload | {"reasoning_effort": "high"})).status_code == 409
         assert (await client.post(url, json=payload | {"workflow": "different"})).status_code == 409
         first = (await client.get(item)).json()
         assert first["state"] == "queued" and "base64" not in json.dumps(first)
@@ -210,14 +241,16 @@ async def test_deep_agent_resumes_after_skill_without_replaying(tmp_path, monkey
     monkeypatch.setenv("DEALS_LLM_BASE_URL", "https://model.test/v1")
     monkeypatch.setenv("DEALS_LLM_API_KEY", "test-key")
     monkeypatch.setenv("DEALS_LLM_MODEL", "test-model")
+    monkeypatch.setenv("DEALS_LLM_REASONING_EFFORT", "low")
     monkeypatch.setenv("DEALS_MCP_CONFIG_PATH", str(tmp_path / "empty"))
-    batch = sample()
+    batch = Batch.model_validate(sample().model_dump() | {"reasoning_effort": "high"})
     skill = next(iter(initial(batch)["files"]))
     attempts = []
     second_call = asyncio.Event()
 
     async def reply(self, request, **kwargs):
         data = json.loads(request.content)
+        assert data["reasoning_effort"] == "high"
         assert data.get("tool_choice") == "required"
         tools = {t["function"]["name"] for t in data["tools"]}
         assert {"read_file", "BatchResult"} <= tools

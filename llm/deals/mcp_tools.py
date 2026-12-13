@@ -272,7 +272,7 @@ def build_tools(batch, run):
     @tool
     async def browser(url: str, screenshot: bool = False):
         """Read a dynamic public page in an isolated desktop browser. Capture a poster if needed."""
-        return await read("playwright", url, screenshot=screenshot)
+        return await read("playwright", url, screenshot=screenshot and os.getenv("DEALS_EXTRACT_TEXT_ONLY") != "1")
 
     @tool
     async def check_coupon(option_id: int):

@@ -9,6 +9,11 @@ const filter = reactive({ text: "", state: "", source: "" });
 const form = ref(null);
 const sourceFile = ref(null);
 const sourcesURL = "/admin/deals/sources";
+const effort = ref("default");
+const efforts = {
+  default: "跟随部署配置", none: "关闭 (none)", minimal: "最低 (minimal)",
+  low: "低 (low)", medium: "中 (medium)", high: "高 (high)", xhigh: "极高 (xhigh)",
+};
 
 async function importSources(event) {
   const file = event.target.files[0];
@@ -68,6 +73,7 @@ async function load() {
     const res = await requestWithAuth("/admin/deals", "GET");
     if (res?.code !== 0) throw new Error();
     data.value = res.data;
+    effort.value = res.data.reasoning_effort || "default";
   } catch {
     ElMessage.error("优惠管理数据加载失败");
   } finally {
@@ -134,6 +140,17 @@ onMounted(load);
     <el-pagination v-model:current-page="page" :total="filtered.length" layout="prev,pager,next" />
     <el-collapse>
       <el-collapse-item title="Agent 任务与执行时间线">
+        <el-form inline @submit.prevent="submit({ action: 'reasoning', key: effort })">
+          <el-form-item label="模型思考强度">
+            <el-select v-model="effort" style="width: 180px">
+              <el-option v-for="(label, key) in efforts" :key="key" :label="label" :value="key" />
+            </el-select>
+          </el-form-item>
+          <el-form-item>
+            <el-button type="primary" native-type="submit" :disabled="effort === data.reasoning_effort">保存</el-button>
+          </el-form-item>
+          <el-text type="info">仅对新任务和手动重试生效。可用档位取决于模型。</el-text>
+        </el-form>
         <center-deals-tasks />
       </el-collapse-item>
       <el-collapse-item title="商家注册表">
@@ -165,8 +182,8 @@ onMounted(load);
             {{ row.pending }} / {{ row.state.Failures }}
             <div v-if="row.state.Problem"><el-text type="warning">{{ row.state.Problem }}</el-text></div>
           </template></el-table-column>
-          <el-table-column label="初筛 / 提取 / 复查" min-width="158"><template #default="{row}">
-            {{ row.state.ScreenCalls }} / {{ row.state.ExtractCalls }} / {{ row.state.ReviewCalls }}
+          <el-table-column label="提取 / 复查" min-width="158"><template #default="{row}">
+            {{ row.state.ExtractCalls }} / {{ row.state.ReviewCalls }}
             <br>失败 {{ row.state.ModelErrors }} · {{ row.state.Tokens }} token
           </template></el-table-column>
           <el-table-column label="操作" width="140"><template #default="{row}">

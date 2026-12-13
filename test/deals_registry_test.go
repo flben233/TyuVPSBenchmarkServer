@@ -3,6 +3,7 @@ package test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"image"
 	"image/png"
 	"io"
@@ -55,6 +56,20 @@ func TestDealsRegistryUpload(t *testing.T) {
 	}
 	router := gin.New()
 	common.InitRouter("/api", router)
+	serve := func(user int64, req *http.Request, want int) string {
+		t.Helper()
+		token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{"github_id": user}).SignedString([]byte(config.Get().JwtSecret))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != want {
+			t.Fatalf("%s expected %d got %d: %s", req.Method, want, rec.Code, rec.Body)
+		}
+		return rec.Body.String()
+	}
 	const endpoint = "/api/admin/deals/sources"
 	call := func(user int64, content string, want int) string {
 		t.Helper()
@@ -75,17 +90,7 @@ func TestDealsRegistryUpload(t *testing.T) {
 			req = httptest.NewRequest("POST", endpoint, &body)
 			req.Header.Set("Content-Type", w.FormDataContentType())
 		}
-		token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{"github_id": user}).SignedString([]byte(config.Get().JwtSecret))
-		if err != nil {
-			t.Fatal(err)
-		}
-		req.Header.Set("Authorization", "Bearer "+token)
-		rec := httptest.NewRecorder()
-		router.ServeHTTP(rec, req)
-		if rec.Code != want {
-			t.Fatalf("%s expected %d got %d: %s", req.Method, want, rec.Code, rec.Body)
-		}
-		return rec.Body.String()
+		return serve(user, req, want)
 	}
 	const empty = `{"merchants":[],"sources":[]}`
 	const initial = `{"merchants":[{"id":"shop","name":"Shop","hosts":["shop.test"]}],"sources":[{"kind":"page","id":"sale","name":"Sale","url":"https://shop.test/","merchant":"shop","item_selector":".card","browser":true,"views":{"annual":"button.year"},"workflow":"annual"}]}`
@@ -98,10 +103,19 @@ func TestDealsRegistryUpload(t *testing.T) {
 	call(22, initial, 200)
 	saved := call(22, "", 200)
 	ctx := context.Background()
+	setEffort := func(user int64, effort string, want int) {
+		t.Helper()
+		req := httptest.NewRequest("POST", "/api/admin/deals", strings.NewReader(`{"action":"reasoning","key":"`+effort+`"}`))
+		req.Header.Set("Content-Type", "application/json")
+		serve(user, req, want)
+	}
+	setEffort(11, "high", 403)
+	setEffort(22, "high", 200)
+	setEffort(22, "invalid", 400)
 	if err = service.Manage(ctx, 22, request.Manage{Action: "source", Key: "sale", Disabled: true}); err != nil {
 		t.Fatal(err)
 	}
-	if err = db.Create(&model.Candidate{SourceID: "sale", Key: "stale", Hash: "old", Resume: []byte("checkpoint")}).Error; err != nil {
+	if err = db.Create(&model.Candidate{SourceID: "sale", Key: "stale", Hash: "old"}).Error; err != nil {
 		t.Fatal(err)
 	}
 	if err = db.Create(&model.Vendor{ID: "ai", Host: "other.test", Name: "Other"}).Error; err != nil {
@@ -126,22 +140,54 @@ func TestDealsRegistryUpload(t *testing.T) {
 		t.Fatalf("lost persisted registry: %s", got)
 	}
 	overview, err := service.AdminOverview(ctx)
-	if err != nil || len(overview.Merchants) != 2 || len(overview.Sources) != 1 || !overview.Sources[0].State.Disabled || overview.Sources[0].Pending != 1 {
+	if err != nil || overview.ReasoningEffort != "high" || len(overview.Merchants) != 2 || len(overview.Sources) != 1 || !overview.Sources[0].State.Disabled || overview.Sources[0].Pending != 1 {
 		t.Fatalf("failed import or identical reupload changed state: %+v %v", overview, err)
 	}
-	// 取消域名授权时丢弃曾标记为官网的下钻结果，保留原始候选。
-	call(22, strings.Replace(initial, `["shop.test"]`, `["shop.test","blog.shop.test"]`, 1), 200)
-	var before, after model.Candidate
-	if err = db.First(&before).Error; err != nil || len(before.Resume) == 0 {
-		t.Fatalf("lost checkpoint: %v", err)
+	call(22, strings.Replace(initial, ".card", ".offer", 1), 200)
+	if err = service.InitializeDeals(""); err != nil {
+		t.Fatal(err)
+	}
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var input struct {
+			Effort string `json:"reasoning_effort"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&input); err != nil || input.Effort != "high" {
+			t.Error("queued task lost its reasoning override")
+		}
+		w.WriteHeader(http.StatusUnprocessableEntity)
+	}))
+	defer api.Close()
+	p, err := service.Open(db, service.Settings{}, api.URL, "internal", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = service.Manage(ctx, 22, request.Manage{Action: "source", Key: "sale", Disabled: false}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	p.Collect(ctx, now)
+	if err = p.Publish(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	var task model.AgentTask
+	if err = db.First(&task).Error; err != nil || task.Kind != "discover" || !bytes.Contains(task.Payload, []byte(`"reasoning_effort":"high"`)) {
+		t.Fatalf("new task did not inherit saved effort: %v", err)
+	}
+	setEffort(22, "default", 200)
+	syncTasks(t, p)
+	if err = service.Manage(ctx, 22, request.Manage{Action: "retry", Key: task.ID}); err != nil {
+		t.Fatal(err)
+	}
+	var retry model.AgentTask
+	if err = db.Where("parent = ?", task.ID).First(&retry).Error; err != nil || bytes.Contains(retry.Payload, []byte("reasoning_effort")) {
+		t.Fatalf("retry did not revert to deployment default: %v", err)
+	}
+	if err = service.Manage(ctx, 22, request.Manage{Action: "source", Key: "sale", Disabled: true}); err != nil {
+		t.Fatal(err)
 	}
 	call(22, initial, 200)
-	if err = db.First(&after).Error; err != nil || after.Resume != nil {
-		t.Fatalf("stale evidence after revocation: %v", err)
-	}
-	call(22, strings.Replace(initial, ".card", ".offer", 1), 200)
 	overview, err = service.AdminOverview(ctx)
-	if err != nil || !overview.Sources[0].State.Disabled || overview.Sources[0].Pending != 0 || overview.Audit[0].Actor != 22 {
+	if err != nil || overview.ReasoningEffort != "default" || !overview.Sources[0].State.Disabled || overview.Sources[0].Pending != 0 || overview.Audit[0].Actor != 22 {
 		t.Fatalf("workflow replacement did not invalidate old candidate: %+v %v", overview, err)
 	}
 	call(22, empty, 200)

@@ -125,9 +125,10 @@ func (Schedule) TableName() string { return "deals_schedule" }
 
 // SourceRegistry 保存完整的人工配置。游标、启停状态和 AI 商家分别持久化，不随导入覆盖。
 type SourceRegistry struct {
-	ID        uint      `gorm:"primaryKey"`         // 记录标识
-	Content   string    `gorm:"type:text;not null"` // 校验后的完整清单 JSON
-	UpdatedAt time.Time // 最近更新时间
+	ReasoningEffort string    // 独立于来源清单的 Agent 思考强度，空值沿用部署配置
+	ID              uint      `gorm:"primaryKey"`         // 记录标识
+	Content         string    `gorm:"type:text;not null"` // 校验后的完整清单 JSON
+	UpdatedAt       time.Time // 最近更新时间
 }
 
 /*

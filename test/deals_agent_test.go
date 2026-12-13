@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -17,6 +18,97 @@ import (
 	"VPSBenchmarkBackend/internal/deals/store"
 )
 
+type testBatch struct {
+	ID             string `json:"task_id"`
+	Type, Selector string
+	AsOf           time.Time `json:"as_of"`
+	Items          []testItem
+}
+
+type testItem struct {
+	ID       string
+	Document model.Document
+	URLs     []string
+	Options  []struct {
+		ID uint
+		model.OfferTerms
+	}
+}
+
+// taskServer 用真实的提交、轮询、结果和回收协议回放 Agent 的逐项决策与页面快照。
+func taskServer(t *testing.T, answer func(testBatch, testItem) (any, []model.Document)) *httptest.Server {
+	t.Helper()
+	var jobs sync.Map
+	const path = "/internal/deals/tasks"
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "" || !strings.HasPrefix(r.URL.Path, path) {
+			t.Errorf("unexpected task request: %s", r.URL.Path)
+			w.WriteHeader(401)
+			return
+		}
+		if r.URL.Path == path && r.Method == "POST" {
+			var b testBatch
+			if err := json.NewDecoder(r.Body).Decode(&b); err != nil || len(b.Items) == 0 {
+				t.Errorf("invalid task: %v", err)
+				w.WriteHeader(422)
+				return
+			}
+			jobs.Store(b.ID, b)
+			w.WriteHeader(202)
+			return
+		}
+		id, action, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, path+"/"), "/")
+		value, ok := jobs.Load(id)
+		if !ok {
+			w.WriteHeader(404)
+			return
+		}
+		b := value.(testBatch)
+		switch action {
+		case "":
+			fmt.Fprintf(w, `{"id":%q,"state":"succeeded"}`, id)
+		case "ack":
+			jobs.Delete(id)
+		case "result":
+			var results, pages []any
+			for _, item := range b.Items {
+				data, docs := answer(b, item)
+				result := map[string]any{"item_id": item.ID, "status": "accepted"}
+				if b.Type == "review" {
+					result["review"] = data
+				} else {
+					result["offers"] = data
+				}
+				results = append(results, result)
+				for _, doc := range docs {
+					var option uint
+					if doc.View == "cart" {
+						option = item.Options[0].ID
+					}
+					pages = append(pages, struct {
+						model.Document
+						OptionID uint `json:"option_id"`
+					}{doc, option})
+				}
+			}
+			if err := json.NewEncoder(w).Encode(map[string]any{"results": results, "documents": pages}); err != nil {
+				t.Error(err)
+			}
+		default:
+			t.Errorf("unexpected action: %s", action)
+		}
+	}))
+}
+
+func syncTasks(t *testing.T, p *service.Pipeline) {
+	t.Helper()
+	for range 2 {
+		if err := p.SyncTasks(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 /*
 TestDealsAgentCrossSource
 @Description 论坛、频道和官网链接到同一专页时按活动合并，明确的不同期次仍独立保存。
@@ -24,7 +116,6 @@ TestDealsAgentCrossSource
 @Param t *testing.T 测试上下文
 */
 func TestDealsAgentCrossSource(t *testing.T) {
-	t.Setenv("DEALS_AGENT_SOURCES", "*")
 	ctx := context.Background()
 	db := openDealsTestDB(t)
 	now := time.Now().UTC()
@@ -64,7 +155,11 @@ func TestDealsAgentCrossSource(t *testing.T) {
 	}
 	for _, s := range cfg.Sources {
 		d := model.Document{URL: s.URL, Text: "Winter", Links: []string{"https://shop.test/sale"}, Official: s.Kind == "page"}
-		if err = db.Create(&model.Candidate{Key: s.ID, SourceID: s.ID, Hash: s.ID, CollectedAt: now, Document: d}).Error; err != nil {
+		itemID := "post"
+		if s.Kind == "page" {
+			itemID = "discover"
+		}
+		if err = db.Create(&model.Candidate{Key: s.ID, ItemID: itemID, SourceID: s.ID, Hash: s.ID, CollectedAt: now, Document: d}).Error; err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -73,6 +168,10 @@ func TestDealsAgentCrossSource(t *testing.T) {
 	}
 	if err = p.SyncTasks(ctx); err != nil {
 		t.Fatal(err)
+	}
+	var applied int64
+	if err = db.Model(&model.AgentTask{}).Where("state = ?", "succeeded").Count(&applied).Error; err != nil || applied != 3 {
+		t.Fatalf("expected all three sources to complete: %d %v", applied, err)
 	}
 	var rows []model.Campaign
 	if err = db.Find(&rows).Error; err != nil || len(rows) != 2 {
@@ -91,7 +190,6 @@ TestDealsAgentBatch
 @Param t *testing.T 测试上下文
 */
 func TestDealsAgentBatch(t *testing.T) {
-	t.Setenv("DEALS_AGENT_SOURCES", "news")
 	ctx := context.Background()
 	db := openDealsTestDB(t)
 	now := time.Now().UTC()
@@ -201,7 +299,6 @@ TestDealsAgentCancellation
 @Param t *testing.T 测试上下文
 */
 func TestDealsAgentCancellation(t *testing.T) {
-	t.Setenv("DEALS_AGENT_SOURCES", "sale")
 	ctx := context.Background()
 	db := openDealsTestDB(t)
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -243,6 +340,22 @@ func TestDealsAgentCancellation(t *testing.T) {
 	if err != nil || task.State != "cancelled" || task.Finished == nil {
 		t.Fatalf("cancel failed %+v %v", task, err)
 	}
+	// 升级前处于排队状态的对照任务没有发布权，不能重投或占用正式候选。
+	if err = p.Publish(ctx, now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	tasks, err = s.Tasks(ctx, true)
+	if err != nil || len(tasks) != 1 {
+		t.Fatalf("expected a new task: %v %v", tasks, err)
+	}
+	if err = db.Exec("UPDATE "+task.TableName()+" SET shadow = 1, state = 'queued' WHERE id = ?", tasks[0].ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	syncTasks(t, p)
+	task, err = s.Task(ctx, tasks[0].ID)
+	if err != nil || task.State != "cancelled" || len(task.Payload) != 0 || task.Items[0].Status != "stale" {
+		t.Fatalf("historical task acquired publication rights: %v %v", task.State, err)
+	}
 }
 
 /*
@@ -252,7 +365,6 @@ TestDealsAgentReview
 @Param t *testing.T 测试上下文
 */
 func TestDealsAgentReview(t *testing.T) {
-	t.Setenv("DEALS_AGENT_SOURCES", "sale")
 	ctx := context.Background()
 	db := openDealsTestDB(t)
 	now := time.Now().UTC()

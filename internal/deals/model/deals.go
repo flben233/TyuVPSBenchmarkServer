@@ -33,7 +33,6 @@ type Candidate struct {
 	ArticleReadAt  time.Time // 最近成功读取正文的时间
 	ArticleTriedAt time.Time // 最近一次尝试读取正文的时间
 	RetryAfter     time.Time // 最早重试时间
-	Resume         []byte    // 多轮提取的可恢复断点
 }
 
 /*
@@ -58,7 +57,6 @@ type SourceProgress struct {
 	LastAlert     *time.Time // 最近故障告警时间
 	Calls         int64      // 模型调用总数
 	Tokens        int64      // 已消耗的模型 token
-	ScreenCalls   int64      // 批量初筛次数
 	ExtractCalls  int64      // 提取调用次数
 	ReviewCalls   int64      // 复查调用次数
 	ModelErrors   int64      // 模型调用失败次数

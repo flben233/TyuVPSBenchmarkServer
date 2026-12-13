@@ -41,6 +41,11 @@ func (s *Store) SaveSourceProgress(ctx context.Context, state model.SourceProgre
 	return s.db.WithContext(ctx).Clauses(clause.OnConflict{DoUpdates: clause.AssignmentColumns([]string{"cursor", "next_poll", "failures", "empty_polls", "problem", "last_success", "last_alert"})}).Create(&state).Error
 }
 
+// ScheduleDiscovery 官网的健康状态由任务对账更新，轮询不得覆盖并发落库的结果。
+func (s *Store) ScheduleDiscovery(ctx context.Context, state model.SourceProgress) error {
+	return s.db.WithContext(ctx).Clauses(clause.OnConflict{DoUpdates: clause.AssignmentColumns([]string{"next_poll"})}).Create(&state).Error
+}
+
 /*
 Backlogged
 @Description 检查指定来源是否仍有早于阈值的未处理版本。
@@ -75,7 +80,7 @@ func (s *Store) GetCandidate(ctx context.Context, key string) (model.Candidate, 
 
 /*
 SaveCandidate
-@Description 内容变化才重置重试时间和断点，防止摘要覆盖已读取的首帖。
+@Description 内容变化才重置重试时间，防止摘要覆盖已读取的首帖。
 @Create ShirakawaTyu 2026-12-09 23:51:40
 @Param ctx context.Context 请求上下文和取消信号
 @Param candidate model.Candidate 当前候选及其内容版本
@@ -88,7 +93,6 @@ func (s *Store) SaveCandidate(ctx context.Context, candidate model.Candidate) er
 		"preview_hash", "hash", "article_read_at", "article_tried_at", "images_read_at",
 	})
 	updates = append(updates,
-		clause.Assignment{Column: clause.Column{Name: "resume"}, Value: gorm.Expr("CASE WHEN deals_candidates.hash = excluded.hash THEN deals_candidates.resume ELSE NULL END")},
 		clause.Assignment{Column: clause.Column{Name: "collected_at"}, Value: gorm.Expr(
 			"CASE WHEN deals_candidates.hash = excluded.hash THEN deals_candidates.collected_at ELSE excluded.collected_at END")},
 		clause.Assignment{Column: clause.Column{Name: "retry_after"}, Value: gorm.Expr(
@@ -101,19 +105,6 @@ func (s *Store) SaveCandidate(ctx context.Context, candidate model.Candidate) er
 			"(deals_candidates.article_read_at = ? OR excluded.article_read_at <> ?)", time.Time{}, time.Time{},
 		)}},
 	}).Create(&candidate).Error
-}
-
-/*
-Checkpoint
-@Description 仅为尚未发布且内容版本仍一致的候选保存多轮提取进度。
-@Create ShirakawaTyu 2026-12-12 15:44:19
-@Param ctx context.Context 请求上下文和取消信号
-@Param c model.Candidate 当前候选及其内容版本
-@Param data []byte 序列化的提取断点
-@Return err error 失败原因，成功为 nil
-*/
-func (s *Store) Checkpoint(ctx context.Context, c model.Candidate, data []byte) error {
-	return s.db.WithContext(ctx).Model(&model.Candidate{}).Where("key = ? AND hash = ? AND processed_hash <> hash", c.Key, c.Hash).Update("resume", data).Error
 }
 
 /*
@@ -147,7 +138,7 @@ func (s *Store) ListPendingCandidates(ctx context.Context, cutoff, now time.Time
 	var candidates []model.Candidate
 	err := s.db.WithContext(ctx).
 		Where("processed_hash <> hash AND collected_at <= ? AND retry_after <= ?", cutoff, now.UTC()).
-		Where("key NOT IN (?)", s.db.Model(&model.TaskClaim{}).Select("key").Where("shadow = false")).
+		Where("key NOT IN (?)", s.db.Model(&model.TaskClaim{}).Select("key")).
 		Order("collected_at, published_at DESC, key").Limit(limit).Find(&candidates).Error
 	return candidates, err
 }
@@ -214,22 +205,6 @@ func (s *Store) OverBudget(ctx context.Context, limit int) bool {
 }
 
 /*
-Usage
-@Description 同一事务中累计来源调用指标和每日 token 用量。
-@Create ShirakawaTyu 2026-12-12 15:44:19
-@Param ctx context.Context 请求上下文和取消信号
-@Param id string 待查询的标识
-@Param action string 调用的操作名称
-@Param tokens int 本次模型消耗的 token 数
-@Param failed bool 本次调用是否失败
-@Return err error 失败原因，成功为 nil
-@Modify description 单次推理与异步任务共用增量记账。
-*/
-func (s *Store) Usage(ctx context.Context, id, action string, tokens int, failed bool) error {
-	return s.usage(ctx, id, action, tokens, 1, failed)
-}
-
-/*
 usage
 @Description 按实际推理次数和 token 增量计费。
 @Create OpenCode 2026-12-12
@@ -244,7 +219,7 @@ usage
 func (s *Store) usage(ctx context.Context, id, action string, tokens, calls int, failed bool) error {
 	return s.db.WithContext(ctx).Transaction(func(db *gorm.DB) error {
 		updates := map[string]any{"tokens": gorm.Expr("coalesce(tokens,0) + ?", tokens), "calls": gorm.Expr("coalesce(calls,0) + ?", calls)}
-		if column := map[string]string{"screen": "screen_calls", "extract": "extract_calls", "review": "review_calls"}[action]; column != "" {
+		if column := map[string]string{"extract": "extract_calls", "review": "review_calls"}[action]; column != "" {
 			updates[column] = gorm.Expr("coalesce("+column+",0) + ?", calls)
 		}
 		if failed {

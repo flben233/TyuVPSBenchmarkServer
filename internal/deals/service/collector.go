@@ -192,8 +192,7 @@ func (c collector) items(ctx context.Context, source Source, cursor string) ([]s
 		items, err := forumItems(data, base, source)
 		return items, firstItemID(items, cursor), err
 	default:
-		items, err := pageItems(data, base, source)
-		return items, firstItemID(items, cursor), err
+		return nil, cursor, errors.New("unsupported feed source")
 	}
 }
 
@@ -335,54 +334,6 @@ func forumItems(data []byte, base *url.URL, source Source) ([]sourceItem, error)
 	})
 	if len(items) == 0 {
 		return nil, errors.New("forum list contains no readable topics")
-	}
-	return items, nil
-}
-
-/*
-pageItems
-@Description 先定位商品区，再按卡片拆分。只有整页代表一个活动时才留空 item_selector。
-@Create ShirakawaTyu 2026-12-09 23:51:40
-@Param data []byte 原始响应内容
-@Param base *url.URL 页面最终地址，用于解析相对链接
-@Param source Source 当前来源配置
-@Return items []sourceItem 解析成功的候选条目
-@Return err error 失败原因，成功为 nil
-@Modify description 支持多级标题与 data-plan 标识，减少卡片重排影响。
-*/
-func pageItems(data []byte, base *url.URL, source Source) ([]sourceItem, error) {
-	page, err := goquery.NewDocumentFromReader(bytes.NewReader(data))
-	if err != nil {
-		return nil, err
-	}
-	root := page.Find(firstText(source.ContentSelector, "main, article")).First()
-	if root.Length() == 0 && source.ContentSelector == "" {
-		root = page.Find("body")
-	}
-	if root.Length() == 0 {
-		return nil, errors.New("configured page content not found")
-	}
-	parts := root
-	if source.ItemSelector != "" {
-		parts = root.Find(source.ItemSelector)
-	}
-	items := make([]sourceItem, 0, parts.Length())
-	parts.Each(func(i int, part *goquery.Selection) {
-		title := strings.TrimSpace(part.Find("h1, h2, h3, h4, h5, header").First().Text())
-		document := makeDocument(base, title, part)
-		if document.Text == "" && len(document.Images) == 0 {
-			return
-		}
-		id := "page"
-		if source.ItemSelector != "" {
-			// BuyVM 等站点用 data-plan 而非 href 标识套餐。不能因卡片排序变化而串价。
-			plan := part.Find("[data-plan]").AddBackFiltered("[data-plan]").First()
-			id = firstText(part.AttrOr("id", ""), itemProductID(document.Links), plan.AttrOr("data-plan", ""), title, fmt.Sprintf("item-%d", i))
-		}
-		items = append(items, sourceItem{ID: id, Title: title, Document: document})
-	})
-	if len(items) == 0 {
-		return nil, errors.New("page contains no readable products")
 	}
 	return items, nil
 }

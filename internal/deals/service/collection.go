@@ -23,12 +23,13 @@ import (
 
 // Pipeline 同一 SQLite 库上共享配置的采集、发布和复查任务。
 type Pipeline struct {
+	reasoningEffort                 string              // 管理员设置，入队时快照到任务
 	campaignNames                   map[string]string   // 仅明确指定的单活动落地页使用固定名称
 	syncMu                          sync.Mutex          // 避免并发重复对账
 	store                           *store.Store        // 活动和采集状态的持久化入口
 	settings                        Settings            // 当前生效的只读配置
 	collector                       collector           // 来源抓取器
-	extractor                       extractor           // 私有模型客户端
+	tasks                           taskClient          // 异步任务客户端
 	sourceByID                      map[string]Source   // 按来源 ID 查询工作流
 	merchantByID                    map[string]Merchant // 按商家 ID 查询条款和推广规则
 	merchantHost                    map[string]Merchant // 域名到已确认商家的映射
@@ -68,7 +69,7 @@ func Open(db *gorm.DB, settings Settings, modelURL, modelToken string, sourceCli
 	pipeline := &Pipeline{
 		store:     dealStore,
 		collector: collector{client: sourceClient},
-		extractor: newExtractor(modelURL, modelToken),
+		tasks:     newTaskClient(modelURL, modelToken),
 	}
 	pipeline.update = 30 * time.Minute
 	for name, target := range map[string]*time.Duration{"DEALS_UPDATE_INTERVAL": &pipeline.update, "DEALS_RECHECK_INTERVAL": &dealStore.Recheck, "DEALS_HIDE_AFTER": &dealStore.HideAfter} {
@@ -148,7 +149,7 @@ collectSource
 @Param box *mailbox 共享只读邮箱会话，网页源传空
 @Return err error 失败原因，成功为 nil
 @Modify description 主动切换配置时不记录来源故障。
-@Modify description 已接管的官网只登记一条入口候选，整页由 Agent 访问。
+@Modify description 官网只登记一条入口候选，整页由 Agent 访问。
 */
 func (p *Pipeline) collectSource(ctx context.Context, source Source, now time.Time, box *mailbox) error {
 	state, err := p.store.GetSourceProgress(ctx, source.ID)
@@ -158,7 +159,7 @@ func (p *Pipeline) collectSource(ctx context.Context, source Source, now time.Ti
 	if state.Disabled || now.Before(state.NextPoll) || p.store.Disabled(ctx, source.Merchant) {
 		return nil
 	}
-	if source.Kind == "page" && agentMode(source.ID) == "live" {
+	if source.Kind == "page" {
 		// 官网以入口为单位。未完成的发现任务保留原版次，防止慢任务被后续轮询覆盖。
 		key := hashText("discover", source.ID)
 		c, err := p.store.GetCandidate(ctx, key)
@@ -173,7 +174,7 @@ func (p *Pipeline) collectSource(ctx context.Context, source Source, now time.Ti
 			}
 		}
 		state.NextPoll = now.Add(source.pollInterval(p.update))
-		return p.store.SaveSourceProgress(ctx, state)
+		return p.store.ScheduleDiscovery(ctx, state)
 	}
 	var items []sourceItem
 	var cursor string

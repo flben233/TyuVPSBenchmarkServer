@@ -3,7 +3,6 @@ package test
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -68,13 +67,13 @@ func openDealsTestDB(t *testing.T) *gorm.DB {
 }
 
 /*
-TestDealsRackNerdCollectsPriceSection
-@Description 验证只采集实际套餐卡片并保留价格和商品直链。
+TestDealsRackNerdDiscoverySelector
+@Description 只提交一个官网入口，传递定位套餐卡片的选择器。
 @Create ShirakawaTyu 2026-12-09 23:51:40
 @Param t *testing.T 测试上下文
 @Modify description 显式载入示例工作流。
 */
-func TestDealsRackNerdCollectsPriceSection(t *testing.T) {
+func TestDealsRackNerdDiscoverySelector(t *testing.T) {
 	registry, err := service.LoadSettings("../docs/deals/sources.example.json")
 	if err != nil {
 		t.Fatal(err)
@@ -88,30 +87,32 @@ func TestDealsRackNerdCollectsPriceSection(t *testing.T) {
 	}
 	registry.Sources = []service.Source{source}
 
-	const page = `<section id="plans"><article class="sn-plan">
-<h3>1 GB KVM VPS</h3><p><span>$</span>21.99<small>/year</small></p>
-<a href="https://my.racknerd.com/cart.php?a=add&amp;pid=952">Order now</a>
-</article></section><main class="ccp-main">Control panel preview</main>`
-	sourceClient := &http.Client{Transport: dealsTransport(func(req *http.Request) (*http.Response, error) {
-		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(page)), Request: req}, nil
-	})}
+	api := taskServer(t, func(b testBatch, item testItem) (any, []model.Document) {
+		if b.Type != "discover" || b.Selector != "article.sn-plan" || len(item.URLs) != 1 || item.URLs[0] != source.URL {
+			t.Error("missing page selector or entry URL")
+		}
+		return []map[string]any{{"merchant": "RackNerd", "plan": "KVM", "price": "21.99", "currency": "USD", "billing_months": 12, "evidence_url": source.URL, "quote": "$21.99/year"}}, nil
+	})
+	defer api.Close()
 	db := openDealsTestDB(t)
-	pipeline, err := service.Open(db, registry, "", "", sourceClient)
+	pipeline, err := service.Open(db, registry, api.URL, "internal", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	pipeline.Collect(context.Background(), time.Now())
-	var candidate model.Candidate
-	if err := db.First(&candidate).Error; err != nil {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	pipeline.Collect(ctx, now)
+	if err := pipeline.Publish(ctx, now); err != nil {
 		t.Fatal(err)
 	}
-	text := candidate.Document.Text
-	if !strings.Contains(text, "21.99") || !strings.Contains(text, "/year") || strings.Contains(text, "Control panel preview") {
-		t.Fatalf("expected the actual price section, got %q", text)
+	syncTasks(t, pipeline)
+	var task model.AgentTask
+	if err := db.First(&task).Error; err != nil || task.State != "partial" || task.Items[0].Status != "retry" {
+		t.Fatalf("discovery without MCP evidence must retry: %v", err)
 	}
-	if len(candidate.Document.Links) != 1 ||
-		candidate.Document.Links[0] != "https://my.racknerd.com/cart.php?a=add&pid=952" {
-		t.Fatalf("expected the product link, got %v", candidate.Document.Links)
+	var progress model.SourceProgress
+	if err := db.First(&progress).Error; err != nil || progress.LastSuccess != nil || progress.Failures != 1 {
+		t.Fatalf("false discovery success: %v", err)
 	}
 }
 
@@ -151,12 +152,12 @@ func TestDealsForumSharedTopic(t *testing.T) {
 	}
 	first := collect(now)
 	retry := now.Add(15 * time.Minute)
-	if err := db.Model(&first).Updates(map[string]any{"retry_after": retry, "resume": []byte("checkpoint")}).Error; err != nil {
+	if err := db.Model(&first).Update("retry_after", retry).Error; err != nil {
 		t.Fatal(err)
 	}
 	active = "/community"
 	same := collect(now.Add(6 * time.Minute))
-	if same.SourceID != first.SourceID || same.Hash != first.Hash || !same.RetryAfter.Equal(retry) || string(same.Resume) != "checkpoint" {
+	if same.SourceID != first.SourceID || same.Hash != first.Hash || !same.RetryAfter.Equal(retry) {
 		t.Fatal("an overlapping feed changed ownership or reset retry progress")
 	}
 	if err := db.Model(&first).Update("processed_hash", first.Hash).Error; err != nil {
@@ -166,7 +167,7 @@ func TestDealsForumSharedTopic(t *testing.T) {
 		t.Fatal("an unchanged post was requeued")
 	}
 	price = "15"
-	if changed := collect(now.Add(18 * time.Minute)); changed.Hash == first.Hash || !changed.RetryAfter.IsZero() || len(changed.Resume) != 0 {
+	if changed := collect(now.Add(18 * time.Minute)); changed.Hash == first.Hash || !changed.RetryAfter.IsZero() {
 		t.Fatal("a real price change must invalidate the old progress")
 	}
 }
@@ -211,23 +212,13 @@ func TestDealsLETUsesFirstPostTime(t *testing.T) {
 		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
 	})}
 	var calls atomic.Int32
-	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+	model := taskServer(t, func(input testBatch, item testItem) (any, []model.Document) {
 		calls.Add(1)
-		var input struct {
-			AsOf      time.Time `json:"as_of"`
-			Documents []struct {
-				URL         string    `json:"url"`
-				PublishedAt time.Time `json:"published_at"`
-			} `json:"documents"`
+		if doc := item.Document; doc.URL != "https://lowendtalk.com/discussion/22/recent" || doc.PublishedAt == nil || !doc.PublishedAt.Equal(fresh) || !input.AsOf.Equal(now) {
+			t.Error("expected the new thread with its first-post time and the batch time")
 		}
-		if err := json.NewDecoder(req.Body).Decode(&input); err != nil || len(input.Documents) != 1 {
-			t.Errorf("unexpected model input: %+v, %v", input, err)
-		} else if doc := input.Documents[0]; doc.URL != "https://lowendtalk.com/discussion/22/recent" ||
-			!doc.PublishedAt.Equal(fresh) || !input.AsOf.Equal(now) {
-			t.Errorf("expected the new thread with its first-post time and the batch time: %+v", input)
-		}
-		_, _ = w.Write([]byte(`{"offers":[{"merchant":"Vendor","plan":"VPS","price":"12.99","currency":"USD","billing_months":12,"availability":"expired","evidence_url":"https://lowendtalk.com/discussion/22/recent","quote":"VPS $12.99 / year until tomorrow"}]}`))
-	}))
+		return []map[string]any{{"merchant": "Vendor", "plan": "VPS", "price": "12.99", "currency": "USD", "billing_months": 12, "availability": "expired", "expires_at": fresh.Format(time.RFC3339), "evidence_url": item.Document.URL, "quote": "VPS $12.99 / year until tomorrow"}}, nil
+	})
 	defer model.Close()
 	pipeline, err := service.Open(openDealsTestDB(t), service.Settings{Sources: []service.Source{source}}, model.URL, "test-internal", sourceClient)
 	if err != nil {
@@ -238,6 +229,7 @@ func TestDealsLETUsesFirstPostTime(t *testing.T) {
 	if err := pipeline.Publish(ctx, now); err != nil {
 		t.Fatal(err)
 	}
+	syncTasks(t, pipeline)
 	if calls.Load() != 1 {
 		t.Fatalf("only the new thread should reach the model, got %d calls", calls.Load())
 	}
@@ -247,7 +239,11 @@ func TestDealsLETUsesFirstPostTime(t *testing.T) {
 	tomorrow := now.Add(24 * time.Hour)
 	lastReply.Store(tomorrow.Unix())
 	pipeline.Collect(ctx, tomorrow)
-	if err := pipeline.Publish(ctx, tomorrow); err != nil || calls.Load() != 1 {
+	if err := pipeline.Publish(ctx, tomorrow); err != nil {
+		t.Fatal(err)
+	}
+	syncTasks(t, pipeline)
+	if calls.Load() != 1 {
 		t.Fatalf("a newer reply must not reprocess the original post: calls=%d, err=%v", calls.Load(), err)
 	}
 }
@@ -275,7 +271,7 @@ func TestDealsPipeline(t *testing.T) {
 			{ID: "telegram", Name: "Vendor Telegram", Kind: "telegram", URL: "https://t.me/s/vendor", Merchant: "vendor", Interval: "1m"},
 		},
 	}
-	var updated, soldOut, sourceFails, modelReady atomic.Bool
+	var updated, soldOut, sourceFails atomic.Bool
 	var modelCalls atomic.Int32
 	sourceClient := &http.Client{Transport: dealsTransport(func(req *http.Request) (*http.Response, error) {
 		body := `<rss version="2.0"><channel><item><guid>42</guid><title>Two VPS specials</title>
@@ -283,17 +279,6 @@ func TestDealsPipeline(t *testing.T) {
 <description><![CDATA[<p>Edge VPS $12.99 / year</p><p>Starter VPS $3 / month</p>
 <a href="` + strings.ReplaceAll(testProduct, "&", "&amp;") + `">Buy Edge</a>]]></description></item></channel></rss>`
 		switch req.URL.Hostname() {
-		case "billing.vendor.test":
-			price := "12.99"
-			if updated.Load() {
-				price = "14.99"
-			}
-			headline := "Edge VPS $" + price + " / year"
-			if soldOut.Load() {
-				headline = "Edge VPS Sold out"
-			}
-			body = `<main><p>` + headline + `</p>
-<a href="` + strings.ReplaceAll(testProduct, "&", "&amp;") + `">Buy Edge</a></main>`
 		case "t.me":
 			body = `<div class="tgme_widget_message" data-post="vendor/41">
 <time datetime="2026-12-08T12:00:00Z"></time>
@@ -306,26 +291,21 @@ func TestDealsPipeline(t *testing.T) {
 		}
 		return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
 	})}
-	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	api := taskServer(t, func(b testBatch, item testItem) (any, []model.Document) {
 		modelCalls.Add(1)
-		if r.URL.Path != "/internal/deals/extract" || r.Header.Get("Authorization") != "Bearer test-internal" {
-			t.Errorf("unexpected model request: %s %s", r.Method, r.URL.Path)
-			w.WriteHeader(http.StatusUnauthorized)
-			return
+		doc := item.Document
+		var pages []model.Document
+		if b.Type == "discover" {
+			text := "Edge VPS $12.99 / year"
+			if updated.Load() {
+				text = "Edge VPS $14.99 / year"
+			}
+			if soldOut.Load() {
+				text = "Edge VPS Sold out"
+			}
+			doc = model.Document{URL: item.URLs[0], Text: text, Links: []string{testProduct}}
+			pages = []model.Document{doc}
 		}
-		if !modelReady.Load() {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
-		}
-		var input struct {
-			Documents []model.Document `json:"documents"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&input); err != nil || len(input.Documents) == 0 {
-			t.Errorf("invalid extraction request: %v", err)
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		doc := input.Documents[0]
 		price := "12.99"
 		if strings.Contains(doc.Text, "$14.99") {
 			price = "14.99"
@@ -347,31 +327,33 @@ func TestDealsPipeline(t *testing.T) {
 				"billing_months": 1, "evidence_url": doc.URL, "quote": "Starter VPS $3 / month",
 			})
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"offers": offers})
-	}))
-	defer model.Close()
-	open := func() *service.Pipeline {
-		pipeline, err := service.Open(db, settings, model.URL, "test-internal", sourceClient)
+		return offers, pages
+	})
+	defer api.Close()
+	open := func(token string) *service.Pipeline {
+		pipeline, err := service.Open(db, settings, api.URL, token, sourceClient)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return pipeline
 	}
 	ctx := context.Background()
-	pipeline := open()
+	pipeline := open("")
 	before := time.Date(2026, 12, 9, 0, 50, 0, 0, time.UTC)
 	morning := before.Add(10 * time.Minute)
 	filter := request.ListDealsRequest{Page: 1, PageSize: 10}
 	pipeline.Collect(ctx, before)
-	if err := pipeline.Publish(ctx, before); err == nil || modelCalls.Load() != 1 {
-		t.Fatalf("unavailable model should defer the item: calls=%d, err=%v", modelCalls.Load(), err)
+	if err := pipeline.Publish(ctx, before); err != nil {
+		t.Fatal(err)
 	}
-
-	modelReady.Store(true)
-	pipeline = open() // Reload the batch and pending candidates from SQLite.
+	if err := pipeline.SyncTasks(ctx); err == nil || modelCalls.Load() != 0 {
+		t.Fatal("unavailable agent must leave the task pending")
+	}
+	pipeline = open("test-internal")
 	if err := pipeline.Publish(ctx, morning.Add(16*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
+	syncTasks(t, pipeline)
 	offers, total, err := pipeline.List(ctx, filter, morning)
 	if err != nil || total != 2 || len(offers) != 2 {
 		t.Fatalf("want two distinct offers after retry, got %+v, %d, %v", offers, total, err)
@@ -390,7 +372,11 @@ func TestDealsPipeline(t *testing.T) {
 	}
 	calls := modelCalls.Load()
 	pipeline.Collect(ctx, morning.Add(18*time.Minute))
-	if err := pipeline.Publish(ctx, morning.Add(18*time.Minute)); err != nil || modelCalls.Load() != calls {
+	if err := pipeline.Publish(ctx, morning.Add(18*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	syncTasks(t, pipeline)
+	if modelCalls.Load() != calls {
 		t.Fatalf("unchanged sources should not invoke the model again: calls=%d, err=%v", modelCalls.Load(), err)
 	}
 
@@ -402,13 +388,18 @@ func TestDealsPipeline(t *testing.T) {
 	sourceFails.Store(false)
 	updated.Store(true)
 	pipeline.Collect(ctx, morning.Add(time.Hour))
-	if err := pipeline.Publish(ctx, morning.Add(time.Hour)); err != nil || modelCalls.Load() != calls+1 {
+	if err := pipeline.Publish(ctx, morning.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	syncTasks(t, pipeline)
+	if modelCalls.Load() != calls+1 {
 		t.Fatalf("the next price change should publish within the hour: calls=%d, err=%v", modelCalls.Load(), err)
 	}
 	nextMorning := morning.Add(24 * time.Hour)
 	if err := pipeline.Publish(ctx, nextMorning); err != nil {
 		t.Fatal(err)
 	}
+	syncTasks(t, pipeline)
 	offers, total, err = pipeline.List(ctx, filter, nextMorning)
 	if err != nil || total != 1 || len(offers) != 1 || offers[0].ID != offer.ID || offers[0].Price != "14.99" {
 		t.Fatalf("new price should update the existing offer: %+v, %d, %v", offers, total, err)
@@ -419,6 +410,7 @@ func TestDealsPipeline(t *testing.T) {
 	if err := pipeline.Publish(ctx, lastMorning); err != nil {
 		t.Fatal(err)
 	}
+	syncTasks(t, pipeline)
 	if _, total, err := pipeline.List(ctx, filter, lastMorning); err != nil || total != 0 {
 		t.Fatalf("exact product sold out without a new price: total=%d, err=%v", total, err)
 	}

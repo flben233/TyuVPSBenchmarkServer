@@ -111,7 +111,11 @@ class Queue:
     def submit(self, batch):
         if len(set(i.id for i in batch.items)) != len(batch.items):
             raise HTTPException(422, "duplicate item")
-        payload = json.dumps(batch.model_dump(mode="json"), sort_keys=True, ensure_ascii=False)
+        # Preserve idempotency for tasks submitted before reasoning overrides existed.
+        data = batch.model_dump(mode="json")
+        if not batch.reasoning_effort:
+            data.pop("reasoning_effort")
+        payload = json.dumps(data, sort_keys=True, ensure_ascii=False)
         digest = hashlib.sha256(payload.encode()).hexdigest()
         old = self.db.execute("SELECT digest FROM jobs WHERE id=?", (batch.task_id,)).fetchone()
         if old:

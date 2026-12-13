@@ -2,8 +2,6 @@ package service
 
 import (
 	"context"
-	"errors"
-	"log"
 	"regexp"
 	"slices"
 	"strconv"
@@ -21,7 +19,7 @@ Publish
 @Param now time.Time 本轮处理时间
 @Return err error 失败原因，成功为 nil
 @Modify description 导入时中止旧版提取任务。
-@Modify description 先按来源组批投递 Agent，只在未切换或对照来源运行旧流程。
+@Modify description 按来源将候选持久入队，发布由异步任务对账完成。
 */
 func (p *Pipeline) Publish(ctx context.Context, now time.Time) error {
 	if !p.publishMu.TryLock() {
@@ -52,76 +50,7 @@ func (p *Pipeline) Publish(ctx context.Context, now time.Time) error {
 		}
 		enabled = append(enabled, c)
 	}
-	enabled, err = p.batchCandidates(ctx, enabled, now.UTC())
-	if err != nil {
-		return err
-	}
-	skip, err := p.screen(ctx, enabled, now)
-	if err != nil {
-		return err
-	}
-	for _, candidate := range enabled {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		source, configured := p.sourceByID[candidate.SourceID]
-		if !configured || skip[candidate.Key] {
-			if err := p.store.Publish(ctx, candidate, nil); err != nil {
-				return err
-			}
-			continue
-		}
-		items, err := p.extractCandidate(ctx, source, candidate, now.UTC())
-		if err == nil {
-			if err := p.store.Publish(ctx, candidate, items); err != nil {
-				return err
-			}
-			continue
-		}
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if errors.Is(err, errBudget) {
-			return err
-		}
-		if err := p.store.ScheduleRetry(ctx, candidate, now.UTC().Add(15*time.Minute)); err != nil {
-			return err
-		}
-		if errors.Is(err, errModelUnavailable) {
-			return err
-		}
-		log.Printf("deals extract %s: %v", source.ID, err)
-	}
-	return nil
-}
-
-/*
-extractCandidate
-@Description 将候选快照、首发时间和当前核验时间组装为首轮提取请求。
-@Create ShirakawaTyu 2026-12-09 23:51:40
-@Param ctx context.Context 请求上下文和取消信号
-@Param source Source 当前来源配置
-@Param candidate model.Candidate 当前候选及其内容版本
-@Param now time.Time 本轮处理时间
-@Return items []model.OfferWithEvidence 已通过证据检查的报价
-@Return err error 失败原因，成功为 nil
-*/
-func (p *Pipeline) extractCandidate(ctx context.Context, source Source, candidate model.Candidate, now time.Time) ([]model.OfferWithEvidence, error) {
-	document := candidate.Document
-	if document.Links == nil {
-		document.Links = []string{}
-	}
-	if !candidate.PublishedAt.IsZero() {
-		published := candidate.PublishedAt.UTC()
-		document.PublishedAt = &published
-	}
-	request := extractionRequest{
-		AsOf:              now.UTC(),
-		Documents:         []model.Document{document},
-		MerchantHint:      p.merchantByID[source.Merchant].Name,
-		VerificationLinks: make([]string, 0),
-	}
-	return p.explore(ctx, source, candidate, request)
+	return p.batchCandidates(ctx, enabled, now.UTC())
 }
 
 /*
@@ -146,114 +75,108 @@ func observedLink(links []string, requested string) string {
 }
 
 var (
+	discountText = regexp.MustCompile(`(?i)([0-9]+(?:\.[0-9]+)?\s*(?:%|折)|优惠码|coupon|promo code|black friday|特价|补货)`)
 	moneyPattern = regexp.MustCompile(`[0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?`)
 	currencyCode = regexp.MustCompile(`^[A-Z]{3}$`)
 	soldOutText  = regexp.MustCompile(`(?i)(sold[\s-]+out|out of stock|\b0 in stock|售罄|缺货|库存[：: ]*0\b)`)
 )
 
 /*
-acceptOffers
+acceptOffer
 @Description 逐条核对证据、币种账期、库存和商家归属，过滤无法支持的模型输出。
 @Create ShirakawaTyu 2026-12-09 23:51:40
 @Param source Source 当前来源配置
 @Param candidate model.Candidate 当前候选及其内容版本
-@Param documents []model.Document 可供引用的文档
-@Param offers []extractedOffer 模型提出的报价
+@Param document model.Document 匹配引用地址的证据快照
+@Param draft extractedOffer 模型提出的报价
 @Param now time.Time 本轮处理时间
-@Param merchants map[string]Merchant 按域名索引的商家
-@Return items []model.OfferWithEvidence 已通过证据检查的报价
+@Return offer *model.OfferWithEvidence 已通过证据检查的报价，证据不足返回 nil
 @Modify description 对已配置固定名称的官网专页统一跨来源活动名。
 */
-func (p *Pipeline) acceptOffers(source Source, candidate model.Candidate, documents []model.Document, offers []extractedOffer, now time.Time, merchants map[string]Merchant) []model.OfferWithEvidence {
-	results := make([]model.OfferWithEvidence, 0, len(offers))
-	for _, draft := range offers {
-		index := slices.IndexFunc(documents, func(doc model.Document) bool { return doc.URL == draft.EvidenceURL })
-		if index < 0 || strings.TrimSpace(draft.Plan) == "" {
-			continue
-		}
-		document := documents[index]
-		quote := strings.Join(strings.Fields(draft.Quote), " ")
-		text := strings.Join(strings.Fields(document.Text), " ")
-		fromImage := draft.Image > 0 && draft.Image <= len(document.Images)
-		evidence := text
-		if fromImage {
-			evidence = quote
-		}
-		if quote == "" || (!fromImage && !strings.Contains(text, quote)) ||
-			(draft.Coupon != "" && !strings.Contains(evidence, draft.Coupon)) {
-			continue
-		}
-		if draft.Price != "" && !containsPrice(quote, draft.Price) {
-			if !model.IsInactive(draft.Availability) {
-				continue
-			}
-			draft.Price = ""
-		}
-		if draft.RenewalPrice != "" && !containsPrice(text, draft.RenewalPrice) && !(fromImage && containsPrice(quote, draft.RenewalPrice)) {
-			draft.RenewalPrice, draft.RenewalCurrency, draft.RenewalMonths = "", "", nil
-		}
-		merchant, kind := p.identifyMerchant(source, candidate.Author, document, draft.Merchant)
-		// 转发文案经常把套餐名当作活动名。只有管理员明确标记的官网专页可统一名称，
-		// 没有明示期次的专页使用原始年份，避免转发者把套餐名或“常年”当作期次。
-		if kind == "website" {
-			if name := p.campaignNames[canonicalURL(document.URL)]; name != "" {
-				draft.Campaign = name
-				if !strings.Contains(labelKey(evidence), labelKey(draft.Edition)) {
-					draft.Edition = ""
-				}
-			}
-		}
-		if kind == "email" && (!draft.PublicPromotion || privateSubject.MatchString(quote) || privateLine.MatchString(quote)) {
-			continue
-		}
-		general := draft.Price == "" && !model.IsInactive(draft.Availability) && (draft.Coupon != "" || discountText.MatchString(quote))
-		if merchant.Name == "" || (draft.Price == "" && !general && !model.IsInactive(draft.Availability)) {
-			continue
-		}
-		draft.PurchaseURL = findPurchaseURL(draft.PurchaseURL, document)
-		if u, ok := publicURL(draft.PurchaseURL); ok && len(merchant.Hosts) > 0 && !slices.Contains(merchant.Hosts, u.Hostname()) {
-			draft.PurchaseURL = ""
-		}
-		if draft.Availability == "sold_out" && !soldOutText.MatchString(quote) {
-			continue
-		}
-		if draft.Availability == "expired" && !endedText.MatchString(quote) {
-			at, err := time.Parse(time.RFC3339, draft.ExpiresAt)
-			if err != nil || at.After(now) {
-				continue
-			}
-		}
-		completeTerms := draft.BillingMonths != nil && *draft.BillingMonths >= 0 &&
-			*draft.BillingMonths <= 120 && currencyCode.MatchString(draft.Currency)
-		if !completeTerms && !general && !model.IsInactive(draft.Availability) {
-			continue
-		}
-		if !completeTerms {
-			draft.BillingMonths = nil
-		}
-		host := ""
-		if kind == "community" && p.merchantByID[merchant.ID].ID == "" {
-			if u, ok := publicURL(observedLink(document.Links, draft.OfficialURL)); ok && !slices.Contains([]string{"t.me", "bit.ly", "t.co", "tinyurl.com", "github.com", "linktr.ee"}, u.Hostname()) && !slices.Contains(source.allowedHosts(), u.Hostname()) && verificationPage(u) && !strings.Contains(strings.ToLower(u.RawQuery), "aff") {
-				host = u.Hostname()
-				if known := merchants[host]; known.ID != "" {
-					merchant = known
-				} else {
-					// Different domains can advertise under the same display name.
-					merchant.ID = "auto:" + strings.TrimPrefix(host, "www.")
-				}
-				if target, valid := publicURL(draft.PurchaseURL); !valid || target.Hostname() != host {
-					draft.PurchaseURL = u.String()
-				}
-			}
-		}
-		result := prepareOffer(merchant, kind, source, candidate, document, draft, quote, now)
-		result.Host = host
-		if fromImage {
-			result.Evidence.View = "image:" + strconv.Itoa(draft.Image)
-		}
-		results = append(results, result)
+func (p *Pipeline) acceptOffer(source Source, candidate model.Candidate, document model.Document, draft extractedOffer, now time.Time) *model.OfferWithEvidence {
+	if strings.TrimSpace(draft.Plan) == "" {
+		return nil
 	}
-	return results
+	quote := strings.Join(strings.Fields(draft.Quote), " ")
+	text := strings.Join(strings.Fields(document.Text), " ")
+	fromImage := draft.Image > 0 && draft.Image <= len(document.Images)
+	evidence := text
+	if fromImage {
+		evidence = quote
+	}
+	if quote == "" || (!fromImage && !strings.Contains(text, quote)) ||
+		(draft.Coupon != "" && !strings.Contains(evidence, draft.Coupon)) {
+		return nil
+	}
+	if draft.Price != "" && !containsPrice(quote, draft.Price) {
+		if !model.IsInactive(draft.Availability) {
+			return nil
+		}
+		draft.Price = ""
+	}
+	if draft.RenewalPrice != "" && !containsPrice(text, draft.RenewalPrice) && !(fromImage && containsPrice(quote, draft.RenewalPrice)) {
+		draft.RenewalPrice, draft.RenewalCurrency, draft.RenewalMonths = "", "", nil
+	}
+	merchant, kind := p.identifyMerchant(source, candidate.Author, document, draft.Merchant)
+	// 转发文案经常把套餐名当作活动名。只有管理员明确标记的官网专页可统一名称，
+	// 没有明示期次的专页使用原始年份，避免转发者把套餐名或“常年”当作期次。
+	if kind == "website" {
+		if name := p.campaignNames[canonicalURL(document.URL)]; name != "" {
+			draft.Campaign = name
+			if !strings.Contains(labelKey(evidence), labelKey(draft.Edition)) {
+				draft.Edition = ""
+			}
+		}
+	}
+	if kind == "email" && (!draft.PublicPromotion || privateSubject.MatchString(quote) || privateLine.MatchString(quote)) {
+		return nil
+	}
+	general := draft.Price == "" && !model.IsInactive(draft.Availability) && (draft.Coupon != "" || discountText.MatchString(quote))
+	if merchant.Name == "" || (draft.Price == "" && !general && !model.IsInactive(draft.Availability)) {
+		return nil
+	}
+	draft.PurchaseURL = findPurchaseURL(draft.PurchaseURL, document)
+	if u, ok := publicURL(draft.PurchaseURL); ok && len(merchant.Hosts) > 0 && !slices.Contains(merchant.Hosts, u.Hostname()) {
+		draft.PurchaseURL = ""
+	}
+	if draft.Availability == "sold_out" && !soldOutText.MatchString(quote) {
+		return nil
+	}
+	if draft.Availability == "expired" && !endedText.MatchString(quote) {
+		at, err := time.Parse(time.RFC3339, draft.ExpiresAt)
+		if err != nil || at.After(now) {
+			return nil
+		}
+	}
+	completeTerms := draft.BillingMonths != nil && *draft.BillingMonths >= 0 &&
+		*draft.BillingMonths <= 120 && currencyCode.MatchString(draft.Currency)
+	if !completeTerms && !general && !model.IsInactive(draft.Availability) {
+		return nil
+	}
+	if !completeTerms {
+		draft.BillingMonths = nil
+	}
+	host := ""
+	if kind == "community" && p.merchantByID[merchant.ID].ID == "" {
+		if u, ok := publicURL(observedLink(document.Links, draft.OfficialURL)); ok && !slices.Contains([]string{"t.me", "bit.ly", "t.co", "tinyurl.com", "github.com", "linktr.ee"}, u.Hostname()) && !slices.Contains(source.allowedHosts(), u.Hostname()) && verificationPage(u) && !strings.Contains(strings.ToLower(u.RawQuery), "aff") {
+			host = u.Hostname()
+			if known := p.merchantHost[host]; known.ID != "" {
+				merchant = known
+			} else {
+				// Different domains can advertise under the same display name.
+				merchant.ID = "auto:" + strings.TrimPrefix(host, "www.")
+			}
+			if target, valid := publicURL(draft.PurchaseURL); !valid || target.Hostname() != host {
+				draft.PurchaseURL = u.String()
+			}
+		}
+	}
+	result := prepareOffer(merchant, kind, source, candidate, document, draft, quote, now)
+	result.Host = host
+	if fromImage {
+		result.Evidence.View = "image:" + strconv.Itoa(draft.Image)
+	}
+	return &result
 }
 
 /*

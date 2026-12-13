@@ -16,23 +16,22 @@ Registry
 @Description 返回唯一生效的配置。新库没有配置时返回空字符串。
 @Create OpenCode 2026-12-12 20:11:26
 @Param ctx context.Context 请求上下文和取消信号
-@Return content string 生效清单 JSON，新库为空字符串
+@Return row model.SourceRegistry 生效清单及运行设置
 @Return err error 失败原因，成功为 nil
 */
-func (s *Store) Registry(ctx context.Context) (string, error) {
+func (s *Store) Registry(ctx context.Context) (model.SourceRegistry, error) {
 	var row model.SourceRegistry
 	err := s.db.WithContext(ctx).Where("id = ?", 1).Limit(1).Find(&row).Error
-	return row.Content, err
+	return row, err
 }
 
 // RegistryUpdate 将同一次清单替换涉及的配置、域名归属和重采范围一起提交。
 type RegistryUpdate struct {
-	Content          string            // 已校验的完整清单 JSON
-	Vendors          []model.Vendor    // 要写入注册表的人工商家
-	Owners           map[string]string // 主域名和附加域名对应的商家 ID
-	Reset            []string          // 已删除或需重新采集的来源 ID
-	ResetCheckpoints bool              // 旧链接的官网归属已变化，不再信任之前的下钻结果
-	SourceCount      int               // 审计日志中的来源数量
+	Content     string            // 已校验的完整清单 JSON
+	Vendors     []model.Vendor    // 要写入注册表的人工商家
+	Owners      map[string]string // 主域名和附加域名对应的商家 ID
+	Reset       []string          // 已删除或需重新采集的来源 ID
+	SourceCount int               // 审计日志中的来源数量
 }
 
 /*
@@ -78,13 +77,8 @@ func (s *Store) ReplaceRegistry(ctx context.Context, actor int64, update Registr
 				return err
 			}
 		}
-		// 社区来源可以跨商家跟进。撤销域名授权后允许从原候选重试，但不能重放旧的官网证据。
-		if update.ResetCheckpoints {
-			if err := tx.Model(&model.Candidate{}).Where("resume IS NOT NULL").Update("resume", nil).Error; err != nil {
-				return err
-			}
-		}
-		if err := tx.Save(&model.SourceRegistry{ID: 1, Content: update.Content}).Error; err != nil {
+		upsert := clause.OnConflict{Columns: []clause.Column{{Name: "id"}}, DoUpdates: clause.AssignmentColumns([]string{"content", "updated_at"})}
+		if err := tx.Clauses(upsert).Create(&model.SourceRegistry{ID: 1, Content: update.Content}).Error; err != nil {
 			return err
 		}
 		if actor == 0 {

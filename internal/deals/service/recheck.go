@@ -2,8 +2,6 @@ package service
 
 import (
 	"context"
-	"errors"
-	"os"
 	"regexp"
 	"slices"
 	"strconv"
@@ -29,7 +27,7 @@ Recheck
 @Param now time.Time 本轮处理时间
 @Return err error 失败原因，成功为 nil
 @Modify description 复查期间固定来源配置，导入时取消旧任务。
-@Modify description 按商家和来源拆分批量 Agent 与旧版复查。
+@Modify description 按商家和来源组批异步复查。
 */
 func (p *Pipeline) Recheck(ctx context.Context, now time.Time) error {
 	if !p.recheckMu.TryLock() {
@@ -43,33 +41,7 @@ func (p *Pipeline) Recheck(ctx context.Context, now time.Time) error {
 	if err != nil {
 		return err
 	}
-	rows, err = p.batchReviews(ctx, rows, now)
-	if err != nil {
-		return err
-	}
-	cache := map[string]model.Document{}
-	for _, c := range rows {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		result, err := p.review(ctx, c, now, cache)
-		if errors.Is(err, errBudget) {
-			return err
-		}
-		if err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			result = store.Review{Verdict: "unknown", Reason: "核验服务暂不可用"}
-		}
-		if e := p.store.Reviewed(ctx, c, result, now); e != nil {
-			return e
-		}
-		if errors.Is(err, errModelUnavailable) {
-			return err
-		}
-	}
-	return nil
+	return p.batchReviews(ctx, rows, now)
 }
 
 // reviewOption 带本地明细 ID 的复查输入。
@@ -80,135 +52,8 @@ type reviewOption struct {
 }
 
 /*
-review
-@Description 只采信本轮证据及当前活动的套餐 ID。无法确认券码、登录限制或条件不符时返回 unknown。
-@Create ShirakawaTyu 2026-12-12 15:44:19
-@Param ctx context.Context 请求上下文和取消信号
-@Param c model.Campaign 当前活动
-@Param now time.Time 本轮处理时间
-@Param cache map[string]model.Document 本轮共享的页面快照
-@Return result store.Review 活动与明细的核验结果
-@Return err error 失败原因，成功为 nil
-@Modify description 不再通过已移除的来源访问上游页面。
-@Modify description 将复查证据核验交给共用的 validateReview。
-*/
-func (p *Pipeline) review(ctx context.Context, c model.Campaign, now time.Time, cache map[string]model.Document) (store.Review, error) {
-	unknown := store.Review{Verdict: "unknown", Reason: "缺少当前活动的有效证据"}
-	rows, err := p.store.Options(ctx, []uint{c.ID})
-	if err != nil {
-		return unknown, err
-	}
-	var ids []uint
-	var opts []reviewOption
-	for _, o := range rows {
-		ids = append(ids, o.ID)
-		opts = append(opts, reviewOption{o.ID, o.Terms, o.Availability})
-	}
-	ev, err := p.store.ListEvidence(ctx, ids)
-	if err != nil {
-		return unknown, err
-	}
-	vendor, err := p.store.Vendor(ctx, c.MerchantID)
-	if err != nil {
-		return unknown, err
-	}
-	hosts := p.merchantByID[c.MerchantID].Hosts
-	if len(hosts) == 0 && vendor.Host != "" {
-		hosts = []string{vendor.Host}
-	}
-	var docs []model.Document
-	var src Source
-	var cartURL string
-	var cartOption uint
-	add := func(raw, view string) {
-		u, ok := publicURL(raw)
-		if strings.HasPrefix(view, "image:") {
-			view = ""
-		}
-		if !ok || len(docs) >= 4 || !slices.Contains(hosts, u.Hostname()) || !verificationPage(u) || slices.ContainsFunc(docs, func(d model.Document) bool { return d.URL == raw && d.View == view }) {
-			return
-		}
-		cacheKey := canonicalURL(raw) + "#" + view + "#" + src.ContentSelector
-		d, hit := cache[cacheKey]
-		if !hit {
-			selector := ""
-			if src.Kind == "page" && src.URL == raw {
-				selector = src.ContentSelector
-			}
-			if view != "" {
-				d, err = p.render(ctx, src, raw, view, "")
-			} else {
-				d, err = p.collector.article(ctx, raw, selector, hosts, "")
-			}
-			if err != nil {
-				return
-			}
-			d.Official = true
-			p.images(ctx, src, &d)
-			cache[cacheKey] = d
-		}
-		docs = append(docs, d)
-	}
-	enabled := false
-	for _, e := range ev {
-		if e.SourceID != "" {
-			if _, exists := p.sourceByID[e.SourceID]; !exists {
-				continue
-			}
-			progress, err := p.store.GetSourceProgress(ctx, e.SourceID)
-			if err != nil {
-				return unknown, err
-			}
-			if progress.Disabled {
-				continue
-			}
-		}
-		enabled = true
-		if src.ID == "" || e.Kind == "website" {
-			src = p.sourceByID[e.SourceID]
-		}
-		if e.Kind == "website" || e.Kind == "manual" {
-			add(e.URL, e.View)
-			for _, parent := range e.Path {
-				add(parent, "")
-			}
-		}
-	}
-	if !enabled {
-		return unknown, nil
-	}
-	if !src.Browser {
-		for _, s := range p.settings.Sources {
-			if s.Merchant == c.MerchantID && s.Browser {
-				src.Browser = true
-				break
-			}
-		}
-	}
-	for _, o := range rows {
-		add(o.Terms.PurchaseURL, "")
-		if cartOption == 0 && o.Terms.Coupon != "" && strings.Contains(o.Terms.PurchaseURL, "/cart.php?") && src.Browser && os.Getenv("DEALS_BROWSER_URL") != "" {
-			cartOption = o.ID
-			if doc, e := p.tryCoupon(ctx, src, o.Terms); e == nil {
-				cartURL = doc.URL
-				docs = append(docs, doc)
-			}
-		}
-	}
-	if len(docs) == 0 {
-		return unknown, nil
-	}
-	var r store.Review
-	input := map[string]any{"as_of": now, "id": c.ID, "campaign": c.Title, "merchant": c.Merchant, "first_seen": c.FirstSeen, "options": opts, "documents": docs}
-	if err := p.ask(ctx, src.ID, "review", input, &r); err != nil {
-		return unknown, err
-	}
-	return validateReview(c, rows, docs, cartURL, cartOption, r), nil
-}
-
-/*
 validateReview
-@Description 新旧链路共用相同的逐项价格、库存、券码和原文证据校验。
+@Description 逐项校验复查返回的价格、库存、券码和原文证据。
 @Create OpenCode 2026-12-12
 @Param c model.Campaign 当前活动
 @Param rows []model.Offer 活动下的报价
@@ -303,38 +148,6 @@ func validateReview(c model.Campaign, rows []model.Offer, docs []model.Document,
 }
 
 /*
-tryCoupon
-@Description 匹配账期后请求匿名购物车试券，地区不符时放弃本次核验。
-@Create ShirakawaTyu 2026-12-12 15:44:19
-@Param ctx context.Context 请求上下文和取消信号
-@Param s Source 当前来源配置
-@Param t model.OfferTerms 待核验的报价条款
-@Return doc model.Document 可引用的证据快照
-@Return err error 失败原因，成功为 nil
-@Modify description 新旧购物车证据共用账期映射。
-*/
-func (p *Pipeline) tryCoupon(ctx context.Context, s Source, t model.OfferTerms) (model.Document, error) {
-	u, ok := publicURL(t.PurchaseURL)
-	if !ok {
-		return model.Document{}, errors.New("invalid product URL")
-	}
-	q := u.Query()
-	if t.BillingMonths != nil {
-		cycle := billingCycles[*t.BillingMonths]
-		if cycle == "" || (q.Get("billingcycle") != "" && !strings.EqualFold(q.Get("billingcycle"), cycle)) {
-			return model.Document{}, errors.New("unknown or conflicting billing cycle")
-		}
-		q.Set("billingcycle", cycle)
-	}
-	u.RawQuery = q.Encode()
-	doc, err := p.render(ctx, s, u.String(), "cart", t.Coupon)
-	if err == nil && t.Region != "" && !strings.Contains(labelKey(doc.BeforeCoupon+" "+doc.Text), labelKey(t.Region)) {
-		return model.Document{}, errors.New("unconfirmed cart region")
-	}
-	return doc, err
-}
-
-/*
 comparablePrice
 @Description 同时核对金额、币种、周期和券码，避免误用配置数字或月均价。
 @Create ShirakawaTyu 2026-12-12 15:44:19
@@ -375,54 +188,4 @@ quoted
 func quoted(text, quote string) bool {
 	q := strings.Join(strings.Fields(quote), " ")
 	return q != "" && strings.Contains(strings.Join(strings.Fields(text), " "), q)
-}
-
-/*
-render
-@Description 仅允许已登记域名和运营者指定的视图；验券时重建匿名加购参数，丢弃推广及会话信息。
-@Create ShirakawaTyu 2026-12-12 15:44:19
-@Param ctx context.Context 请求上下文和取消信号
-@Param s Source 当前来源配置
-@Param raw string 原始地址
-@Param view string 预先登记的浏览器视图
-@Param coupon string 匿名试用的优惠码
-@Return doc model.Document 可引用的证据快照
-@Return err error 失败原因，成功为 nil
-*/
-func (p *Pipeline) render(ctx context.Context, s Source, raw, view, coupon string) (model.Document, error) {
-	var d model.Document
-	u, ok := publicURL(raw)
-	if !ok || !s.Browser || os.Getenv("DEALS_BROWSER_URL") == "" {
-		return d, errors.New("browser disabled")
-	}
-	m := p.merchantHost[u.Hostname()]
-	if m.ID == "" || s.Merchant != "" && m.ID != s.Merchant {
-		return d, errors.New("not a registered merchant")
-	}
-	if view == "cart" {
-		if coupon == "" || !strings.HasSuffix(u.Path, "/cart.php") || u.Query().Get("pid") == "" || len(u.Query()["pid"]) != 1 || strings.Trim(u.Query().Get("pid"), "0123456789") != "" {
-			return d, errors.New("not a coupon product")
-		}
-		q := u.Query()
-		for key := range q {
-			if !slices.Contains([]string{"pid", "billingcycle", "region", "currency", "location"}, key) {
-				q.Del(key)
-			}
-		}
-		q.Set("a", "add")
-		u.RawQuery = q.Encode()
-	} else if !verificationPage(u) {
-		return d, errors.New("not a public view")
-	}
-	browser := newExtractor(os.Getenv("DEALS_BROWSER_URL"), p.extractor.token)
-	_, err := browser.call(ctx, "render", map[string]any{"url": u.String(), "hosts": m.Hosts, "selector": s.Views[view], "coupon": coupon}, &d)
-	if err != nil {
-		return d, err
-	}
-	d.Official = true
-	d.View = view
-	if view == "cart" {
-		d.URL = raw + "#cart"
-	}
-	return d, nil
 }
