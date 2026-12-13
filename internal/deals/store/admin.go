@@ -82,6 +82,7 @@ Manage
 @Param actor int64 已认证的操作人 ID
 @Param r request.Manage 管理动作及目标参数
 @Return err error 失败原因，成功为 nil
+@Modify description 支持将 Agent 思考强度设为 max。
 */
 func (s *Store) Manage(ctx context.Context, actor int64, r request.Manage) error {
 	now := time.Now().UTC()
@@ -94,7 +95,7 @@ func (s *Store) Manage(ctx context.Context, actor int64, r request.Manage) error
 			switch effort {
 			case "default":
 				effort = ""
-			case "none", "minimal", "low", "medium", "high", "xhigh":
+			case "none", "minimal", "low", "medium", "high", "xhigh", "max":
 			default:
 				return errors.New("invalid reasoning effort")
 			}

@@ -236,21 +236,22 @@ async def test_playwright_coupon_controls_and_no_replay(tmp_path, monkeypatch, s
 
 
 @pytest.mark.anyio
-async def test_deep_agent_resumes_after_skill_without_replaying(tmp_path, monkeypatch):
+@pytest.mark.parametrize("effort", ["high", "max"])
+async def test_deep_agent_resumes_after_skill_without_replaying(tmp_path, monkeypatch, effort):
     """Exercise the actual compiled graph, tool choice compatibility and SQLite saver."""
     monkeypatch.setenv("DEALS_LLM_BASE_URL", "https://model.test/v1")
     monkeypatch.setenv("DEALS_LLM_API_KEY", "test-key")
     monkeypatch.setenv("DEALS_LLM_MODEL", "test-model")
     monkeypatch.setenv("DEALS_LLM_REASONING_EFFORT", "low")
     monkeypatch.setenv("DEALS_MCP_CONFIG_PATH", str(tmp_path / "empty"))
-    batch = Batch.model_validate(sample().model_dump() | {"reasoning_effort": "high"})
+    batch = Batch.model_validate(sample().model_dump() | {"reasoning_effort": effort})
     skill = next(iter(initial(batch)["files"]))
     attempts = []
     second_call = asyncio.Event()
 
     async def reply(self, request, **kwargs):
         data = json.loads(request.content)
-        assert data["reasoning_effort"] == "high"
+        assert data["reasoning_effort"] == effort
         assert data.get("tool_choice") == "required"
         tools = {t["function"]["name"] for t in data["tools"]}
         assert {"read_file", "BatchResult"} <= tools

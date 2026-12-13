@@ -63,7 +63,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "活动使用 id，商家和来源使用 key。collect 和 check 由调度器异步执行。cancel 和 retry 使用任务 ID 作为 key。reasoning 的 key 为 default、none、minimal、low、medium、high 或 xhigh。",
+                "description": "活动使用 id，商家和来源使用 key。collect 和 check 由调度器异步执行。cancel 和 retry 使用任务 ID 作为 key。reasoning 的 key 为 default、none、minimal、low、medium、high、xhigh 或 max。",
                 "consumes": [
                     "application/json"
                 ],

@@ -103,7 +103,7 @@ class WorkItem(BaseModel):
 
 class Batch(BaseModel):
     task_id: str = Field(pattern=r"^[a-f0-9]{32}$")
-    reasoning_effort: Literal["", "none", "minimal", "low", "medium", "high", "xhigh"] = ""
+    reasoning_effort: Literal["", "none", "minimal", "low", "medium", "high", "xhigh", "max"] = ""
     type: Literal["extract", "discover", "review"]
     as_of: AwareDatetime
     source: ShortText

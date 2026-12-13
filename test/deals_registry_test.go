@@ -31,6 +31,7 @@ TestDealsRegistryUpload
 @Description 验证真实路由鉴权、清单事务回滚、热替换与 SQLite 恢复。
 @Create OpenCode 2026-12-12 20:11:26
 @Param t *testing.T 测试上下文
+@Modify description 验证 max 思考强度在重启和任务投递后仍然生效。
 */
 func TestDealsRegistryUpload(t *testing.T) {
 	t.Setenv("DEALS_ENABLED", "0")
@@ -111,6 +112,7 @@ func TestDealsRegistryUpload(t *testing.T) {
 	}
 	setEffort(11, "high", 403)
 	setEffort(22, "high", 200)
+	setEffort(22, "max", 200)
 	setEffort(22, "invalid", 400)
 	if err = service.Manage(ctx, 22, request.Manage{Action: "source", Key: "sale", Disabled: true}); err != nil {
 		t.Fatal(err)
@@ -140,7 +142,7 @@ func TestDealsRegistryUpload(t *testing.T) {
 		t.Fatalf("lost persisted registry: %s", got)
 	}
 	overview, err := service.AdminOverview(ctx)
-	if err != nil || overview.ReasoningEffort != "high" || len(overview.Merchants) != 2 || len(overview.Sources) != 1 || !overview.Sources[0].State.Disabled || overview.Sources[0].Pending != 1 {
+	if err != nil || overview.ReasoningEffort != "max" || len(overview.Merchants) != 2 || len(overview.Sources) != 1 || !overview.Sources[0].State.Disabled || overview.Sources[0].Pending != 1 {
 		t.Fatalf("failed import or identical reupload changed state: %+v %v", overview, err)
 	}
 	call(22, strings.Replace(initial, ".card", ".offer", 1), 200)
@@ -151,7 +153,7 @@ func TestDealsRegistryUpload(t *testing.T) {
 		var input struct {
 			Effort string `json:"reasoning_effort"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&input); err != nil || input.Effort != "high" {
+		if err := json.NewDecoder(r.Body).Decode(&input); err != nil || input.Effort != "max" {
 			t.Error("queued task lost its reasoning override")
 		}
 		w.WriteHeader(http.StatusUnprocessableEntity)
@@ -170,7 +172,7 @@ func TestDealsRegistryUpload(t *testing.T) {
 		t.Fatal(err)
 	}
 	var task model.AgentTask
-	if err = db.First(&task).Error; err != nil || task.Kind != "discover" || !bytes.Contains(task.Payload, []byte(`"reasoning_effort":"high"`)) {
+	if err = db.First(&task).Error; err != nil || task.Kind != "discover" || !bytes.Contains(task.Payload, []byte(`"reasoning_effort":"max"`)) {
 		t.Fatalf("new task did not inherit saved effort: %v", err)
 	}
 	setEffort(22, "default", 200)

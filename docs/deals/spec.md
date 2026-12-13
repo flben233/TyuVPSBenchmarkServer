@@ -104,7 +104,7 @@ Agent 负责识别购买链接，并参考商家后台示例为新格式提出�
 
 ### 模型思考强度
 
-在「个人中心 → 优惠管理 → Agent 任务与执行时间线」选择思考强度并保存。管理员也可向 `POST /api/admin/deals` 发送 `{"action":"reasoning","key":"low"}`。可选 `none`、`minimal`、`low`、`medium`、`high`、`xhigh`，具体取决于模型支持。`none` 是显式关闭，`default` 则跟随 `DEALS_LLM_REASONING_EFFORT`；环境变量也为空时不发送该参数。
+在「个人中心 → 优惠管理 → Agent 任务与执行时间线」选择思考强度并保存。管理员也可向 `POST /api/admin/deals` 发送 `{"action":"reasoning","key":"low"}`。可选 `none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`，具体取决于模型支持。`none` 是显式关闭，`default` 则跟随 `DEALS_LLM_REASONING_EFFORT`；环境变量也为空时不发送该参数。
 
 后台设置保存在 SQLite，导入来源不会覆盖。新建任务和手动重试读取当前设置，已入队的任务保留入队时的覆盖值。调整后台设置无需重启；修改部署默认值需要重建 `llm`。若长时间等待首个正文，可先尝试 `low`。
 

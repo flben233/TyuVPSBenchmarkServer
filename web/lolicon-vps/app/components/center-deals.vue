@@ -12,7 +12,7 @@ const sourcesURL = "/admin/deals/sources";
 const effort = ref("default");
 const efforts = {
   default: "跟随部署配置", none: "关闭 (none)", minimal: "最低 (minimal)",
-  low: "低 (low)", medium: "中 (medium)", high: "高 (high)", xhigh: "极高 (xhigh)",
+  low: "低 (low)", medium: "中 (medium)", high: "高 (high)", xhigh: "极高 (xhigh)", max: "最高 (max)",
 };
 
 async function importSources(event) {
