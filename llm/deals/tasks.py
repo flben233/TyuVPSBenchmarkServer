@@ -34,6 +34,11 @@ class Run:
         row = queue.db.execute("SELECT usage,documents FROM jobs WHERE id=?", (task_id,)).fetchone()
         self.usage = json.loads(row["usage"])
         self.documents = json.loads(row["documents"])
+        # Resume the navigation budget even when the previous request failed before a snapshot.
+        self.page_calls = queue.db.execute("""
+            SELECT count(*) FROM events WHERE id=? AND json_extract(event,'$.step')='tool_started'
+              AND json_extract(event,'$.tool') IN ('fetch','browser_navigate','browser_tabs','browser_navigate_back')
+        """, (task_id,)).fetchone()[0]
 
     def event(self, step, **fields):
         at = now()
@@ -53,11 +58,11 @@ class Run:
         with self.queue.db as db:
             db.execute("UPDATE jobs SET documents=? WHERE id=?", (json.dumps(self.documents), self.id))
 
-    def claim_cart(self, option_id):
-        # After a crash the browser may already have applied the code. Never click twice
-        # for the same option and task even if the graph resumes inside a tool node.
+    def claim_cart(self, option_id, action):
+        # Claim before sending a non-idempotent action, even if the response is lost.
         with self.queue.db as db:
-            return db.execute("INSERT OR IGNORE INTO carts VALUES (?,?)", (self.id, option_id)).rowcount == 1
+            return db.execute("INSERT OR IGNORE INTO cart_actions VALUES (?,?,?)",
+                              (self.id, option_id, action)).rowcount == 1
 
     def charge(self, input_tokens, output_tokens, ms=0):
         self.usage["input_tokens"] += input_tokens
@@ -95,10 +100,16 @@ class Queue:
             CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT,event TEXT);
             CREATE INDEX IF NOT EXISTS event_cursor ON events(id,seq);
             CREATE TABLE IF NOT EXISTS daily(day TEXT PRIMARY KEY,tokens INTEGER);
-            CREATE TABLE IF NOT EXISTS carts(id TEXT, option_id INTEGER, PRIMARY KEY(id,option_id));
+            CREATE TABLE IF NOT EXISTS cart_actions(id TEXT, option_id INTEGER, action TEXT,
+                PRIMARY KEY(id,option_id,action));
             UPDATE jobs SET state='queued' WHERE state='running';
             UPDATE jobs SET state='cancelled' WHERE state='cancelling';
         """)
+        # The old one-shot claim covers the whole attempt, including navigating to the product.
+        if self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='carts'").fetchone():
+            with self.db:
+                self.db.execute("INSERT OR IGNORE INTO cart_actions SELECT id,option_id,'open' FROM carts")
+                self.db.execute("DROP TABLE carts")
         self.wake = asyncio.Event()
         self.current = None
 
@@ -115,12 +126,20 @@ class Queue:
         data = batch.model_dump(mode="json")
         if not batch.reasoning_effort:
             data.pop("reasoning_effort")
+        if not batch.cart:
+            data.pop("cart")
         payload = json.dumps(data, sort_keys=True, ensure_ascii=False)
         digest = hashlib.sha256(payload.encode()).hexdigest()
         old = self.db.execute("SELECT digest FROM jobs WHERE id=?", (batch.task_id,)).fetchone()
         if old:
             if old[0] != digest:
-                raise HTTPException(409, "different task input")
+                # Before snapshot IDs, every input document had an empty before_coupon field.
+                for item in data["items"]:
+                    if item["document"] is not None:
+                        item["document"]["before_coupon"] = ""
+                legacy = json.dumps(data, sort_keys=True, ensure_ascii=False)
+                if old[0] != hashlib.sha256(legacy.encode()).hexdigest():
+                    raise HTTPException(409, "different task input")
             return
         if self.db.execute("SELECT count(*) FROM jobs WHERE state='queued'").fetchone()[0] >= 64:
             raise HTTPException(429, "queue full")
@@ -158,7 +177,7 @@ class Queue:
         with self.db:
             self.db.execute("""UPDATE jobs SET acknowledged=coalesce(acknowledged,?),payload=NULL,
                             documents='{}',result=NULL WHERE id=?""", (now(), task_id))
-            self.db.execute("DELETE FROM carts WHERE id=?", (task_id,))
+            self.db.execute("DELETE FROM cart_actions WHERE id=?", (task_id,))
         for suffix in (".db", ".db-wal", ".db-shm"):
             (self.path / (task_id + suffix)).unlink(missing_ok=True)
 

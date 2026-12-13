@@ -32,6 +32,13 @@ const steps = {
   started: "开始执行", resumed: "从断点恢复", connecting: "连接 MCP", read_file: "读取工作流或上下文",
   model_started: "等待模型响应", model_finished: "模型已响应", model_failed: "模型调用失败", tool_started: "调用工具",
   tool_finished: "工具已返回", tool_failed: "工具失败",
+  cart_open: "打开独立试券会话", cart_before: "读取用券前快照",
+  cart_filled: "读取填券后快照", cart_after: "读取应用后快照",
+};
+const couponStates = {
+  applied: "折扣已核实", expired: "已过期", invalid: "已失效", ineligible: "用户资格不符",
+  not_applicable: "套餐不适用", minimum_not_met: "未达到门槛", login_required: "需要登录",
+  sold_out: "已售罄", unavailable: "页面或工具不可用", unknown: "证据不足",
 };
 const label = step => steps[step] || states[step] || step;
 const date = value => value ? new Date(value).toLocaleString("zh-CN") : "—";
@@ -117,6 +124,11 @@ onBeforeUnmount(() => { disposed = true; clearTimeout(timer); });
       <p v-for="i in current.Items" :key="i.ID">
         {{ i.ID }} · {{ label(i.Status) }} · {{ i.Summary }} {{ i.Count ? `${i.Count} 个报价` : '' }}
         <template v-if="i.Evidence?.length"><br>证据：{{ i.Evidence.join('、') }}</template>
+        <template v-for="check in i.Coupons" :key="check.OptionID">
+          <br>匿名验券 · 套餐 #{{ check.OptionID }} · {{ couponStates[check.Status] || "未核验" }}
+          <template v-if="check.Months"> · {{ check.Months }} 个月</template>
+          <template v-if="check.Before"> · {{ check.Currency }} {{ check.Before }} → {{ check.After }}</template>
+        </template>
       </p>
       <el-timeline>
         <el-timeline-item v-for="e in current.Events" :key="e.seq" :timestamp="date(e.at)">

@@ -2,21 +2,32 @@ package model
 
 import "time"
 
-// Document 交给提取或复查模型的证据快照。
+// Document 表示 Go 采集的原文或 Python 记录的工具快照。模型返回的报价必须能在对应快照中核验。
 type Document struct {
-	URL          string            `json:"url"`                     // 公开来源链接
-	Text         string            `json:"text"`                    // 清洗后的正文
-	Links        []string          `json:"links"`                   // 正文中可追溯的链接
-	Official     bool              `json:"official"`                // 是否来自登记的官网
-	PublishedAt  *time.Time        `json:"published_at,omitempty"`  // 原文发布时间
-	Images       []string          `json:"images,omitempty"`        // 图片链接或内联图片快照
-	Labels       map[string]string `json:"labels,omitempty"`        // 链接对应的可见文字
-	Parent       string            `json:"parent,omitempty"`        // 上一跳证据地址
-	View         string            `json:"view,omitempty"`          // 浏览器视图或图片位置
-	BeforeCoupon string            `json:"before_coupon,omitempty"` // 匿名购物车用券前的价格证据
+	URL         string            `json:"url"`                    // 网页地址或仅内部使用的 email: 定位符
+	Text        string            `json:"text"`                   // 清洗后的正文
+	Links       []string          `json:"links"`                  // 正文中可追溯的链接
+	Official    bool              `json:"official"`               // 是否来自登记的官网
+	PublishedAt *time.Time        `json:"published_at,omitempty"` // 原文发布时间
+	Images      []string          `json:"images,omitempty"`       // 图片链接或内联图片快照
+	Labels      map[string]string `json:"labels,omitempty"`       // 链接对应的可见文字
+	Parent      string            `json:"parent,omitempty"`       // 上一跳证据地址
+	View        string            `json:"view,omitempty"`         // 浏览器视图或图片位置
+	ID          string            `json:"id,omitempty"`           // 执行器在任务内分配的快照标识
+	TaskID      string            `json:"task_id,omitempty"`      // 快照所属任务，不能跨任务引用
+	Tool        string            `json:"tool,omitempty"`         // 实际产生快照的原生工具
+	CapturedAt  *time.Time        `json:"captured_at,omitempty"`  // 实际读取时间
+	SessionID   string            `json:"session_id,omitempty"`   // 隔离浏览器上下文的内部标识
+	ParentID    string            `json:"parent_id,omitempty"`    // 同会话上一份快照
+	OptionID    uint              `json:"option_id,omitempty"`    // 试券目标套餐，非模型指定
+	ProductURL  string            `json:"product_url,omitempty"`  // 本次隔离上下文的原始商品入口
+	Phase       string            `json:"phase,omitempty"`        // 试券前、输入后或应用后
+	BeforeID    string            `json:"before_id,omitempty"`    // 实际输入券码前的快照
 }
 
 // Candidate 一个来源条目的当前版本、处理进度和重试状态。
+// Key 在正文变化后保持不变。Hash != ProcessedHash 表示仍有工作，能否入队还取决于
+// 上新截止时间、RetryAfter 和 TaskClaim。官网发现只保存入口，按轮询生成新版本。
 type Candidate struct {
 	Key            string    `gorm:"primaryKey"` // 业务去重键
 	SourceID       string    `gorm:"index"`      // 所属采集源 ID
@@ -44,6 +55,7 @@ TableName
 func (Candidate) TableName() string { return "deals_candidates" }
 
 // SourceProgress 独立于清单保存的来源开关、进度和健康指标。
+// 多条链路会并发更新同一行：采集写游标，对账写用量，管理员写开关，更新时应只写各自负责的列。
 type SourceProgress struct {
 	SourceID      string     `gorm:"primaryKey"` // 所属采集源 ID
 	Cursor        string     // 上次成功采集的位置
@@ -89,6 +101,7 @@ type OfferTerms struct {
 }
 
 // Offer 归属于单个活动的报价明细。
+// 商品参数、SKU 或独立商品地址用于识别商品；地区、周期等结算条件区分套餐。实际价格变化由 PricePoint 记录。
 type Offer struct {
 	ID           uint       // 记录标识
 	CampaignID   uint       `gorm:"index"`       // 所属活动 ID
@@ -101,7 +114,7 @@ type Offer struct {
 	ExpiresAt    *time.Time // 明确的截止时间
 	Availability string     // 当前库存或失效状态
 	VerifiedAt   *time.Time // 最近核验时间
-	EvidenceRank int        // 多来源冲突时的证据优先级
+	EvidenceRank int        // 覆盖优先级：社区 1、官方账号或邮件 2、官网 3、人工 4
 	OffersSeenAt time.Time  // 当前条款的证据时间
 	ChangedAt    time.Time  `gorm:"index"` // 最近一次明细变更时间
 }
@@ -115,6 +128,7 @@ TableName
 func (Offer) TableName() string { return "deals_offers" }
 
 // SourceEvidence 将报价与可追溯的原文片段关联。
+// 复合主键允许同一套餐引用多个来源，也允许同一页面为多个套餐作证。DealID 指向 Offer.ID。
 type SourceEvidence struct {
 	DealID       uint      `gorm:"primaryKey" json:"-"`       // 对应报价明细 ID
 	Key          string    `gorm:"primaryKey;index" json:"-"` // 业务去重键
@@ -145,7 +159,16 @@ type OfferWithEvidence struct {
 	CampaignKey string           // 跨源归并活动的业务键
 	Title       string           // 活动或条目标题
 	Host        string           // 注册官网域名
+	Discovered  string           // 仅在原文出现的商品主机
+	Previous    []OfferKeys      // 合并商家前的活动及套餐键
 	Additional  []SourceEvidence // 补充证据列表
+}
+
+// OfferKeys 保留商家合并前的去重依据，不要求重写历史记录的主键。
+type OfferKeys struct {
+	Campaign string // 旧活动键
+	Offer    string // 旧套餐键
+	Plan     string // 旧名称键
 }
 
 /*

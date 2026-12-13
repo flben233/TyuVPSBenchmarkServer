@@ -3,6 +3,7 @@ package model
 
 import "time"
 
+// 前三种状态仍参与复查，只有 Active 可进入公开列表。后三种是自动追踪终态。
 const (
 	Active        = "active"
 	Hidden        = "hidden"
@@ -14,6 +15,8 @@ const (
 )
 
 // Campaign 同一商家、活动、期次与优惠码下的追踪单元。
+// Changed 用于列表排序，Confirmed 用于计算失联期限，Verified 才是对外标记已核验的依据。
+// 例如首次收到社区分享时就有 Confirmed，但在拿到官网或验券证据前 Verified 可以为空。
 type Campaign struct {
 	ID         uint       // 记录标识
 	Key        string     `gorm:"uniqueIndex" json:"-"` // 业务去重键
@@ -49,6 +52,7 @@ Terminal
 @Return terminal bool 是否停止自动追踪
 */
 func (c Campaign) Terminal() bool {
+	// 暂时隐藏或全售罄都可能恢复，不能因为当前不展示就停止复查。
 	return c.State == Ended || c.State == Stopped || c.State == Removed
 }
 
@@ -73,13 +77,36 @@ TableName
 */
 func (PricePoint) TableName() string { return "deals_prices" }
 
-// Vendor 人工或 AI 登记的商家，独立于采集入口存在。
+// AffiliateRule 由管理员确认原商品与推广样例，应用前必须复现样例。
+type AffiliateRule struct {
+	Parameter       string `json:"parameter"`        // 推广参数名
+	Value           string `json:"value"`            // 站主推广标识
+	ProductParam    string `json:"product_param"`    // 标识具体商品的查询参数
+	ProductPath     string `json:"product_path"`     // 允许转换的商品路径
+	TargetPath      string `json:"target_path"`      // 转换后的目标路径
+	WrapperURL      string `json:"wrapper_url"`      // 包装商品地址的推广入口
+	TargetParameter string `json:"target_parameter"` // 包装链接中的目标参数名
+	ExampleProduct  string `json:"example_product"`  // 已确认的原始商品地址
+	ExampleResult   string `json:"example_result"`   // 应复现的推广地址
+}
+
+// Vendor 人工或 AI 登记的商家。只有管理员确认的域名和一手来源可以赋予官方证据等级。
 type Vendor struct {
-	ID       string `gorm:"primaryKey"` // 记录标识
-	Name     string // 展示名称
-	Host     string `gorm:"uniqueIndex"` // 注册官网域名
-	Manual   bool   // 人工维护的商家不参与自动清理
-	Disabled bool   // 是否暂停该目标
+	ID            string              `gorm:"primaryKey"` // 记录标识
+	Name          string              // 展示名称
+	Host          string              `gorm:"uniqueIndex"` // 注册官网域名
+	Manual        bool                // 人工维护的商家不参与自动清理
+	Disabled      bool                // 是否暂停该目标
+	Hosts         []string            `gorm:"serializer:json;type:text"`          // 额外确认的域名
+	Discovered    []string            `gorm:"serializer:json;type:text"`          // 仅观察过的商品域名，不能授予操作权限
+	Aliases       []string            `gorm:"serializer:json;type:text"`          // 展示名别名
+	ForumAccounts map[string][]string `gorm:"serializer:json;type:text"`          // 已确认的论坛账号
+	Affiliate     *AffiliateRule      `gorm:"serializer:json;type:text"`          // 管理员确认的推广规则
+	ProductParams []string            `gorm:"serializer:json;type:text"`          // 公开商品参数
+	PublicParams  []string            `gorm:"serializer:json;type:text"`          // 公开结算参数
+	PreviousIDs   []string            `gorm:"serializer:json;type:text" json:"-"` // 合并前商家 ID
+	Sources       []string            `gorm:"serializer:json;type:text"`          // 当前清单明确绑定的一手来源
+	Managed       bool                `json:"-"`                                  // 后台已编辑，旧清单不得覆盖
 }
 
 /*
@@ -123,7 +150,8 @@ TableName
 */
 func (Schedule) TableName() string { return "deals_schedule" }
 
-// SourceRegistry 保存完整的人工配置。游标、启停状态和 AI 商家分别持久化，不随导入覆盖。
+// SourceRegistry 的 ID=1 只保存来源清单；商家资料由 Vendor 独立持久化。
+// 来源开关和用量保存在 SourceProgress；删除或变更采集规则时单独重置对应游标和候选。
 type SourceRegistry struct {
 	ReasoningEffort string    // 独立于来源清单的 Agent 思考强度，空值沿用部署配置
 	ID              uint      `gorm:"primaryKey"`         // 记录标识

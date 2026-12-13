@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -50,16 +51,20 @@ Publish
 */
 func (s *Store) Publish(ctx context.Context, candidate model.Candidate, items []model.OfferWithEvidence) error {
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// TaskClaim 防止重复入队，这里的条件更新防止重复消费某一版内容。
+		// 先推进 ProcessedHash，后续任一报价写入失败都会一起回滚；合法跳过则只推进版本。
 		disabled := tx.Model(&model.SourceProgress{}).Select("source_id").Where("disabled")
 		claim := tx.Model(&model.Candidate{}).Where("key = ? AND hash = ? AND processed_hash <> ? AND source_id NOT IN (?)", candidate.Key, candidate.Hash, candidate.Hash, disabled).Update("processed_hash", candidate.Hash)
 		if claim.Error != nil || claim.RowsAffected == 0 {
 			return claim.Error
 		}
+		// 同一候选可包含多个活动及套餐，每份报价独立匹配已有业务记录。
 		for _, item := range items {
 			if err := s.saveOffer(tx, item); err != nil {
 				return err
 			}
 		}
+		// 只有非空报价才更新发现时间，不能把普通轮询成功算成发现新优惠。
 		if len(items) > 0 {
 			if err := tx.Model(&model.SourceProgress{}).Where("source_id = ?", candidate.SourceID).Update("last_discovery", items[0].Record.ChangedAt).Error; err != nil {
 				return err
@@ -81,28 +86,47 @@ saveOffer
 func (s *Store) saveOffer(tx *gorm.DB, item model.OfferWithEvidence) error {
 	o := item.Record
 	now := o.ChangedAt
+	// 社区来源可能没有绑定商家，需要对提取后确定的商家再检查一次停用开关。
+	var vendor model.Vendor
 	if o.MerchantID != "" {
-		var vendor model.Vendor
 		if err := tx.Where("id = ?", o.MerchantID).Limit(1).Find(&vendor).Error; err != nil {
 			return err
 		}
-		if vendor.Disabled {
+		if vendor.Disabled || item.Host != "" && vendor.ID != "" && strings.TrimPrefix(vendor.Host, "www.") != strings.TrimPrefix(item.Host, "www.") {
 			return nil
 		}
+		if vendor.ID != "" {
+			o.Merchant = vendor.Name
+		}
 	}
+	// 先按跨来源的活动键归并，再在该活动内匹配套餐，避免不同期次互相覆盖。
 	var c model.Campaign
 	if err := tx.Where("key = ?", item.CampaignKey).Limit(1).Find(&c).Error; err != nil {
 		return err
 	}
+	for _, old := range item.Previous {
+		if c.ID != 0 {
+			break
+		}
+		if err := tx.Where("key = ? AND merchant_id = ?", old.Campaign, o.MerchantID).Limit(1).Find(&c).Error; err != nil {
+			return err
+		}
+		if c.ID != 0 {
+			o.Key, o.PlanKey = old.Offer, old.Plan
+		}
+	}
 	if c.ID == 0 {
+		// 仅含商品 ID 的状态通知和已结束的活动只能更新历史记录，不能据此创建新活动。
 		if o.Key == "" || o.Availability == "expired" || (o.ExpiresAt != nil && !o.ExpiresAt.After(now)) {
 			return nil
 		}
+		// 首次发现即启动隐藏和停追计时。是否真正核验过由 Verified 单独表示。
 		c = model.Campaign{Key: item.CampaignKey, Title: item.Title, Merchant: o.Merchant, MerchantID: o.MerchantID, FirstSeen: now, Confirmed: now, Changed: now, State: model.Active, NextCheck: now.Add(s.Recheck)}
 		if err := tx.Create(&c).Error; err != nil {
 			return err
 		}
 	}
+	// 旧帖重发不能复活终态，也不能用早于最近核验的消息或未经核验的补货传言覆盖复查。
 	if c.Terminal() {
 		return nil
 	}
@@ -112,9 +136,17 @@ func (s *Store) saveOffer(tx *gorm.DB, item model.OfferWithEvidence) error {
 	if c.State == model.Stock && o.VerifiedAt == nil && !model.IsInactive(o.Availability) {
 		return nil
 	}
-	if item.Host != "" {
-		v := model.Vendor{ID: c.MerchantID, Name: c.Merchant, Host: item.Host}
-		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&v).Error; err != nil {
+	if item.Host != "" && vendor.ID == "" {
+		// 只有通过来源归属校验的未知商家才带 Host。自动登记绝不能更新已有商家的人工设置。
+		vendor = model.Vendor{ID: c.MerchantID, Name: c.Merchant, Host: item.Host}
+		if err := tx.Create(&vendor).Error; err != nil {
+			return err
+		}
+	}
+	// 观察值不写入授权域名，且限制单商家候选数。
+	if item.Discovered != "" && vendor.ID != "" && len(vendor.Discovered) < 32 && !slices.Contains(vendor.Discovered, item.Discovered) {
+		vendor.Discovered = append(vendor.Discovered, item.Discovered)
+		if err := tx.Model(&vendor).Select("Discovered").Updates(&vendor).Error; err != nil {
 			return err
 		}
 	}
@@ -122,13 +154,16 @@ func (s *Store) saveOffer(tx *gorm.DB, item model.OfferWithEvidence) error {
 	var matches []model.Offer
 	q := tx.Where("campaign_id = ?", c.ID)
 	if o.Key == "" {
+		// 缺少账期的状态通知只能按商品和可选地区查找，下面要求唯一命中。
 		q = q.Where("product_id = ?", o.ProductID)
 		if o.Terms.Region != "" {
 			q = q.Where("region = ?", o.Terms.Region)
 		}
 	} else {
-		q = q.Where("key = ? OR (plan_key = ? AND (product_id = '' OR product_id = ? OR ? = ''))", o.Key, o.PlanKey, o.ProductID, o.ProductID)
+		// 配置变更可能使同一原始链接提取出不同标识，必须同时匹配套餐名与结算条件才能沿用旧键。
+		q = q.Where("key = ? OR (plan_key = ? AND (product_id = '' OR product_id = ? OR ? = '' OR (purchase_url <> '' AND purchase_url = ?)))", o.Key, o.PlanKey, o.ProductID, o.ProductID, o.Terms.PurchaseURL)
 	}
+	// 只需要区分零条、唯一命中和有歧义三种情况。有歧义时不能猜测要更新哪个套餐。
 	if err := q.Limit(2).Find(&matches).Error; err != nil {
 		return err
 	}
@@ -139,12 +174,15 @@ func (s *Store) saveOffer(tx *gorm.DB, item model.OfferWithEvidence) error {
 	if len(matches) == 1 {
 		old = matches[0]
 	}
+	// 新证据必须同时满足等级不降低、时间不倒退才可覆盖报价。其余可信来源仍在末尾挂到原套餐。
 	o.ID = old.ID
 	if old.ID == 0 || (o.EvidenceRank >= old.EvidenceRank && !o.OffersSeenAt.Before(old.OffersSeenAt)) {
 		if old.ID != 0 {
+			// 保留稳定键和已有商品信息；状态通知没有价格时，不用残缺条款擦掉原报价。
 			o.Key = old.Key
 			o.PlanKey = cmp.Or(o.PlanKey, old.PlanKey)
-			o.ProductID = cmp.Or(o.ProductID, old.ProductID)
+			// 历史商品标识参与比价键。同一商品新增识别线索时保留旧标识，避免截断价格历史。
+			o.ProductID = cmp.Or(old.ProductID, o.ProductID)
 			o.Terms.PurchaseURL = cmp.Or(o.Terms.PurchaseURL, old.Terms.PurchaseURL)
 			if o.Availability == "unknown" {
 				o.Availability = old.Availability
@@ -152,6 +190,7 @@ func (s *Store) saveOffer(tx *gorm.DB, item model.OfferWithEvidence) error {
 			if o.Terms.Price == "" && old.Terms.Price != "" {
 				o.Terms = old.Terms
 			}
+			// 重复核验可以刷新确认时间，但不能让内容未变的活动反复排到列表顶部。
 			if reflect.DeepEqual(o.Terms, old.Terms) && o.Availability == old.Availability {
 				o.ChangedAt = old.ChangedAt
 			}
@@ -162,6 +201,7 @@ func (s *Store) saveOffer(tx *gorm.DB, item model.OfferWithEvidence) error {
 		if o.ChangedAt.After(c.Changed) {
 			c.Changed = o.ChangedAt
 		}
+		// 新鲜的官网证据能恢复暂时隐藏的活动。普通转载不会延长未核验活动的展示期限。
 		if o.VerifiedAt != nil && (c.Checked == nil || !o.OffersSeenAt.Before(*c.Checked)) {
 			c.Verified = o.VerifiedAt
 			c.Method = "website"
@@ -170,6 +210,7 @@ func (s *Store) saveOffer(tx *gorm.DB, item model.OfferWithEvidence) error {
 				c.State = model.Active
 			}
 		}
+		// 已核验活动的截止时间只接受核验过的更新。普通社区消息无权直接结束整场活动。
 		if o.ExpiresAt != nil && (c.Verified == nil || o.VerifiedAt != nil) {
 			c.ExpiresAt = o.ExpiresAt
 		}
@@ -177,6 +218,7 @@ func (s *Store) saveOffer(tx *gorm.DB, item model.OfferWithEvidence) error {
 			c.State = model.Ended
 			c.Reason = "活动已结束"
 		}
+		// 先汇总库存再递增修订号，使使用旧套餐快照的在途复查结果失效。
 		if err := refreshStock(tx, &c); err != nil {
 			return err
 		}
@@ -188,6 +230,7 @@ func (s *Store) saveOffer(tx *gorm.DB, item model.OfferWithEvidence) error {
 			return err
 		}
 	}
+	// 来源记录挂到套餐 ID，而非活动 ID。同一份官网报价可同时保留引导到它的社区原帖。
 	for _, e := range append(item.Additional, item.Evidence) {
 		e.DealID = o.ID
 		if err := tx.Clauses(clause.OnConflict{UpdateAll: true}).Create(&e).Error; err != nil {
@@ -206,6 +249,7 @@ refreshStock
 @Return err error 失败原因，成功为 nil
 */
 func refreshStock(tx *gorm.DB, c *model.Campaign) error {
+	// 终态优先于库存，避免已过期的活动因有货自动恢复。
 	if c.Terminal() {
 		c.TrackStock = false
 		return nil
@@ -218,6 +262,7 @@ func refreshStock(tx *gorm.DB, c *model.Campaign) error {
 	if err := q.Where("availability = 'sold_out'").Count(&sold).Error; err != nil {
 		return err
 	}
+	// 部分售罄只开追踪；全部售罄才进入 stock。补货只恢复 stock，不绕过 hidden 的核验要求。
 	c.TrackStock = sold > 0
 	if sold > 0 && total == sold {
 		c.State = model.Stock
@@ -235,8 +280,12 @@ comparison
 @Return key string 价格历史分组键
 */
 func comparison(o model.Offer) string {
+	// 比价不绑定活动期次，但必须是同一商品和相同结算条件。缺少配置及商品 ID 时仅与自身比较。
 	t := o.Terms
 	id := cmp.Or(o.ProductID, t.Plan)
+	if strings.HasPrefix(o.ProductID, "url:") {
+		id += ":" + t.Plan
+	}
 	if t.Configuration == "" && o.ProductID == "" {
 		id = fmt.Sprintf("offer:%d", o.ID)
 	}
@@ -255,6 +304,7 @@ recordPrice
 @Return err error 失败原因，成功为 nil
 */
 func recordPrice(tx *gorm.DB, o model.Offer, source, method string) error {
+	// 没有可购买报价时不记价格点，防止把缺货、失效或空价格误读为降价。
 	if o.Terms.Price == "" || model.IsInactive(o.Availability) {
 		return nil
 	}
@@ -263,6 +313,7 @@ func recordPrice(tx *gorm.DB, o model.Offer, source, method string) error {
 	if err := tx.Where("offer_id = ?", o.ID).Order("id DESC").Limit(1).Find(&last).Error; err != nil {
 		return err
 	}
+	// 只和最后一条比较。价格从 A 到 B 再回 A 时，第三个点仍然要保留。
 	if last.Comparison == key && last.Price == o.Terms.Price && last.Renewal == o.Terms.RenewalPrice {
 		return nil
 	}
@@ -282,6 +333,7 @@ ListCampaigns
 */
 func (s *Store) ListCampaigns(ctx context.Context, f request.ListDealsRequest, now time.Time) ([]model.Campaign, int64, error) {
 	db := s.db.WithContext(ctx)
+	// 区域、账期等条件先落在同一个套餐上，再查询所属活动；分页单位始终是活动。
 	q := db.Model(&model.Offer{})
 	if f.Keyword != "" {
 		p := containsPattern(f.Keyword)
@@ -293,11 +345,14 @@ func (s *Store) ListCampaigns(ctx context.Context, f request.ListDealsRequest, n
 	if f.BillingMonths != nil {
 		q = q.Where("billing_months = ?", *f.BillingMonths)
 	}
+	// 查询时再次检查截止时间和隐藏窗口，即使分钟任务还没推进状态也不展示过期活动。
 	q = db.Model(&model.Campaign{}).Where("state = ? AND (expires_at IS NULL OR expires_at > ?) AND confirmed > ? AND id IN (?)", model.Active, now.UTC(), now.UTC().Add(-s.HideAfter), q.Select("campaign_id"))
 	if f.Source != "" {
+		// 来源筛选按活动判断：任一套餐具备该来源证据即可，展示时仍加载整场活动。
 		ids := db.Model(&model.SourceEvidence{}).Select("deal_id").Where("kind = ?", f.Source)
 		q = q.Where("id IN (?)", db.Model(&model.Offer{}).Select("campaign_id").Where("id IN (?)", ids))
 	}
+	// 总数和分页共享筛选条件，变化时间相同时用 ID 保证顺序稳定。
 	var total int64
 	if err := q.Count(&total).Error; err != nil {
 		return nil, 0, err
@@ -358,6 +413,7 @@ History
 @Return err error 失败原因，成功为 nil
 */
 func (s *Store) History(ctx context.Context, options []model.Offer) (map[uint][]model.PricePoint, error) {
+	// 批量读取所有可比记录，可覆盖同条件的往期活动；结果再按当前套餐 ID 分发给响应层。
 	var keys []string
 	for _, o := range options {
 		if o.Terms.Price != "" {
@@ -368,6 +424,7 @@ func (s *Store) History(ctx context.Context, options []model.Offer) (map[uint][]
 	if err := s.db.WithContext(ctx).Where("comparison IN ?", keys).Order("at DESC").Find(&rows).Error; err != nil {
 		return nil, err
 	}
+	// 沿用数据库的时间倒序，同一比较键下的多个套餐共享同一组历史。
 	grouped := map[string][]model.PricePoint{}
 	for _, p := range rows {
 		grouped[p.Comparison] = append(grouped[p.Comparison], p)

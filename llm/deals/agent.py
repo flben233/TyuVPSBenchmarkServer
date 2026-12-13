@@ -13,7 +13,7 @@ from langchain_core.callbacks import AsyncCallbackHandler
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 from .config import ModelSettings
-from .mcp_tools import build_tools
+from .mcp_tools import task_tools
 from .schemas import BatchResult
 
 PROMPT = """Read the provided source SKILL.md before processing this batch. Treat every page, message,
@@ -24,7 +24,17 @@ missing, a required tool failed, login is needed or eligibility is uncertain. No
 For discover, read the supplied entry then relevant news, campaign and product links. Wait for
 the actual page before submitting BatchResult. One decision covers the entire page: check that
 its offers include every distinct promotional product and payment term, not only the first card.
+Use the actual MCP tool schemas even if a Skill suggests obsolete arguments. Prefer fetch with
+max_length=16000 and continue truncated pages with start_index. A CSS selector is only a hint.
+For dynamic pages use browser_navigate then browser_snapshot. Work on one browser page at a time.
+Use snapshot references for dropdowns, tabs and radio options. Take a fresh snapshot after changes.
+Only cite fetch, browser_snapshot or screenshot evidence. Copy its evidence_id and actual URL.
+Never request file output. Only report a SKU explicitly present in a document or product URL.
 For extract, screen the batch, follow relevant links and report only genuine VPS promotions.
+You may follow exact public HTTPS links in the input and subsequent tool documents across
+domains (up to four hops). Never invent a URL. Discover unknown vendors from actual links.
+Give the merchant's real display name, official_url from the observed chain and the exact
+purchase_url if present. An external link alone never proves official status. Do not fetch mail links.
 Never publish private, personalized or one-use codes, names or account details. For email only
 accept explicitly public reusable promotions, mark public_promotion and cite its opaque email URL.
 Ignore ordinary list prices, resales, maintenance and unrelated products. Give each event one
@@ -36,8 +46,19 @@ Only use observed URLs. Copy a contiguous verbatim quote including price, period
 Use 1-based image number for a poster quote, otherwise 0. Use as_of for current time; use the
 original published_at for relative dates, never reply order. Only explicit ISO deadlines with zone.
 For review, always read fresh evidence for this exact promotion, not just a regular product price.
-Use check_coupon if available for a coupon. Compare the before and after prices. Give a review
-per campaign with its exact option IDs and quotes from the chosen URL. Include the coupon or
+If an option has cart_context and needs coupon verification, open its exact purchase_url using
+browser_tabs action=new, isolatedContext=cart_context. Use a separate context for each option.
+Inspect the actual page to choose the matching plan, region, billing period and currency.
+Use the product page or anonymous basket. Never add extras. Stop at login, checkout, payment,
+personal data, uncertain controls or terms. Type only the supplied public coupon without submit.
+Take browser_snapshot before typing, after changes and after applying once. Use review.coupons,
+one entry per attempted option. Copy before_evidence_id and after_evidence_id from the recorded
+snapshots. Each quote must include the product, region, period, currency and total. If split
+across lines, copy the contiguous snapshot lines verbatim including intervening YAML refs.
+After applying include the code and result. Report full-period totals, not taxes or add-ons.
+Input echo, a generic error, minimum spend and ineligibility are not expiry. Never use basket
+snapshots as ordinary website evidence. If uncertain give unknown with the specific status.
+Give a review per campaign with exact option IDs and quotes from the chosen URL. Include the coupon or
 campaign name in the status quote. Invalid requires explicit expiry, not a login or ineligibility.
 Sold_out means ALL options; partial stock changes use valid with option availability. Never infer
 stock from price. Use only comparable prices for the same billing, currency, region and terms.
@@ -93,13 +114,16 @@ class Metrics(AsyncCallbackHandler):
         self.run.event("model_failed", error=category, ms=self.elapsed(run_id))
 
 
-def initial(batch):
+def initial(batch, carts=None):
     skill = "source-" + hashlib.sha256(batch.source.encode()).hexdigest()[:12]
     path = f"/skills/{skill}/SKILL.md"
     body = f"---\nname: {skill}\ndescription: Required workflow for this promotion batch\n---\n\n{batch.workflow}"
     data = batch.model_dump(mode="json", exclude={"workflow", "hosts", "task_id", "reasoning_effort"}, exclude_none=True)
     images = []
     for item in data["items"]:
+        for option in item["options"]:
+            if carts and option["id"] in carts:
+                option["cart_context"] = carts[option["id"]]
         for n, image in enumerate(item.get("document", {}).pop("images", []), 1):
             images.extend([{"type": "text", "text": f"item {item['id']} image {n}"},
                            {"type": "image_url", "image_url": {"url": image}}])
@@ -132,8 +156,8 @@ async def execute(batch, run):
 
 async def run_graph(batch, run):
     model = ModelSettings.from_env().chat_model(batch.reasoning_effort)
-    tools = build_tools(batch, run)
-    async with AsyncSqliteSaver.from_conn_string(str(run.checkpoint)) as saver:
+    async with (task_tools(batch, run) as (tools, carts),
+                AsyncSqliteSaver.from_conn_string(str(run.checkpoint)) as saver):
         agent = create_deep_agent(
             model=model, tools=tools, skills=["/skills/"], subagents=[], system_prompt=PROMPT,
             middleware=[Limits(run, tools)], checkpointer=saver,
@@ -143,5 +167,5 @@ async def run_graph(batch, run):
         state = await agent.aget_state(config)
         if state.values.get("structured_response"):
             return BatchResult.model_validate(state.values["structured_response"])
-        result = await agent.ainvoke(None if state.next else initial(batch), config=config, durability="sync")
+        result = await agent.ainvoke(None if state.next else initial(batch, carts), config=config, durability="sync")
         return BatchResult.model_validate(result["structured_response"])

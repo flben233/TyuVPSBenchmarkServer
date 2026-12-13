@@ -63,7 +63,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "活动使用 id，商家和来源使用 key。collect 和 check 由调度器异步执行。cancel 和 retry 使用任务 ID 作为 key。reasoning 的 key 为 default、none、minimal、low、medium、high、xhigh 或 max。",
+                "description": "活动使用 id，商家和来源使用 key。profile 更新完整商家资料，merge 将 key 合并到 target。collect 和 check 由调度器异步执行。cancel 和 retry 使用任务 ID 作为 key。reasoning 的 key 为 default、none、minimal、low、medium、high、xhigh 或 max。",
                 "consumes": [
                     "application/json"
                 ],
@@ -162,7 +162,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "直接下载包含 merchants 和 sources 的 JSON 文件，不含邮箱凭据、模型令牌和任务状态。",
+                "description": "直接下载仅含 sources 的 JSON 文件，不含商家档案、邮箱凭据、模型令牌和任务状态。",
                 "produces": [
                     "application/json"
                 ],
@@ -217,7 +217,7 @@ const docTemplate = `{
                 "parameters": [
                     {
                         "type": "file",
-                        "description": "包含 merchants 和 sources 数组的 JSON 文件",
+                        "description": "包含 sources 数组的 JSON 文件，兼容旧商家清单",
                         "name": "file",
                         "in": "formData",
                         "required": true
@@ -2816,6 +2816,47 @@ const docTemplate = `{
                 "type": "string"
             }
         },
+        "model.AffiliateRule": {
+            "type": "object",
+            "properties": {
+                "example_product": {
+                    "description": "已确认的原始商品地址",
+                    "type": "string"
+                },
+                "example_result": {
+                    "description": "应复现的推广地址",
+                    "type": "string"
+                },
+                "parameter": {
+                    "description": "推广参数名",
+                    "type": "string"
+                },
+                "product_param": {
+                    "description": "标识具体商品的查询参数",
+                    "type": "string"
+                },
+                "product_path": {
+                    "description": "允许转换的商品路径",
+                    "type": "string"
+                },
+                "target_parameter": {
+                    "description": "包装链接中的目标参数名",
+                    "type": "string"
+                },
+                "target_path": {
+                    "description": "转换后的目标路径",
+                    "type": "string"
+                },
+                "value": {
+                    "description": "站主推广标识",
+                    "type": "string"
+                },
+                "wrapper_url": {
+                    "description": "包装商品地址的推广入口",
+                    "type": "string"
+                }
+            }
+        },
         "model.AgentEvent": {
             "type": "object",
             "properties": {
@@ -3135,6 +3176,35 @@ const docTemplate = `{
                 },
                 "verified": {
                     "description": "最近取得有效核验证据的时间",
+                    "type": "string"
+                }
+            }
+        },
+        "model.CouponCheck": {
+            "type": "object",
+            "properties": {
+                "After": {
+                    "description": "使用后实付价",
+                    "type": "string"
+                },
+                "Before": {
+                    "description": "使用前实付价",
+                    "type": "string"
+                },
+                "Currency": {
+                    "description": "结算币种",
+                    "type": "string"
+                },
+                "Months": {
+                    "description": "付款周期月数",
+                    "type": "integer"
+                },
+                "OptionID": {
+                    "description": "对应套餐",
+                    "type": "integer"
+                },
+                "Status": {
+                    "description": "核验结果或无法确认的分类",
                     "type": "string"
                 }
             }
@@ -3809,6 +3879,13 @@ const docTemplate = `{
         "model.TaskItem": {
             "type": "object",
             "properties": {
+                "Coupons": {
+                    "description": "管理端可见的脱敏验券摘要",
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/model.CouponCheck"
+                    }
+                },
                 "count": {
                     "description": "校验通过的报价数",
                     "type": "integer"
@@ -3931,13 +4008,52 @@ const docTemplate = `{
         "model.Vendor": {
             "type": "object",
             "properties": {
+                "affiliate": {
+                    "description": "管理员确认的推广规则",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/model.AffiliateRule"
+                        }
+                    ]
+                },
+                "aliases": {
+                    "description": "展示名别名",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
                 "disabled": {
                     "description": "是否暂停该目标",
                     "type": "boolean"
                 },
+                "discovered": {
+                    "description": "仅观察过的商品域名，不能授予操作权限",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "forumAccounts": {
+                    "description": "已确认的论坛账号",
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        }
+                    }
+                },
                 "host": {
                     "description": "注册官网域名",
                     "type": "string"
+                },
+                "hosts": {
+                    "description": "额外确认的域名",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
                 },
                 "id": {
                     "description": "记录标识",
@@ -3950,6 +4066,27 @@ const docTemplate = `{
                 "name": {
                     "description": "展示名称",
                     "type": "string"
+                },
+                "productParams": {
+                    "description": "公开商品参数",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "publicParams": {
+                    "description": "公开结算参数",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "sources": {
+                    "description": "当前清单明确绑定的一手来源",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
                 }
             }
         },
@@ -4108,12 +4245,30 @@ const docTemplate = `{
                         "promote",
                         "register",
                         "vendor",
+                        "profile",
+                        "merge",
                         "source",
                         "collect",
                         "cancel",
                         "retry",
                         "reasoning"
                     ]
+                },
+                "affiliate": {
+                    "description": "管理员确认的推广样例",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/model.AffiliateRule"
+                        }
+                    ]
+                },
+                "aliases": {
+                    "description": "商家别名",
+                    "type": "array",
+                    "maxItems": 64,
+                    "items": {
+                        "type": "string"
+                    }
                 },
                 "conditions": {
                     "description": "适用条件和限制",
@@ -4129,10 +4284,28 @@ const docTemplate = `{
                     "description": "是否暂停该目标",
                     "type": "boolean"
                 },
+                "forum_accounts": {
+                    "description": "已确认的官方账号",
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        }
+                    }
+                },
                 "host": {
                     "description": "注册官网域名",
                     "type": "string",
                     "maxLength": 255
+                },
+                "hosts": {
+                    "description": "确认的附加域名",
+                    "type": "array",
+                    "maxItems": 64,
+                    "items": {
+                        "type": "string"
+                    }
                 },
                 "id": {
                     "description": "活动 ID",
@@ -4145,6 +4318,27 @@ const docTemplate = `{
                 },
                 "merchant": {
                     "description": "商家名称",
+                    "type": "string",
+                    "maxLength": 160
+                },
+                "product_params": {
+                    "description": "商品标识参数",
+                    "type": "array",
+                    "maxItems": 32,
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "public_params": {
+                    "description": "公开结算参数",
+                    "type": "array",
+                    "maxItems": 32,
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "target": {
+                    "description": "合并时保留的商家 ID",
                     "type": "string",
                     "maxLength": 160
                 },

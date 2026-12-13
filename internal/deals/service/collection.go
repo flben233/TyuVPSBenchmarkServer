@@ -1,4 +1,9 @@
 // Package service 协调优惠采集、提取、发布、复查与来源管理。
+//
+// 阅读主线从 jobs.go 开始。Collect 写入候选，Publish 按候选版本组批；
+// Recheck 先推进活动生命周期，再按活动修订号组批。两条路径都经 enqueue 写入本地任务。
+// SyncTasks 独立投递和轮询，终态由 applyBatch 在 Store.SyncTask 的事务中逐项核验。
+// 这里的 Pipeline.Publish 只排队，真正合并活动、套餐和证据的是 store.Store.Publish。
 package service
 
 import (
@@ -28,6 +33,7 @@ type Pipeline struct {
 	syncMu                          sync.Mutex          // 避免并发重复对账
 	store                           *store.Store        // 活动和采集状态的持久化入口
 	settings                        Settings            // 当前生效的只读配置
+	sources                         Settings            // 去除旧商家字段的可导出来源快照
 	collector                       collector           // 来源抓取器
 	tasks                           taskClient          // 异步任务客户端
 	sourceByID                      map[string]Source   // 按来源 ID 查询工作流
@@ -63,6 +69,7 @@ func Open(db *gorm.DB, settings Settings, modelURL, modelToken string, sourceCli
 	if err != nil {
 		return nil, err
 	}
+	// 预览可注入离线抓取器。公网采集和带内网令牌的任务请求必须使用不同客户端。
 	if sourceClient == nil {
 		sourceClient = publicHTTPClient()
 	}
@@ -71,6 +78,7 @@ func Open(db *gorm.DB, settings Settings, modelURL, modelToken string, sourceCli
 		collector: collector{client: sourceClient},
 		tasks:     newTaskClient(modelURL, modelToken),
 	}
+	// 采集与上新共用默认周期，复查与隐藏使用 Store 的独立默认值。隐藏必须早于永久停追。
 	pipeline.update = 30 * time.Minute
 	for name, target := range map[string]*time.Duration{"DEALS_UPDATE_INTERVAL": &pipeline.update, "DEALS_RECHECK_INTERVAL": &dealStore.Recheck, "DEALS_HIDE_AFTER": &dealStore.HideAfter} {
 		if raw := os.Getenv(name); raw != "" {
@@ -81,6 +89,7 @@ func Open(db *gorm.DB, settings Settings, modelURL, modelToken string, sourceCli
 			*target = d
 		}
 	}
+	// 恢复来源、商家与配置取消信号后，Pipeline 才可接受调度。
 	if err := pipeline.loadRegistry(settings); err != nil {
 		return nil, err
 	}
@@ -96,12 +105,14 @@ Collect
 @Modify description 将采集绑定到当前配置的取消信号。
 */
 func (p *Pipeline) Collect(ctx context.Context, now time.Time) {
+	// 同类轮询不排队等待；下次仍按每个来源的 NextPoll 补采。
 	if !p.collectMu.TryLock() {
 		return
 	}
 	defer p.collectMu.Unlock()
 	ctx, done := p.jobContext(ctx)
 	defer done()
+	// 网页来源最多四路并发；邮件先分流，避免同一 IMAP 连接交错执行命令。
 	var wg sync.WaitGroup
 	parallel := make(chan struct{}, 4)
 	var mailSources []Source
@@ -110,12 +121,14 @@ func (p *Pipeline) Collect(ctx context.Context, now time.Time) {
 			mailSources = append(mailSources, source)
 			continue
 		}
+		// 等并发名额时也响应热导入。退出前等已启动的任务停止使用旧索引。
 		select {
 		case parallel <- struct{}{}:
 		case <-ctx.Done():
 			wg.Wait()
 			return
 		}
+		// 单个站点超时只影响该来源，不中断其他来源。
 		wg.Go(func() {
 			defer func() { <-parallel }()
 			deadline, cancel := context.WithTimeout(ctx, time.Minute)
@@ -125,6 +138,7 @@ func (p *Pipeline) Collect(ctx context.Context, now time.Time) {
 			}
 		})
 	}
+	// 所有邮件来源共用一次只读登录和一个总时限，各自维护 UID 游标。
 	if len(mailSources) > 0 {
 		deadline, cancel := context.WithTimeout(ctx, 90*time.Second)
 		var box mailbox
@@ -152,6 +166,7 @@ collectSource
 @Modify description 官网只登记一条入口候选，整页由 Agent 访问。
 */
 func (p *Pipeline) collectSource(ctx context.Context, source Source, now time.Time, box *mailbox) error {
+	// 先检查来源和商家开关，停用期间不推进游标或下次轮询时间。
 	state, err := p.store.GetSourceProgress(ctx, source.ID)
 	if err != nil {
 		return err
@@ -173,9 +188,11 @@ func (p *Pipeline) collectSource(ctx context.Context, source Source, now time.Ti
 				return err
 			}
 		}
+		// 生成入口并不证明官网可访问，只有 Agent 结果对账才能更新官网健康状态。
 		state.NextPoll = now.Add(source.pollInterval(p.update))
 		return p.store.ScheduleDiscovery(ctx, state)
 	}
+	// 其余来源由 Go 读取增量内容。即便末尾出错，也先保存这一轮已取到的条目。
 	var items []sourceItem
 	var cursor string
 	var fetchErr error
@@ -184,6 +201,7 @@ func (p *Pipeline) collectSource(ctx context.Context, source Source, now time.Ti
 	} else {
 		items, cursor, fetchErr = p.collector.items(ctx, source, state.Cursor)
 	}
+	// 详情失败次数按本来源、本轮累计，达到阈值后 keepItem 不再连续请求受阻页面。
 	articleFailures := 0
 	for _, item := range items {
 		if err := p.keepItem(ctx, source, item, now, &articleFailures); err != nil {
@@ -197,11 +215,12 @@ func (p *Pipeline) collectSource(ctx context.Context, source Source, now time.Ti
 			return ctx.Err()
 		}
 		fetchErr = ctx.Err()
-		// The timeout itself is a source failure. Give SQLite a separate deadline.
+		// 超时需要记录失败，另给 SQLite 一小段时间写入状态，不能复用已超时的上下文。
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
 		defer cancel()
 	}
+	// 整轮成功才推进游标；失败从旧游标重读，已保存部分通过候选键去重。
 	interval := source.pollInterval(p.update)
 	nextPoll := now.Add(interval)
 	if fetchErr != nil {
@@ -212,12 +231,14 @@ func (p *Pipeline) collectSource(ctx context.Context, source Source, now time.Ti
 		state.Failures = 0
 		state.Cursor = cursor
 	}
+	// 收件箱和论坛没有新消息很常见；稳定输出条目的站点连续为空才提示检查选择器。
 	state.Problem = ""
 	if fetchErr == nil && len(items) == 0 && source.Kind != "email" && source.Forum == "" {
 		state.EmptyPolls++
 	} else {
 		state.EmptyPolls = 0
 	}
+	// 每轮只上报最优先的问题。全部恢复时也要调用 alert，以便发出恢复通知。
 	switch {
 	case state.Failures >= 3:
 		state.Problem = "连续采集失败，请检查来源和选择器"
@@ -253,20 +274,24 @@ func (p *Pipeline) keepItem(ctx context.Context, source Source, item sourceItem,
 	if item.Document.Text == "" && len(item.Document.Images) == 0 {
 		return nil
 	}
+	// 同一论坛的多个订阅共享主题键，其余来源各自划分命名空间。键标识条目，Hash 标识内容版本。
 	identity := firstText(source.Forum, source.ID)
 	key := hashText(identity, item.ID)
 	previous, err := p.store.GetCandidate(ctx, key)
 	if err != nil {
 		return err
 	}
+	// 时间窗只限制首次发现，已入池的旧帖仍允许更新价格和库存。
 	cutoff := now.Add(-14 * 24 * time.Hour)
 	if previous.Key == "" && !item.PublishedAt.IsZero() && item.PublishedAt.Before(cutoff) {
 		return nil
 	}
+	// 先算列表摘要指纹，再用正文和图片快照算最终版本；两者分别节省抓取和模型调用。
 	previewHash := hashText(hashDocument(item.Document, item.Author), source.Workflow, source.ContentSelector)
 	articleReadAt := previous.ArticleReadAt
 	articleTriedAt := previous.ArticleTriedAt
 	if (source.Kind == "rss" && source.ContentSelector != "") || source.Kind == "forum" {
+		// 按上次尝试而非上次成功限频，避免暂时被拦的帖子每轮都重试。
 		if previous.PreviewHash == previewHash && now.Sub(previous.ArticleTriedAt) < 12*time.Hour {
 			return nil
 		}
@@ -274,6 +299,7 @@ func (p *Pipeline) keepItem(ctx context.Context, source Source, item sourceItem,
 			articleTriedAt = now
 			article, err := p.collector.article(ctx, item.Document.URL, source.ContentSelector, source.allowedHosts(), item.Title)
 			if err == nil && (strings.TrimSpace(article.Text) != strings.TrimSpace(item.Title) || len(article.Images) > 0) {
+				// LET 被回复顶起时列表时间可能很新，拿到首帖时间后再做一次首次发现检查。
 				if article.PublishedAt != nil {
 					item.PublishedAt = *article.PublishedAt
 					if previous.Key == "" && item.PublishedAt.Before(cutoff) {
@@ -286,7 +312,7 @@ func (p *Pipeline) keepItem(ctx context.Context, source Source, item sourceItem,
 				*articleFailures += 1
 			}
 		}
-		// A blocked or missing first post must not replace a previously read one with a teaser.
+		// 正文读取失败时只记录尝试时间，不能让列表摘要覆盖之前读到的完整首帖。
 		if articleReadAt.Equal(previous.ArticleReadAt) && !articleReadAt.IsZero() {
 			return p.store.MarkArticleTried(ctx, previous, articleTriedAt)
 		}
@@ -328,6 +354,7 @@ func (p *Pipeline) keepItem(ctx context.Context, source Source, item sourceItem,
 	newHash := hashText(content, source.Workflow)
 	collectedAt := now
 	retryAfter := time.Time{}
+	// 同版只刷新抓取元数据，保留原排队位置和退避时间；新版本则重新参与上新。
 	if newHash == previous.Hash {
 		collectedAt = previous.CollectedAt
 		retryAfter = previous.RetryAfter
@@ -365,6 +392,7 @@ hashDocument
 @Return hash string 文档指纹
 */
 func hashDocument(document model.Document, author string) string {
+	// 链接顺序和排版空白不产生新版本；图片顺序影响模型引用的编号，必须保留。
 	links := slices.Clone(document.Links)
 	slices.Sort(links)
 	encoded, _ := json.Marshal(links)
@@ -379,6 +407,7 @@ hashText
 @Return hash string 十六进制摘要
 */
 func hashText(parts ...string) string {
+	// 用分隔符保留字段边界，避免不同字段组合拼出相同的输入串。
 	hash := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
 	return hex.EncodeToString(hash[:])
 }

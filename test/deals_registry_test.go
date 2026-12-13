@@ -103,6 +103,9 @@ func TestDealsRegistryUpload(t *testing.T) {
 	}
 	call(22, initial, 200)
 	saved := call(22, "", 200)
+	if strings.Contains(saved, `"merchants"`) || strings.Contains(saved, `"merchant"`) {
+		t.Fatalf("legacy merchant configuration leaked into export: %s", saved)
+	}
 	ctx := context.Background()
 	setEffort := func(user int64, effort string, want int) {
 		t.Helper()
@@ -128,6 +131,9 @@ func TestDealsRegistryUpload(t *testing.T) {
 		`{}`, initial + empty,
 		strings.Replace(initial, ".card", "[", 1),
 		strings.Replace(initial, "item_selector", "itemselector", 1),
+		strings.Replace(initial, `"browser":true`, `"cart":true`, 1),
+		strings.Replace(initial, `"merchant":"shop"`, `"cart":true,"forum":"shared"`, 1),
+		strings.Replace(initial, `"hosts":`, `"public_params":["session_id"],"hosts":`, 1),
 		strings.Replace(initial, `["shop.test"]`, `["shop.test","other.test"]`, 1),
 		// 第一条商家已写入，但第二条试图重绑现有 ID，整个事务必须回滚。
 		`{"merchants":[{"id":"extra","name":"Extra","hosts":["extra.test"]},{"id":"shop","name":"Conflict","hosts":["wrong.test"]}],"sources":[]}`,
@@ -196,6 +202,83 @@ func TestDealsRegistryUpload(t *testing.T) {
 	overview, err = service.AdminOverview(ctx)
 	if err != nil || len(overview.Sources) != 0 || len(overview.Merchants) != 2 {
 		t.Fatalf("removed source still active or vendor deleted: %+v %v", overview, err)
+	}
+	// 编辑与合并后，旧清单不得覆盖后台资料，原商家的活动仍使用原 ID。
+	manage := func(r request.Manage) {
+		t.Helper()
+		if err := service.Manage(ctx, 22, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	manage(request.Manage{Action: "create", Key: "ai", Title: "Sale", URL: "https://other.test/sale"})
+	var campaign model.Campaign
+	if err := db.First(&campaign).Error; err != nil {
+		t.Fatal(err)
+	}
+	rule := &model.AffiliateRule{ProductParam: "pid", Parameter: "aff", Value: "ours", ExampleProduct: "https://shop.test/p?pid=2", ExampleResult: "https://shop.test/p?pid=2&aff=ours"}
+	manage(request.Manage{Action: "profile", Key: "shop", Merchant: "Renamed", Affiliate: rule, Hosts: []string{"cart.shop.test"}, Aliases: []string{"Store"}, ForumAccounts: map[string][]string{"let": {"shop"}}})
+	if err := service.Manage(ctx, 22, request.Manage{Action: "profile", Key: "ai", Merchant: "Other", Hosts: []string{"cart.shop.test"}}); err == nil {
+		t.Fatal("accepted conflicting host")
+	}
+	manage(request.Manage{Action: "merge", Key: "ai", Target: "shop"})
+	call(22, initial, 200)
+	if err := service.InitializeDeals(""); err != nil {
+		t.Fatal(err)
+	}
+	overview, err = service.AdminOverview(ctx)
+	if err != nil || len(overview.Merchants) != 1 {
+		t.Fatalf("merge: %+v %v", overview, err)
+	}
+	v := overview.Merchants[0]
+	if v.ID != "shop" || v.Name != "Renamed" || len(v.Hosts) != 2 || len(v.Aliases) != 2 || len(v.ForumAccounts["let"]) != 1 || v.Affiliate == nil || *v.Affiliate != *rule {
+		t.Fatalf("profile not retained: %+v", v)
+	}
+	if err := db.First(&campaign, campaign.ID).Error; err != nil || campaign.MerchantID != "shop" || campaign.Merchant != "Renamed" {
+		t.Fatalf("lost original campaign: %+v %v", campaign, err)
+	}
+}
+
+/*
+TestDealsLegacyRegistryMigration
+@Description 从旧库恢复时一次性迁移完整商家资料、保留禁用状态、候选和接收游标。
+@Create OpenCode 2026-12-13
+@Param t *testing.T 测试上下文
+*/
+func TestDealsLegacyRegistryMigration(t *testing.T) {
+	db := openDealsTestDB(t)
+	legacy := `{"merchants":[{"id":"stable","name":"Shop","hosts":["shop.test","billing.shop.test"],"aliases":["Alias"],"forum_accounts":{"let":["Official"]},"product_params":["product"],"public_params":["term"],"affiliate":{"parameter":"aff","value":"ours","product_param":"product","example_product":"https://shop.test/p?product=3","example_result":"https://shop.test/p?product=3&aff=ours"}}],"sources":[{"id":"news","kind":"email","name":"Shop","merchant":"stable","senders":["news@shop.test"]}]}`
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, err := service.Open(db, service.Settings{}, "", "", nil)
+	must(err)
+	must(db.Create(&model.Vendor{ID: "stable", Name: "Shop", Host: "shop.test", Manual: true, Disabled: true}).Error)
+	must(db.Create(&model.SourceRegistry{ID: 1, Content: legacy, ReasoningEffort: "high"}).Error)
+	must(db.Create(&model.SourceProgress{SourceID: "news", Cursor: "unread"}).Error)
+	must(db.Create(&model.Candidate{Key: "one", SourceID: "news", Hash: "before"}).Error)
+	for range 2 {
+		_, err = service.Open(db, service.Settings{}, "", "", nil)
+		must(err)
+		var row model.SourceRegistry
+		must(db.First(&row).Error)
+		if row.ReasoningEffort != "high" || strings.Contains(row.Content, `"merchant`) || !strings.Contains(row.Content, `"official_host":"shop.test"`) {
+			t.Fatalf("bad migration: %+v", row)
+		}
+		var v model.Vendor
+		must(db.First(&v).Error)
+		if v.ID != "stable" || !v.Disabled || !v.Manual || len(v.Hosts) != 1 || len(v.Aliases) != 1 || len(v.ForumAccounts["let"]) != 1 || v.Affiliate == nil || len(v.ProductParams) != 1 || len(v.PublicParams) != 1 || len(v.Sources) != 1 {
+			t.Fatalf("incomplete profile: %+v", v)
+		}
+		var state model.SourceProgress
+		must(db.First(&state).Error)
+		var candidate model.Candidate
+		must(db.First(&candidate).Error)
+		if state.Cursor != "unread" || candidate.Hash != "before" {
+			t.Fatal("migration reset incremental state")
+		}
 	}
 }
 

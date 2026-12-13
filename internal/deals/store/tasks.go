@@ -21,15 +21,18 @@ Enqueue
 */
 func (s *Store) Enqueue(ctx context.Context, task model.AgentTask, actor int64) error {
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// 调度查询只能排除当时已占用的条目。自动调度和人工重试同时选中时，以主键插入结果为准。
 		for _, item := range task.Items {
 			res := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&model.TaskClaim{Key: item.ID, TaskID: task.ID})
 			if res.Error != nil {
 				return res.Error
 			}
+			// 任一条目冲突就回滚本批先前的插入，避免留下没有任务的占用，或只投递半批。
 			if res.RowsAffected == 0 {
 				return ErrClaimed
 			}
 		}
+		// 重试生成新任务，审计记录用 Parent 追溯原任务；两者与占用一起提交。
 		if actor != 0 {
 			if err := tx.Create(&model.Audit{Actor: actor, Action: "retry", Target: task.ID, Detail: task.Parent}).Error; err != nil {
 				return err
@@ -39,6 +42,7 @@ func (s *Store) Enqueue(ctx context.Context, task model.AgentTask, actor int64) 
 	})
 }
 
+// ErrClaimed 表示批内至少一个条目正在由其他任务处理。
 var ErrClaimed = errors.New("task already in progress")
 
 /*
@@ -67,8 +71,10 @@ func (s *Store) Tasks(ctx context.Context, pending bool) ([]model.AgentTask, err
 	db := s.db.WithContext(ctx)
 	var tasks []model.AgentTask
 	if pending {
+		// 包括已完成业务写入、但远端确认失败的任务，重启后仍要回收它们的断点。
 		db = db.Where("ack = false").Order("created_at")
 	} else {
+		// 管理页只读摘要。Payload 可能包含原文和内联图片。
 		db = db.Omit("Payload").Order("finished IS NULL DESC, created_at DESC").Limit(100)
 	}
 	err := db.Find(&tasks).Error
@@ -101,6 +107,7 @@ CancelTask
 */
 func (s *Store) CancelTask(ctx context.Context, id string, actor int64) error {
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// 先撤销本地发布权。远端可能仍在执行，此处保留占用，等 syncOne 对账后再放行下一批。
 		r := tx.Model(&model.AgentTask{}).Where("id = ? AND finished IS NULL", id).Update("state", "cancelling")
 		if r.Error != nil {
 			return r.Error
@@ -127,12 +134,15 @@ SyncTask
 */
 func (s *Store) SyncTask(ctx context.Context, old model.AgentTask, next *model.AgentTask, apply func(*Store) error) error {
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// 比较轮询前的状态。网络往返期间若管理员已取消或其他对账已完成，本轮快照作废。
 		claim := tx.Model(&model.AgentTask{}).Where("id = ? AND state = ? AND finished IS NULL", old.ID, old.State).Update("state", next.State)
 		if claim.Error != nil || claim.RowsAffected == 0 {
 			return claim.Error
 		}
+		// 给回调传事务绑定的 Store；误用外层连接会把活动写入和任务完成标记拆成两次提交。
 		local := *s
 		local.db = tx
+		// 中间状态只更新进度和用量；所有终态（含失败、取消）都要处理逐项结果。
 		if next.Finished != nil {
 			if err := apply(&local); err != nil {
 				return err
@@ -147,10 +157,12 @@ func (s *Store) SyncTask(ctx context.Context, old model.AgentTask, next *model.A
 					return err
 				}
 			}
+			// 只释放本任务持有的键。后续计费或保存失败会一起回滚；远端 ACK 在提交之后单独重试。
 			if err := tx.Where("task_id = ?", next.ID).Delete(&model.TaskClaim{}).Error; err != nil {
 				return err
 			}
 		}
+		// Python 返回累计值，按已持久化的快照算增量，避免轮询或断线重连重复计费。
 		tokens := next.Usage.Input + next.Usage.Output - old.Usage.Input - old.Usage.Output
 		calls := next.Usage.ModelCalls - old.Usage.ModelCalls
 		if calls < 0 || tokens < 0 {
@@ -158,6 +170,7 @@ func (s *Store) SyncTask(ctx context.Context, old model.AgentTask, next *model.A
 		}
 		failed := next.State == "failed" || next.State == "timed_out"
 		if calls > 0 || tokens > 0 || failed {
+			// 来源统计将官网发现和候选提取都计入上新，复查单独计数。
 			action := next.Kind
 			if action == "discover" {
 				action = "extract"
@@ -180,6 +193,7 @@ AckTask
 */
 func (s *Store) AckTask(ctx context.Context, id string) error {
 	db := s.db.WithContext(ctx)
+	// 只有业务已提交的任务才能确认；保留未确认记录供下一轮继续对账。
 	if err := db.Model(&model.AgentTask{}).Where("id = ? AND finished IS NOT NULL", id).Update("ack", true).Error; err != nil {
 		return err
 	}

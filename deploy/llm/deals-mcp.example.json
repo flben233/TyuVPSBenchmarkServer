@@ -1,4 +1,6 @@
 {
+  "cart_hosts": [],
+  "browser_only_hosts": [],
   "mcpServers": {
     "fetch": {
       "transport": "streamable_http",

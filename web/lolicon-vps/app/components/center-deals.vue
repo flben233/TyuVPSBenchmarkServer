@@ -80,7 +80,33 @@ async function load() {
     busy.value = false;
   }
 }
+const profileLists = { hosts: "已确认的附加域名", aliases: "别名", product_params: "商品参数（按优先级）", public_params: "邮件公开结算参数" };
+const affiliateFields = {
+  parameter: "推广参数名", value: "推广标识", product_param: "商品参数", product_path: "商品路径",
+  target_path: "目标路径", wrapper_url: "推广入口", target_parameter: "目标参数名",
+  example_product: "已确认的原商品链接", example_result: "对应的推广链接",
+};
+function editVendor(row) {
+  form.value = {
+    action: "profile", key: row.ID, merchant: row.Name, host: row.Host,
+    hosts: [...(row.Hosts || [])], aliases: [...(row.Aliases || [])],
+    product_params: [...(row.ProductParams || [])], public_params: [...(row.PublicParams || [])],
+    accounts: JSON.stringify(row.ForumAccounts || {}, null, 2),
+    affiliate: row.Affiliate ? { ...row.Affiliate } : null,
+  };
+}
 async function submit(body) {
+  if (body.action === "profile") {
+    const { accounts, ...profile } = body;
+    try { body = { ...profile, forum_accounts: JSON.parse(accounts || "{}") }; }
+    catch { return ElMessage.error("论坛账号需要填写有效的 JSON"); }
+  }
+  if (body.action === "merge") {
+    const target = data.value.merchants.find(v => v.ID === body.target);
+    if (!target) return ElMessage.error("请选择保留的商家");
+    try { await ElMessageBox.confirm(`将 ${body.host} 的域名、活动和价格历史并入 ${target.Name}（${target.Host}），并确认这些域名的归属？此操作不可撤销。`, "合并商家"); }
+    catch { return; }
+  }
   if (body.action === "remove") {
     try { await ElMessageBox.confirm("下架后将停止追踪，直至手动恢复。", "确认下架"); }
     catch { return; }
@@ -157,14 +183,18 @@ onMounted(load);
         <el-button @click="form={action:'register'}">新增商家</el-button>
         <el-table :data="data.merchants" row-key="ID">
           <el-table-column prop="Name" label="名称" />
-          <el-table-column prop="Host" label="官网" min-width="160" />
+          <el-table-column label="主域名 / 关联来源" min-width="160"><template #default="{row}">
+            {{ row.Host }}<br>{{ row.Sources?.join("、") || (row.Manual ? "人工确认" : "自动发现，未确认") }}
+          </template></el-table-column>
           <el-table-column label="活动 / 库存追踪"><template #default="{row}">
             {{ campaigns.filter(c=>c.MerchantID===row.ID && c.tracking).length }} /
             {{ campaigns.filter(c=>c.MerchantID===row.ID && c.TrackStock).length }}
           </template></el-table-column>
-          <el-table-column label="管理" width="190"><template #default="{row}">
+          <el-table-column label="管理" width="260"><template #default="{row}">
             <span v-if="row.Manual">人工</span>
-            <el-button v-else link type="primary" @click="submit({action:'promote',key:row.ID})">AI 转人工</el-button>
+            <el-button v-else link type="primary" @click="submit({action:'promote',key:row.ID})">确认并保留</el-button>
+            <el-button link @click="editVendor(row)">资料与 AFF</el-button>
+            <el-button link :disabled="row.Disabled" @click="form={action:'merge',key:row.ID,host:row.Host}">合并</el-button>
             <el-button link @click="submit({action:'vendor',key:row.ID,disabled:!row.Disabled})">{{ row.Disabled?'启用':'停用' }}</el-button>
           </template></el-table-column>
         </el-table>
@@ -174,7 +204,7 @@ onMounted(load);
         <el-button type="primary" @click="sourceFile.click()">上传 sources.json</el-button>
         <el-button @click="exportSources">导出配置</el-button>
         <p v-if="data.enabled === false">自动调度已关闭。设置 DEALS_ENABLED=1 后启用采集与复查。</p>
-        <p v-else-if="!data.sources?.length">尚未配置来源，请上传包含 merchants 和 sources 数组的 JSON 文件。</p>
+        <p v-else-if="!data.sources?.length">请上传包含 sources 数组的 JSON 文件。系统会自动登记商家。</p>
         <el-table :data="data.sources">
           <el-table-column label="源 / 版本" min-width="190"><template #default="{row}">{{ row.id }} · {{ row.version }}</template></el-table-column>
           <el-table-column label="采集 / 发现" min-width="175"><template #default="{row}">{{ date(row.state.LastSuccess) }}<br>{{ date(row.state.LastDiscovery) }}</template></el-table-column>
@@ -201,6 +231,33 @@ onMounted(load);
         <template v-if="form.action==='register'">
           <el-form-item label="商家"><el-input v-model="form.merchant" /></el-form-item>
           <el-form-item label="官网域名"><el-input v-model="form.host" placeholder="example.com" /></el-form-item>
+        </template>
+        <template v-else-if="form.action==='profile'">
+          <p>保存后将确认 {{ form.host }} 的归属并永久保留商家。</p>
+          <el-form-item label="商家名称"><el-input v-model="form.merchant" /></el-form-item>
+          <el-form-item v-for="(label, key) in profileLists" :key="key" :label="label">
+            <el-select v-model="form[key]" multiple filterable allow-create default-first-option placeholder="输入后按回车">
+              <template v-if="key==='hosts'">
+                <el-option v-for="host in data.merchants.find(v=>v.ID===form.key)?.Discovered" :key="host" :label="`${host}（待确认）`" :value="host" />
+              </template>
+            </el-select>
+          </el-form-item>
+          <el-form-item label="已确认的论坛账号，例如 {&quot;let&quot;:[&quot;Vendor&quot;]}">
+            <el-input type="textarea" v-model="form.accounts" autosize />
+          </el-form-item>
+          <el-form-item label="启用 AFF"><el-switch :model-value="!!form.affiliate" @change="enabled=>form.affiliate=enabled?{}:null" /></el-form-item>
+          <template v-if="form.affiliate">
+            <el-form-item v-for="(label, key) in affiliateFields" :key="key" :label="label">
+              <el-input v-model="form.affiliate[key]" />
+            </el-form-item>
+          </template>
+        </template>
+        <template v-else-if="form.action==='merge'">
+          <el-form-item :label="`将 ${form.host} 合并到`">
+            <el-select v-model="form.target" filterable>
+              <el-option v-for="v in data.merchants.filter(v=>!v.Disabled && v.ID!==form.key)" :key="v.ID" :label="`${v.Name} · ${v.Host}`" :value="v.ID" />
+            </el-select>
+          </el-form-item>
         </template>
         <template v-else>
           <template v-if="form.action==='create'">

@@ -336,20 +336,50 @@ func TestDealsCartRequiresMatchingTerms(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC()
 	const sale = "https://shop.test/promotion"
-	const product = "https://shop.test/cart.php?a=add&pid=5&aff=other"
+	const product = "https://shop.test/products/vps?bundle=abc&aff=other"
+	const direct = "https://shop.test/products/vps?bundle=abc"
 	t.Setenv("DEALS_RECHECK_INTERVAL", "1m")
-	settings := service.Settings{Merchants: []service.Merchant{{ID: "shop", Name: "Shop", Hosts: []string{"shop.test"}}}, Sources: []service.Source{{ID: "sale", Name: "Shop", URL: sale, Merchant: "shop", Browser: true, Kind: "page"}}}
+	settings := service.Settings{Merchants: []service.Merchant{{ID: "shop", Name: "Shop", Hosts: []string{"shop.test"}, ProductParams: []string{"bundle"}}}, Sources: []service.Source{{ID: "sale", Name: "Shop", URL: sale, Merchant: "shop", Browser: true, Cart: true, Kind: "page"}}}
 	text := "Login required. Coupon SAVE25 expired"
 	verdict := "invalid"
 	api := taskServer(t, func(b testBatch, item testItem) (any, []model.Document) {
 		if b.Type == "discover" {
 			return []map[string]any{{"campaign": "Winter", "merchant": "Shop", "plan": "VPS", "coupon": "SAVE25", "price": "15", "currency": "USD", "billing_months": 12, "quote": "Winter VPS SAVE25 $15 / year", "evidence_url": sale, "purchase_url": product}}, []model.Document{{URL: sale, Text: "Winter VPS SAVE25 $15 / year", Links: []string{product}}}
 		}
-		if len(item.Options) != 1 || item.Options[0].Coupon != "SAVE25" || item.Options[0].BillingMonths == nil || *item.Options[0].BillingMonths != 12 {
+		if !b.Cart || len(item.Options) != 1 || item.Options[0].PurchaseURL != direct || item.Options[0].Coupon != "SAVE25" || item.Options[0].BillingMonths == nil || *item.Options[0].BillingMonths != 12 {
 			t.Error("bad cart input")
 		}
-		const cart = "https://shop.test/cart.php?a=add&billingcycle=annually&pid=5#cart"
-		return store.Review{URL: cart, Quote: text, Verdict: verdict}, []model.Document{{URL: cart, View: "cart", Text: text, BeforeCoupon: "VPS $20 / year"}}
+		before := model.Document{URL: direct, View: "cart", ID: "first", TaskID: b.ID, Tool: "browser_snapshot",
+			CapturedAt: &now, SessionID: "isolated", OptionID: item.Options[0].ID, ProductURL: direct, Phase: "before", Text: "VPS $20 / year"}
+		after := before
+		after.ID, after.ParentID, after.BeforeID, after.Phase, after.Text = "last", before.ID, before.ID, "after", text
+		check := store.CouponVerification{OptionID: before.OptionID, Status: verdict, Coupon: "SAVE25", Currency: "USD", BillingMonths: 12,
+			PriceBefore: "20", PriceAfter: "14.99", Discount: "5.01", BeforeID: before.ID, AfterID: after.ID, BeforeQuote: before.Text, AfterQuote: after.Text}
+		// 伪造的上下文、引用、账期和优惠金额均不得改变已发布套餐。
+		switch verdict {
+		case "session":
+			after.SessionID, check.Status = "other", "applied"
+		case "option":
+			after.OptionID, check.Status = before.OptionID+1, "applied"
+		case "missing":
+			check.AfterID, check.Status = "fake", "applied"
+		case "discount":
+			check.Discount, check.Status = "1", "applied"
+		case "task":
+			after.TaskID, check.Status = "unrelated", "applied"
+		case "adjacent", "other-plan":
+			// Playwright 将套餐条件与金额拆成相邻段落时，仍须对应同一个商品。
+			plan := "VPS"
+			if verdict == "other-plan" {
+				plan = "Other"
+			}
+			before.Text = "- paragraph [ref=e2]: " + plan + ", annually\n- paragraph [ref=e3]: $20.00 USD"
+			after.Text = "- paragraph [ref=e2]: " + plan + ", annually\n- paragraph [ref=e3]: SAVE25 applied. $14.99 USD"
+			check.BeforeQuote, check.AfterQuote, check.Status = "$20.00 USD", "SAVE25 applied. $14.99 USD", "applied"
+		case "invalid":
+			after.URL = "https://shop.test/basket"
+		}
+		return store.Review{Verdict: "valid", Coupons: []store.CouponVerification{check}}, []model.Document{before, after}
 	})
 	defer api.Close()
 	p, err := service.Open(db, settings, api.URL, "test", nil)
@@ -361,12 +391,31 @@ func TestDealsCartRequiresMatchingTerms(t *testing.T) {
 		t.Fatal(err)
 	}
 	syncTasks(t, p)
+	const applied = "Coupon SAVE25 applied. VPS $14.99 / year"
 	for i, step := range []struct{ message, verdict, state, method string }{
 		{text, "invalid", model.Active, "website"},
 		{"Coupon OTHER expired", "invalid", model.Active, "website"},
-		{"Coupon SAVE25 not applied", "valid", model.Active, "website"},
-		{"Coupon OTHER applied", "valid", model.Active, "website"},
-		{"Coupon SAVE25 applied. VPS $15 / year", "valid", model.Active, "cart"},
+		{"Coupon SAVE25 expired: minimum spend", "invalid", model.Active, "website"},
+		{`- button "Apply SAVE25" [disabled]`, "invalid", model.Active, "website"},
+		{"Coupon SAVE25\nCoupon OTHER expired", "invalid", model.Active, "website"},
+		{"Coupon SAVE25 not applied. VPS $14.99 / year", "applied", model.Active, "website"},
+		{"Coupon OTHER applied. VPS $14.99 / year", "applied", model.Active, "website"},
+		{"Coupon SAVE25 applied. VPS $14.99 / month", "applied", model.Active, "website"},
+		{"Coupon SAVE25 applied. VPS EUR 14.99 / year", "applied", model.Active, "website"},
+		{"Coupon SAVE25 applied. VPS $14.99 CAD / year", "applied", model.Active, "website"},
+		{"Coupon SAVE25 applied. VPS $14.99 / 2 years", "applied", model.Active, "website"},
+		{"Coupon SAVE25 applied. VPS renewal $14.99 / year", "applied", model.Active, "website"},
+		{"Coupon SAVE25 applied. VPS $14.99 off, total $20 / year", "applied", model.Active, "website"},
+		{"SAVE25 VPS $14.99 / year", "applied", model.Active, "website"},
+		{"Coupon SAVE25 applied. VPS $15 / year", "applied", model.Active, "website"},
+		{applied, "session", model.Active, "website"},
+		{applied, "option", model.Active, "website"},
+		{applied, "missing", model.Active, "website"},
+		{applied, "discount", model.Active, "website"},
+		{applied, "task", model.Active, "website"},
+		{applied, "other-plan", model.Active, "website"},
+		{applied, "adjacent", model.Active, "cart"},
+		{applied, "applied", model.Active, "cart"},
 		{"Coupon SAVE25 expired", "invalid", model.Ended, "cart"},
 	} {
 		text, verdict = step.message, step.verdict
@@ -378,6 +427,107 @@ func TestDealsCartRequiresMatchingTerms(t *testing.T) {
 		if err := db.First(&c).Error; err != nil || c.State != step.state || c.Method != step.method {
 			t.Fatalf("after %q: %+v %v", text, c, err)
 		}
+		var offer model.Offer
+		price := "15"
+		if step.method == "cart" {
+			price = "14.99"
+		}
+		if err := db.First(&offer).Error; err != nil || offer.Terms.Price != price || offer.ProductID != "bundle:abc" {
+			t.Fatalf("after %s: %+v %v", verdict, offer, err)
+		}
+		var task model.AgentTask
+		if err := db.Where("kind = ?", "review").Order("created_at DESC").First(&task).Error; err != nil ||
+			len(task.Items) != 1 || len(task.Items[0].Coupons) != 1 {
+			t.Fatalf("missing verification summary: %v", err)
+		}
+		check := task.Items[0].Coupons[0]
+		if step.method == "website" && (check.Status != "unknown" || check.After != "") ||
+			step.verdict == "applied" && step.method == "cart" && (check.Before != "20" || check.After != price) {
+			t.Fatalf("unexpected verification summary: %+v", check)
+		}
+	}
+}
+
+/*
+TestDealsCartInventoryAndProductHistory
+@Description 更换商品参数后仍复用历史记录，单套餐缺货只影响对应库存和补货跟踪。
+@Create OpenCode 2026-12-13
+@Param t *testing.T 测试上下文
+*/
+func TestDealsCartInventoryAndProductHistory(t *testing.T) {
+	db := openDealsTestDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	const sale = "https://shop.test/sale"
+	const direct = "https://shop.test/plans/vps?pid=12&bundle=kvm"
+	const other = "https://shop.test/plans/value"
+	settings := service.Settings{
+		Merchants: []service.Merchant{{ID: "shop", Name: "Shop", Hosts: []string{"shop.test"}}},
+		Sources:   []service.Source{{ID: "sale", Name: "Shop", Kind: "page", URL: sale, Merchant: "shop", Browser: true, Cart: true}},
+	}
+	api := taskServer(t, func(b testBatch, item testItem) (any, []model.Document) {
+		if b.Type == "discover" {
+			var offers []map[string]any
+			for name, link := range map[string]string{"KVM": direct, "Value": other} {
+				offers = append(offers, map[string]any{"merchant": "Shop", "campaign": "Sale", "plan": name,
+					"coupon": "SAVE", "price": "15", "currency": "USD", "billing_months": 12,
+					"quote": name + " SAVE $15 / year", "purchase_url": link, "evidence_url": sale})
+			}
+			return offers, []model.Document{{URL: sale, Links: []string{direct, other}, Text: "KVM SAVE $15 / year. Value SAVE $15 / year"}}
+		}
+		for _, o := range item.Options {
+			if o.Plan != "KVM" {
+				continue
+			}
+			d := model.Document{ID: "stock", OptionID: o.ID, TaskID: b.ID, CapturedAt: &now, SessionID: "single",
+				Tool: "browser_snapshot", Phase: "before", URL: o.PurchaseURL, ProductURL: o.PurchaseURL, View: "cart", Text: "KVM yearly sold out"}
+			return store.Review{Verdict: "sold_out", Coupons: []store.CouponVerification{{
+				OptionID: o.ID, Status: "sold_out", Coupon: "SAVE", BeforeID: d.ID, BeforeQuote: d.Text, Currency: "USD", BillingMonths: 12,
+			}}}, []model.Document{d}
+		}
+		t.Error("missing KVM")
+		return nil, nil
+	})
+	defer api.Close()
+	var p *service.Pipeline
+	var original model.Offer
+	for n := range 2 {
+		// 第二次导入时为同一个商品配置更高优先级的业务参数。
+		if n == 1 {
+			settings.Merchants[0].ProductParams = []string{"bundle"}
+		}
+		var err error
+		p, err = service.Open(db, settings, api.URL, "test", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		at := now.Add(time.Duration(n) * time.Hour)
+		p.Collect(ctx, at)
+		if err = p.Publish(ctx, at); err != nil {
+			t.Fatal(err)
+		}
+		syncTasks(t, p)
+		var rows []model.Offer
+		var points int64
+		if err = db.Order("plan").Find(&rows).Error; err != nil || len(rows) != 2 || rows[0].ProductID != "pid:12" ||
+			!strings.HasPrefix(rows[1].ProductID, "url:") || db.Model(&model.PricePoint{}).Count(&points).Error != nil || points != 2 {
+			t.Fatalf("identity/history changed: %+v, points=%d, err=%v", rows, points, err)
+		}
+		if n == 1 && (original.Key != rows[0].Key || original.ID != rows[0].ID || original.PlanKey != rows[0].PlanKey) {
+			t.Fatal("historical product keys changed")
+		}
+		original = rows[0]
+	}
+	var before, after model.Campaign
+	if err := db.First(&before).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Recheck(ctx, now.Add(9*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	syncTasks(t, p)
+	if err := db.First(&after).Error; err != nil || !after.TrackStock || after.State != model.Active || !after.Confirmed.Equal(before.Confirmed) {
+		t.Fatalf("partial stock was applied to the whole campaign: %+v %v", after, err)
 	}
 }
 
@@ -464,6 +614,13 @@ Content-Type: text/html; charset=utf-8
 		if strings.Contains(strings.ToLower(string(b)), strings.ToLower(bad)) {
 			t.Fatalf("private field %q leaked", bad)
 		}
+	}
+	// 邮件只允许清单中声明的公开参数进入证据，不得携带额外的用户标识。
+	m.ProductParams, m.PublicParams = []string{"bundle"}, []string{"term"}
+	custom := strings.Replace(raw, "utm_source=private-id", "bundle=kvm&term=annual&uid=private-id", 1)
+	if doc, ok := service.ParsePromotionMail([]byte(custom), s, m, "mx.test"); !ok ||
+		len(doc.Links) != 1 || doc.Links[0] != "https://vendor.test/promo?bundle=kvm&term=annual" {
+		t.Fatalf("wrong public mail parameters: %v", doc.Links)
 	}
 	for _, bad := range []string{strings.Replace(raw, "dmarc=pass", "dmarc=fail", 1), strings.Replace(raw, "Winter sale", "Password reset login", 1)} {
 		if _, ok := service.ParsePromotionMail([]byte(bad), s, m, "mx.test"); ok {

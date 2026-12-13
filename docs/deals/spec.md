@@ -13,7 +13,7 @@
 | 商家官方 Telegram | 登记经官网链接或人工确认的公开公告频道；按消息 ID 增量读取，保留单条消息链接 | 「官方 Telegram」 |
 | 商家邮件 | 现有邮箱 IMAP over TLS 只读拉取，按发件地址与可信收件服务的 DMARC 结果筛选 | 官方邮件，展示脱敏摘录 |
 
-公开来源请求统一使用桌面 Chrome 的 User-Agent。论坛和 Telegram 按来源窗口增量采集，官网默认跟随上新周期。各来源独立记录进度和失败。商家可由清单或后台人工加入；网友分享中识别的未知商家可按原文域名登记，最后一个活动及库存追踪结束后清理。后台转人工后保留。
+公开来源请求统一使用桌面 Chrome 的 User-Agent。论坛和 Telegram 按来源窗口增量采集，官网默认跟随上新周期。各来源独立记录进度和失败。商家由一手来源或社区报价的实际链接自动登记。没有启用的一手来源、追踪活动或待补货套餐时，自动商家可回收；人工确认和停用记录保留。
 
 ## LLM 模块拆包与配置
 
@@ -39,7 +39,7 @@ Go 复用 `internal/common/cron.go` 每分钟检查到期任务。SQLite 持久�
 
 ## AFF 链接
 
-AFF 是商家清单上的独立白名单配置，记录官方购买域名、站主的推广标识、商家支持的链接格式和真实样例。
+AFF 在后台商家档案中独立配置，记录官方购买域名、站主的推广标识、商家支持的链接格式和真实样例。
 
 Agent 负责识别购买链接，并参考商家后台示例为新格式提出转换规则。**Go 只应用已验证的规则**，支持追加或替换推广参数、生成带目标地址的推广链接。转换后必须保留原套餐、机房、付款周期和优惠码。无法确认推广链接能直达对应套餐时，购买按钮使用原商品直链。
 
@@ -71,31 +71,32 @@ Agent 负责识别购买链接，并参考商家后台示例为新格式提出�
 
 ### 来源配置与导入
 
-`GET /api/admin/deals/sources` 下载当前人工配置，`POST /api/admin/deals/sources` 上传整份 JSON（管理员 Bearer 认证，`multipart/form-data` 的 `file`，最大 1 MiB）。导出不包含独立注册的商家、开关、用量和凭据。顶层必须同时有 `merchants`、`sources` 两个数组。未知字段、重复 ID、域名冲突、无效选择器或不匹配的 AFF 样例会拒绝导入，保留原配置。
+`GET /api/admin/deals/sources` 下载当前来源，`POST /api/admin/deals/sources` 上传整份 JSON（管理员 Bearer 认证，`multipart/form-data` 的 `file`，最大 1 MiB）。顶层只需 `sources` 数组，导出不包含商家档案、开关、用量和凭据。未知字段、重复 ID、域名冲突或无效选择器会拒绝导入，保留原配置。
 
-导入是**全量替换**。成功后无需重启，旧任务中断，新任务使用新配置。未列出的源停止采集；删除来源或改变其工作流、选择器等采集规则会清除该源的候选和游标。只改名称或间隔不清空候选。保留同 ID 的启停开关、累计用量、活动、证据和价格历史。上传 `{"merchants":[],"sources":[]}` 可清空人工配置。商家注册表独立保留；只在后台新增商家不会自动采集其官网。
+导入是**全量替换来源**。成功后无需重启，旧任务中断，新任务使用新配置。未列出的源停止采集；删除来源或改变其工作流、选择器等采集规则会清除该源的候选和游标。只改名称或间隔不清空候选。保留同 ID 的启停开关、累计用量、活动、证据和价格历史。上传 `{"sources":[]}` 可清空来源。旧库启动或上传旧清单时，将 `merchants` 和 `merchant` 绑定一次性迁入 SQLite 商家档案及来源的 `official_host`，保留原 ID；旧备份不能覆盖已迁移或后台确认的资料。跨库搬迁商家档案需备份数据库。
 
-- `merchants`：`id`、`name`、`hosts` 必填，首个域名是注册表中的官网，保持 ID 和该域名稳定。可配置 `aliases`、`forum_accounts` 和经确认的 `affiliate`。
-- `sources`：`id`、`name`、`kind` 必填；非邮件使用公开 HTTPS `url`。`merchant` 引用本清单的商家 ID；`hosts` 为额外允许访问的域名。`forum` 用于跨订阅按主题去重，`categories` 过滤 RSS 分类。
+- `sources`：`id`、`name`、`kind` 必填；非邮件使用公开 HTTPS `url`。`forum` 用于跨订阅按主题去重，`categories` 过滤 RSS 分类。
+- `page` 默认按入口域名登记，邮件默认按已认证发件域归属。可选 `official_host` 表示管理员已确认渠道所属的官网，例如商家 RSS、官方 Telegram 或不同发信域的邮件。不填时 Telegram 和普通 RSS 按社区来源处理。`hosts` 用于 Go 采集的额外主机；一手网页来源上的 `hosts` 也确认这些域名归同一商家。普通社区来源无需列出外链域名。
+- 后台「商家注册表」支持 `profile` 完整编辑名称、附加域名、别名、已确认论坛账号、商品参数及 AFF 样例；`merge` 将 `key` 并入 `target`，保留原活动、套餐、价格历史和去重键。停用商家和冲突 AFF 规则不能合并。
 - `campaign_name`：可选，仅用于明确属于单个活动的商家 `page` 专页。论坛、Telegram 等引用同一官网 URL 作为证据时共用该名称，期次和券码仍独立。承载多个活动的入口请留空。
 - `interval` 控制轮询频率，至少 `1m`；未设置时官网页及商家 RSS 跟随上新周期，其余默认 `5m`。`workflow` 是来源的 Markdown 操作步骤（上限 16,000 字节），按任务生成独立虚拟 `SKILL.md`。`max_fetch` 是跟进页面预算（默认 4，最大 4）。`image_hosts` 可添加图片域名，海报识别需图文模型。`browser` 允许 Agent 使用 Playwright MCP。历史清单的 `views` 仅兼容读写，不再触发点击。
 
 | `kind` | `item_selector` | `content_selector` |
 |---|---|---|
-| `page` | Fetch MCP 读取全部匹配卡片，例如 `article.sn-plan`，由一个任务提取整页 | 无 `item_selector` 时用作 Fetch 选择器 |
+| `page` | 作为页面结构提示传给模型，例如 `article.sn-plan`，由一个任务提取整页 | 无 `item_selector` 时用作结构提示 |
 | `forum` | 主题链接 | 首帖正文 |
 | `rss` | 订阅按 XML 条目解析；只有额外配置 `index_url` 才填写索引页公告链接选择器 | 跟进文章或首帖的正文 |
 | `telegram` | 含 `data-post` 的消息容器 | 单条消息内的正文和海报 |
 | `email` | 不使用 CSS，按 `senders` 匹配 | 由 MIME 解析 |
 
-示例含 6 家商家、11 个公开来源。GreenCloud 的选择器只通过离线样本验证，实站曾返回 403。邮箱发件规则和 AFF 应按实际站点或账号配置。
+示例仅配置 11 个公开来源。GreenCloud 的选择器只通过离线样本验证，实站曾返回 403。邮箱发件规则和 AFF 应按实际站点或账号配置。
 
 ### 可选：收信
 
 在部署环境配置 `DEALS_IMAP_ADDR`（如 `imap.example.org:993`）、`DEALS_IMAP_USER`、`DEALS_IMAP_PASSWORD`（应用密码）、`DEALS_IMAP_FOLDER`（默认 `INBOX`）和 `DEALS_IMAP_AUTHSERV`（收件服务生成的第一条 `Authentication-Results` 中分号前的认证服务器 ID）。收件服务应覆盖伪造的同名认证头。在自定义清单的 `sources` 数组追加以下形式的来源，替换为确切的订阅发件地址：
 
 ```json
-{"id":"vendor-newsletter","name":"商家订阅","kind":"email","merchant":"racknerd","senders":["newsletter@example.org"],"interval":"5m","workflow":"1. 只接受明确群发、公开且可重复使用的 VPS 促销，排除个人及一次性券。\n2. 核对原文、海报和截止日期，标记 public_promotion，证据使用原始 email: 编号。\n3. 不访问个性化链接，无法判断公开性时跳过。"}
+{"id":"vendor-newsletter","name":"商家订阅","kind":"email","senders":["newsletter@example.org"],"interval":"5m","workflow":"1. 只接受明确群发、公开且可重复使用的 VPS 促销，排除个人及一次性券。\n2. 核对原文、海报和截止日期，标记 public_promotion，证据使用原始 email: 编号。\n3. 不访问个性化链接，无法判断公开性时跳过。"}
 ```
 
 首次回看 7 天；按邮箱、目录、UIDVALIDITY 和 UID 断点续收。使用只读模式与 BODY.PEEK，不更改已读状态。信件在本地解析，模型接收筛选后的内容和图片；建议指定仅存放商家营销邮件的目录。发件认证不通过或无法识别的邮件跳过。邮件来源不提供邮箱原文链接。
@@ -118,11 +119,22 @@ Agent 负责识别购买链接，并参考商家后台示例为新格式提出�
 4. 在部署目录执行 `docker compose -f docker-compose.yml.server -f docker-compose.yml.dev up -d llm backend`。dev 连接线上 MCP，无需额外启动浏览器容器。进入「优惠管理 → Agent 任务与执行时间线 → 检查 MCP」检查认证和工具列表，再用单源预览验收实际页面。
 5. Python 使用单进程、单执行器，`./llm/data` 挂载到 `/app/data`，保存任务、事件、证据与 LangGraph SQLite 断点。不要启动多个 worker 共享该目录。入队上限 64，排队超过 30 分钟不执行；单次 MCP 最多 45 秒，模型请求超时 150 秒。`DEALS_AGENT_TIMEOUT=600` 为整任务秒数，`DEALS_AGENT_TOKENS=120000` 为任务推理前检查的 token 上限。正在执行的调用可能超出阈值。后台区分 10 秒心跳、45 秒失联和 120 秒无进展，支持取消及仅重试未通过的条目。
 
-Agent 在 `page` 源直接读取整个入口，可按需用 `item_selector` 提取卡片。订阅及邮件保留增量发现，每批最多 10 条、邮件最多 5 封，按图片和字节限制拆分。复查按商家及来源组批。浏览器仅对 `browser: true` 开放，使用隔离的 Playwright 会话，不暴露脚本和任意点击。托管端应使用桌面 UA、独立会话及受限网络出口；若 Fetch 无法设置 UA，可在 MCP 配置顶层加入 `browser_only_hosts` 域名数组，限定这些站点只走浏览器。`cart_hosts` 默认空，仅在验证隔离与表单行为后加入允许匿名验券的商家域名。遇到登录、未知账期、付款按钮或模糊表单停止；不下单。
+Agent 通过 LangChain MCP 适配器直接使用服务端的工具名、说明和参数。`page` 源用原生 `fetch` 读取整页，截断时可用 `start_index` 续读。旧 Skill 如使用 `use_selector`、`browser` 或 `check_coupon`，请改用原生工具，见[示例清单](sources.example.json)。订阅及邮件保留增量发现，每批最多 10 条、邮件最多 5 封，按图片和字节限制拆分。复查按商家及来源组批。
+
+公开读取按任务从入口和原文中的精确 HTTPS 链接逐跳授权，最多四跳，仍受 `max_fetch` 限制；不开放同域任意路径，不跟进邮件原文链接。Go 按条目重建路径，不能借同批其他帖子的证据。动态发现不会授予官方身份、AFF 或购物车权限。Python 预检 DNS 并拒绝非公网地址；远程 MCP 的实际 DNS、重定向和浏览器子资源必须另由服务端网络出口限制，客户端无法替代。
+
+`browser: true` 时，同一任务复用 Playwright 会话，由模型自行调用 `browser_navigate`、`browser_snapshot`、`browser_select_option` 等工具。使用快照中的元素引用选择下拉项、选项卡或单选项，操作后重新取快照作为证据。程序校验访问范围、记录工具用量与原始证据，不开放任意脚本、文件操作或下单。托管端应使用桌面 UA、独立会话及受限网络出口；若 Fetch 无法设置 UA，可在 MCP 配置顶层加入 `browser_only_hosts` 域名数组，限定这些站点只走浏览器。
 
 管理接口 `GET /api/admin/deals/tasks` 返回最近 100 条任务；`GET /api/admin/deals/mcp-health` 探测 MCP；`POST /api/admin/deals` 可用 `{"action":"cancel","key":"任务 ID"}` 或 `retry`。只向管理员提供脱敏时间线，不返回原始模型输入和断点。
 
-匿名验券首版支持有 `pid` 的 WHMCS `cart.php` 直链和可直接提交的优惠码表单。仅用临时会话，遇到登录、配置向导或不支持的表单保留未核验。未启动浏览器时仍可使用普通 Fetch。
+### 商品标识与匿名验券
+
+- 商家档案 `product_params`：按优先级列出原商品链接中已存在的稳定商品参数，如 `["bundle","plan_id"]`。其后依次尝试已确认 AFF 规则的商品参数、常见商品参数（保留旧 `pid:` 标识）、有原文依据的 SKU、独立商品详情地址和套餐名。原套餐再次匹配时保留原业务键和已有商品标识，不重建价格历史。
+- 商家档案 `public_params`：邮件可保留的其他公开结算参数，如 `["term","dc"]`。两组参数均受隐私过滤，也不能被 AFF 参数覆盖。商品参数只用于识别，不代表页面实际选中的账期。
+- 默认关闭验券。来源须绑定商家，设置 `"browser":true,"cart":true`，并在 [MCP 配置](../../deploy/llm/deals-mcp.example.json) 顶层 `cart_hosts` 中逐个授权实际商品及购物车主机。仅 `review` 批次可试券，邮件采集不开放。部署前应确认浏览器上下文隔离、网络出口及匿名表单行为。
+- Go 提供去推广的原 `purchase_url`、套餐、地区、币种、账期和公开券码。Python 只为满足条件的套餐提供 `cart_context`，不拼接商城路由。Agent 根据网页与 Skill 选择原生操作，在商品页或匿名购物车核验；需要登录、个人信息、下单、支付、无法确认隔离或控件含义时停止。
+- 试券使用 `review.coupons[]` 关联套餐与前后 `evidence_id`。Go 校验同任务、同隔离上下文、原商品入口、快照父链、连续引文和结算条款，按十进制精确比较整期金额。页面可原地改价，也可跳转到其他授权主机。只有明确失效且覆盖全部套餐才结束整场活动；门槛不足、用户资格不符和证据不全按未核验处理，售罄继续追踪。
+- 后台「Agent 任务 → 时间线」展示逐套餐验券结果、可核实的前后实付、币种与账期。完整快照和断点仅在 Python 任务期间暂存，Go 对账后 ACK 清理。后台不展示购物车正文、会话或券码输入内容。
 
 补充商家 AFF 时，可用真实的商品直链和对应推广链接请求内网 `POST /internal/deals/affiliate-rule`（字段 `example_product`、`example_result`，用 `DEALS_INTERNAL_TOKEN` 作 Bearer 认证）。核对草稿确实直达同一套餐后，将返回的 `rule` 填入对应商家的 `affiliate`。Go 启用清单时会校验转换后的链接能复现确认样例。
 

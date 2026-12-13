@@ -28,6 +28,7 @@ RegisterRoute
 @Modify description 增加仅管理员可用的任务列表和 MCP 探测路由。
 */
 func RegisterRoute(base string, r *gin.Engine) {
+	// 公开入口只返回经过可见性筛选的活动。来源配置、执行记录和所有写操作都要通过两层鉴权。
 	r.Group(base).GET("/deals", handler.ListDeals)
 	admin := r.Group(base+"/admin/deals", auth.GetJWTMiddleware(), auth.GetAdminMiddleware())
 	admin.GET("", handler.Overview)

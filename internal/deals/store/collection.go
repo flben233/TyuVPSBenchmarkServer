@@ -38,10 +38,18 @@ SaveSourceProgress
 @Return err error 失败原因，成功为 nil
 */
 func (s *Store) SaveSourceProgress(ctx context.Context, state model.SourceProgress) error {
+	// 只写轮询负责的字段，不覆盖管理员开关或对账并发累计的模型用量。
 	return s.db.WithContext(ctx).Clauses(clause.OnConflict{DoUpdates: clause.AssignmentColumns([]string{"cursor", "next_poll", "failures", "empty_polls", "problem", "last_success", "last_alert"})}).Create(&state).Error
 }
 
-// ScheduleDiscovery 官网的健康状态由任务对账更新，轮询不得覆盖并发落库的结果。
+/*
+ScheduleDiscovery
+@Description 官网轮询只更新下次调度时间，健康状态由任务对账更新。
+@Create ShirakawaTyu 2026-12-13
+@Param ctx context.Context 本轮采集上下文
+@Param state model.SourceProgress 官网来源及下次轮询时间
+@Return err error 进度写入错误
+*/
 func (s *Store) ScheduleDiscovery(ctx context.Context, state model.SourceProgress) error {
 	return s.db.WithContext(ctx).Clauses(clause.OnConflict{DoUpdates: clause.AssignmentColumns([]string{"next_poll"})}).Create(&state).Error
 }
@@ -88,16 +96,19 @@ SaveCandidate
 @Modify description 刷新图片快照时间时保留未变内容的重试与发布状态。
 */
 func (s *Store) SaveCandidate(ctx context.Context, candidate model.Candidate) error {
+	// 采集端只写所见版本 Hash。ProcessedHash 由发布事务推进，不能被并发采集的旧快照回写。
 	updates := clause.AssignmentColumns([]string{
 		"source_id", "item_id", "title", "author", "published_at", "document",
 		"preview_hash", "hash", "article_read_at", "article_tried_at", "images_read_at",
 	})
+	// 同帖可能由不同订阅同时发现，最终以写入时的数据库版本决定是否重置排队时间。
 	updates = append(updates,
 		clause.Assignment{Column: clause.Column{Name: "collected_at"}, Value: gorm.Expr(
 			"CASE WHEN deals_candidates.hash = excluded.hash THEN deals_candidates.collected_at ELSE excluded.collected_at END")},
 		clause.Assignment{Column: clause.Column{Name: "retry_after"}, Value: gorm.Expr(
 			"CASE WHEN deals_candidates.hash = excluded.hash THEN deals_candidates.retry_after ELSE excluded.retry_after END")},
 	)
+	// 已有完整首帖时，迟到的纯摘要不能覆盖它。
 	return s.db.WithContext(ctx).Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "key"}},
 		DoUpdates: updates,
@@ -135,6 +146,7 @@ ListPendingCandidates
 @Modify description 查询前排除在途正式任务已占用的候选。
 */
 func (s *Store) ListPendingCandidates(ctx context.Context, cutoff, now time.Time, limit int) ([]model.Candidate, error) {
+	// cutoff 限定本批收录范围，now 判断退避是否结束。先排除占用再 LIMIT，避免慢任务挤满名额。
 	var candidates []model.Candidate
 	err := s.db.WithContext(ctx).
 		Where("processed_hash <> hash AND collected_at <= ? AND retry_after <= ?", cutoff, now.UTC()).
@@ -153,6 +165,7 @@ ScheduleRetry
 @Return err error 失败原因，成功为 nil
 */
 func (s *Store) ScheduleRetry(ctx context.Context, candidate model.Candidate, retryAfter time.Time) error {
+	// 失败只推迟当前版本；若来源已换价，新版本无需继承旧结果的退避。
 	return s.db.WithContext(ctx).Model(&model.Candidate{}).
 		Where("key = ? AND hash = ?", candidate.Key, candidate.Hash).
 		Update("retry_after", retryAfter).Error
@@ -174,6 +187,7 @@ func (s *Store) Cutoff(ctx context.Context, now time.Time, interval time.Duratio
 	if err := db.Limit(1).Find(&b, "id = ?", b.ID).Error; err != nil {
 		return time.Time{}, err
 	}
+	// 周期内复用同一水位，分钟调度可逐批清理积压，但不会提前接纳新采集的条目。
 	if !now.Before(b.Cutoff.Add(interval)) {
 		b.Cutoff = now.UTC()
 		if err := db.Save(&b).Error; err != nil {
@@ -200,6 +214,7 @@ OverBudget
 @Return exhausted bool 是否已用尽预算
 */
 func (s *Store) OverBudget(ctx context.Context, limit int) bool {
+	// 预算读取失败时暂停新任务，避免统计异常期间放开限额。
 	var row model.Schedule
 	return s.db.WithContext(ctx).Where("id = ?", tokenDay()).Limit(1).Find(&row).Error != nil || row.Tokens >= int64(limit)
 }
@@ -218,6 +233,7 @@ usage
 */
 func (s *Store) usage(ctx context.Context, id, action string, tokens, calls int, failed bool) error {
 	return s.db.WithContext(ctx).Transaction(func(db *gorm.DB) error {
+		// 来源维度累计调用和失败次数，按任务类别拆分；全局预算则按 UTC 日期汇总 token。
 		updates := map[string]any{"tokens": gorm.Expr("coalesce(tokens,0) + ?", tokens), "calls": gorm.Expr("coalesce(calls,0) + ?", calls)}
 		if column := map[string]string{"extract": "extract_calls", "review": "review_calls"}[action]; column != "" {
 			updates[column] = gorm.Expr("coalesce("+column+",0) + ?", calls)

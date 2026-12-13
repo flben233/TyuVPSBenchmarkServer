@@ -25,6 +25,7 @@ import (
 // @Failure 400,500,503 {object} common.APIResponse[any]
 // @Router /deals [get]
 func ListDeals(ctx *gin.Context) {
+	// 先填默认分页，再让显式查询参数覆盖；分页总数按活动而不是套餐计算。
 	req := request.ListDealsRequest{Page: 1, PageSize: 10}
 	if err := ctx.ShouldBindQuery(&req); err != nil {
 		ctx.JSON(http.StatusBadRequest, common.Error(common.InvalidParamCode, "invalid deals filters"))
@@ -33,6 +34,7 @@ func ListDeals(ctx *gin.Context) {
 	req.Keyword = strings.TrimSpace(req.Keyword)
 	req.Region = strings.TrimSpace(req.Region)
 	items, total, err := service.ListDeals(ctx.Request.Context(), req)
+	// 区分尚未初始化与查询失败，不能将后端异常伪装成没有优惠。
 	if errors.Is(err, service.ErrStoreUnavailable) {
 		ctx.JSON(http.StatusServiceUnavailable, common.Error(common.InternalErrorCode, "deals store unavailable"))
 		return
@@ -55,6 +57,7 @@ func ListDeals(ctx *gin.Context) {
 // @Failure 401,403,500 {object} common.APIResponse[any]
 // @Router /admin/deals [get]
 func Overview(c *gin.Context) {
+	// 总览包含不可公开的活动状态和审计记录，只通过管理员路由提供。
 	data, err := service.AdminOverview(c.Request.Context())
 	if err != nil {
 		common.DefaultErrorHandler(c, err)
@@ -72,6 +75,7 @@ func Overview(c *gin.Context) {
 // @Failure 401,403,503 {object} common.APIResponse[any]
 // @Router /admin/deals/mcp-health [get]
 func MCPHealth(c *gin.Context) {
+	// 任务服务不可达时返回 503；各 MCP 自身的认证、工具缺失等状态在成功响应中区分。
 	status, err := service.MCPHealth(c.Request.Context())
 	if err != nil {
 		c.JSON(http.StatusServiceUnavailable, common.Error(common.InternalErrorCode, "任务服务未启用或不可用"))
@@ -90,6 +94,7 @@ func MCPHealth(c *gin.Context) {
 // @Failure 401,403,500 {object} common.APIResponse[any]
 // @Router /admin/deals/tasks [get]
 func Tasks(c *gin.Context) {
+	// 任务列表走不加载 Payload 的查询，避免原始候选和内联图片进入管理响应。
 	tasks, err := service.AdminTasks(c.Request.Context())
 	if err != nil {
 		common.DefaultErrorHandler(c, err)
@@ -100,7 +105,7 @@ func Tasks(c *gin.Context) {
 
 // Manage 执行单次管理操作，操作者从登录凭据获取。
 // @Summary 管理活动、商家或采集来源
-// @Description 活动使用 id，商家和来源使用 key。collect 和 check 由调度器异步执行。cancel 和 retry 使用任务 ID 作为 key。reasoning 的 key 为 default、none、minimal、low、medium、high、xhigh 或 max。
+// @Description 活动使用 id，商家和来源使用 key。profile 更新完整商家资料，merge 将 key 合并到 target。collect 和 check 由调度器异步执行。cancel 和 retry 使用任务 ID 作为 key。reasoning 的 key 为 default、none、minimal、low、medium、high、xhigh 或 max。
 // @Tags deals
 // @Accept json
 // @Produce json
@@ -110,6 +115,7 @@ func Tasks(c *gin.Context) {
 // @Failure 400,401,403 {object} common.APIResponse[any]
 // @Router /admin/deals [post]
 func Manage(c *gin.Context) {
+	// 审计操作者取自登录中间件，不能由请求体指定。各 action 的状态校验交给服务层。
 	var r request.Manage
 	if err := c.ShouldBindJSON(&r); err != nil || service.Manage(c.Request.Context(), c.GetInt64("user_id"), r) != nil {
 		c.JSON(http.StatusBadRequest, common.Error(common.InvalidParamCode, "操作失败，请检查参数和活动状态"))
@@ -125,7 +131,7 @@ func Manage(c *gin.Context) {
 // @Accept mpfd
 // @Produce json
 // @Security BearerAuth
-// @Param file formData file true "包含 merchants 和 sources 数组的 JSON 文件"
+// @Param file formData file true "包含 sources 数组的 JSON 文件，兼容旧商家清单"
 // @Success 200 {object} common.APIResponse[bool]
 // @Failure 400,401,403,413,500 {object} common.APIResponse[any]
 // @Router /admin/deals/sources [post]
@@ -151,6 +157,7 @@ func ImportSources(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, common.Error(common.InvalidParamCode, "无法读取来源文件"))
 		return
 	}
+	// 清单校验或域名归属冲突可反馈给管理员；存储层错误只记录在服务端。
 	if err := service.ImportSources(c.Request.Context(), c.GetInt64("user_id"), raw); err != nil {
 		var invalid *common.InvalidParamError
 		if errors.As(err, &invalid) {
@@ -166,7 +173,7 @@ func ImportSources(c *gin.Context) {
 
 // ExportSources 下载可重新导入的清单，不包含凭据或任务运行状态。
 // @Summary 导出 sources.json
-// @Description 直接下载包含 merchants 和 sources 的 JSON 文件，不含邮箱凭据、模型令牌和任务状态。
+// @Description 直接下载仅含 sources 的 JSON 文件，不含商家档案、邮箱凭据、模型令牌和任务状态。
 // @Tags deals
 // @Produce json
 // @Security BearerAuth
@@ -174,6 +181,7 @@ func ImportSources(c *gin.Context) {
 // @Failure 401,403,503 {object} common.APIResponse[any]
 // @Router /admin/deals/sources [get]
 func ExportSources(c *gin.Context) {
+	// 导出的是当前整份清单，不能从 Vendor 注册表反推，否则会混入独立登记的商家。
 	settings, err := service.ExportSources()
 	if err != nil {
 		c.JSON(http.StatusServiceUnavailable, common.Error(common.InternalErrorCode, "deals store unavailable"))

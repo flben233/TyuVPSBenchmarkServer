@@ -57,6 +57,7 @@ publicHTTPClient
 @Return client *http.Client 仅连接公网的 HTTP 客户端
 */
 func publicHTTPClient() *http.Client {
+	// 公网来源不走环境代理，保证实际连接经过下方 IP 检查。
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
 	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
@@ -68,6 +69,7 @@ func publicHTTPClient() *http.Client {
 		if err != nil {
 			return nil, err
 		}
+		// 逐个检查解析结果，直接拨已检查的 IP，避免连接阶段再次解析到不同地址。
 		dialer := net.Dialer{Timeout: 5 * time.Second}
 		var lastErr error = errors.New("no public address")
 		for _, address := range addresses {
@@ -105,6 +107,7 @@ fetch
 @Return err error 失败原因，成功为 nil
 */
 func (c collector) fetch(ctx context.Context, rawURL string, hosts []string) ([]byte, *url.URL, error) {
+	// 来源域名授权与页面用途分别校验；已登记域名上的登录、退订、购物车也不能作为普通采集页。
 	initial, valid := publicURL(rawURL)
 	if !valid || !slices.Contains(hosts, initial.Hostname()) || !verificationPage(initial) {
 		return nil, nil, errors.New("URL outside configured hosts")
@@ -114,6 +117,7 @@ func (c collector) fetch(ctx context.Context, rawURL string, hosts []string) ([]
 		return nil, nil, err
 	}
 	req.Header.Set("User-Agent", browserUA)
+	// 不同来源并发共享 Transport，但重定向检查必须绑定本次调用的域名集合。
 	client := *c.client
 	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		target, valid := publicURL(req.URL.String())
@@ -130,6 +134,7 @@ func (c collector) fetch(ctx context.Context, rawURL string, hosts []string) ([]
 	if resp.StatusCode != http.StatusOK {
 		return nil, nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
+	// 多读一个字节区分刚好达到上限和被截断的内容，避免残缺页面被当作完整证据。
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxSourceBytes+1))
 	if err != nil {
 		return nil, nil, err
@@ -154,7 +159,7 @@ items
 func (c collector) items(ctx context.Context, source Source, cursor string) ([]sourceItem, string, error) {
 	data, base, err := c.fetch(ctx, source.URL, source.allowedHosts())
 	if source.IndexURL != "" {
-		// Prefer feed dates and fill gaps from the static index by URL, not by slug date.
+		// 优先保留订阅声明的日期。静态索引只按规范化 URL 补漏，不从路径猜发布时间。
 		var items []sourceItem
 		if err == nil {
 			items, err = feedItems(data, base, source)
@@ -164,6 +169,7 @@ func (c collector) items(ctx context.Context, source Source, cursor string) ([]s
 			items[i].ID = canonicalURL(items[i].Document.URL)
 			seen[items[i].ID] = true
 		}
+		// 订阅与索引任一有可用条目即可继续，两个入口都没有结果时保留旧游标。
 		index, u, indexErr := c.fetch(ctx, source.IndexURL, source.allowedHosts())
 		if indexErr == nil {
 			var links []sourceItem
@@ -182,6 +188,7 @@ func (c collector) items(ctx context.Context, source Source, cursor string) ([]s
 	if err != nil {
 		return nil, cursor, err
 	}
+	// RSS 和论坛重读列表以发现编辑；Telegram 用旧游标决定是否向前翻页。
 	switch source.Kind {
 	case "rss":
 		items, err := feedItems(data, base, source)
@@ -258,6 +265,7 @@ func feedItems(data []byte, base *url.URL, source Source) ([]sourceItem, error) 
 	if feed.XMLName.Local != "rss" && feed.XMLName.Local != "feed" {
 		return nil, errors.New("not an RSS or Atom feed")
 	}
+	// 分类白名单在请求详情前过滤，减少与目标板块无关的访问。
 	items := make([]sourceItem, 0)
 	for _, entry := range append(feed.Items, feed.Entries...) {
 		if len(source.Categories) > 0 && !slices.ContainsFunc(entry.Categories, func(category string) bool {
@@ -265,6 +273,7 @@ func feedItems(data []byte, base *url.URL, source Source) ([]sourceItem, error) 
 		}) {
 			continue
 		}
+		// Atom 的 self 等链接可能指向订阅自身；只接受正文链接，且必须属于来源站点。
 		var link string
 		for _, candidate := range entry.Links {
 			if candidate.Rel == "" || candidate.Rel == "alternate" {
@@ -278,6 +287,7 @@ func feedItems(data []byte, base *url.URL, source Source) ([]sourceItem, error) 
 		if !valid || !slices.Contains(source.allowedHosts(), parsed.Hostname()) {
 			continue
 		}
+		// 优先取内嵌全文，缺失时使用摘要。相对链接以文章地址而非订阅地址解析。
 		body := firstText(entry.Encoded, entry.Content, entry.Description, entry.Summary)
 		document, err := goquery.NewDocumentFromReader(strings.NewReader(body))
 		if err != nil {
@@ -285,6 +295,7 @@ func feedItems(data []byte, base *url.URL, source Source) ([]sourceItem, error) 
 		}
 		title := strings.TrimSpace(html.UnescapeString(entry.Title))
 		content := makeDocument(parsed, title, document.Find("body"))
+		// 仅对论坛做粗筛，纯海报可能包含全部价格信息，留到图文提取阶段判断。
 		if source.Forum != "" && !vpsMention.MatchString(content.Text) && len(content.Images) == 0 && !discountText.MatchString(content.Text) {
 			continue
 		}
@@ -312,6 +323,7 @@ func forumItems(data []byte, base *url.URL, source Source) ([]sourceItem, error)
 		return nil, err
 	}
 	items := make([]sourceItem, 0)
+	// 同一主题可能有标题、置顶等多个链接。列表只建一次摘要，正文由 keepItem 按需补取。
 	seen := make(map[string]bool)
 	page.Find(firstText(source.ItemSelector, `a[href*="/post-"], a[href*="/discussion/"]`)).Each(func(_ int, item *goquery.Selection) {
 		href, _ := item.Attr("href")
@@ -332,6 +344,7 @@ func forumItems(data []byte, base *url.URL, source Source) ([]sourceItem, error)
 		}
 		items = append(items, post)
 	})
+	// 列表连一个可读主题都没有时视作解析异常，避免把拦截页误认成采集成功。
 	if len(items) == 0 {
 		return nil, errors.New("forum list contains no readable topics")
 	}
@@ -355,6 +368,7 @@ telegram
 func (c collector) telegram(ctx context.Context, source Source, data []byte, base *url.URL, cursor string) ([]sourceItem, string, error) {
 	var items []sourceItem
 	channel := strings.TrimPrefix(strings.TrimRight(base.Path, "/"), "/s/")
+	// 首次只读首页。后续最多向前补三页，游标始终指向首页最新消息。
 	newCursor := cursor
 	for pageNumber := 0; pageNumber < 3; pageNumber++ {
 		page, err := goquery.NewDocumentFromReader(bytes.NewReader(data))
@@ -365,6 +379,7 @@ func (c collector) telegram(ctx context.Context, source Source, data []byte, bas
 		if messages.Length() == 0 && pageNumber == 0 {
 			return nil, cursor, errors.New("Telegram channel has no readable preview")
 		}
+		// 当前页倒序读完再判断是否继续翻页，让旧消息的内容编辑也能进入哈希比较。
 		reachedCursor := cursor == ""
 		for index := messages.Length() - 1; index >= 0; index-- {
 			message := messages.Eq(index)
@@ -387,6 +402,7 @@ func (c collector) telegram(ctx context.Context, source Source, data []byte, bas
 				Document: makeDocument(link, "", content),
 			})
 		}
+		// 只使用站内数字分页参数。中途失败返回已读消息和旧游标，下轮从同一位置补采。
 		before := page.Find("a[data-before]").First().AttrOr("data-before", "")
 		if reachedCursor || before == "" || strings.Trim(before, "0123456789") != "" || pageNumber == 2 {
 			break
@@ -422,6 +438,7 @@ func (c collector) article(ctx context.Context, rawURL, selector string, hosts [
 	if err != nil {
 		return model.Document{}, err
 	}
+	// 显式选择器失效应上报，不能回退整页把评论、推荐或页脚当成首帖证据。
 	selected := page.Find(firstText(selector, "main, article, #products")).First()
 	if selected.Length() == 0 && selector == "" {
 		selected = page.Find("body")
@@ -431,8 +448,7 @@ func (c collector) article(ctx context.Context, rawURL, selector string, hosts [
 	}
 	document := makeDocument(base, title, selected)
 	if base.Hostname() == "lowendtalk.com" || base.Hostname() == "www.lowendtalk.com" {
-		// Vanilla's discussion header has the first post's creation time. Reply
-		// and edit timestamps elsewhere on the page can be much more recent.
+		// Vanilla 的主题头才是首帖创建时间，页面其他时间可能来自最近回复或编辑。
 		created := page.Find(".ItemDiscussion").First().Find(".DateCreated time[datetime]").First()
 		if posted := parseDate(created.AttrOr("datetime", "")); !posted.IsZero() {
 			document.PublishedAt = &posted
@@ -451,6 +467,7 @@ makeDocument
 @Return doc model.Document 可引用的证据快照
 */
 func makeDocument(base *url.URL, title string, selection *goquery.Selection) model.Document {
+	// 在副本上去掉非正文节点，避免影响调用方随后读取原页面的作者、时间等信息。
 	selection = selection.Clone()
 	selection.Find("script, style, noscript, svg, nav, footer, .visually-hidden").Remove()
 	var text strings.Builder
@@ -458,6 +475,7 @@ func makeDocument(base *url.URL, title string, selection *goquery.Selection) mod
 		writeText(&text, node)
 	}
 	content := limitText(strings.TrimSpace(title+"\n"+text.String()), maxTextRunes)
+	// 超链接和裸链接共用去重集合。这份列表也是后续验证购买地址、重建访问路径的依据。
 	links := make([]string, 0)
 	add := func(raw string) {
 		link := resolveLink(base, raw)
@@ -465,6 +483,7 @@ func makeDocument(base *url.URL, title string, selection *goquery.Selection) mod
 			links = append(links, link)
 		}
 	}
+	// 保存链接附近的标题，让同页多个相同文案的购买按钮仍能关联到各自套餐。
 	labels := map[string]string{}
 	selection.Find("a[href]").Each(func(_ int, anchor *goquery.Selection) {
 		raw := anchor.AttrOr("href", "")
@@ -476,6 +495,7 @@ func makeDocument(base *url.URL, title string, selection *goquery.Selection) mod
 	for _, link := range textLink.FindAllString(content, maxLinks) {
 		add(strings.TrimRight(link, ").,!?；，。]"))
 	}
+	// 同时识别普通图片、懒加载地址和 Telegram 背景海报，保持页面顺序供模型按编号引用。
 	var images []string
 	selection.Find("img,.tgme_widget_message_photo_wrap").AddBackFiltered(".tgme_widget_message_photo_wrap").Each(func(_ int, n *goquery.Selection) {
 		raw := firstText(n.AttrOr("data-src", ""), n.AttrOr("src", ""))
@@ -499,6 +519,7 @@ writeText
 @Param node *html.Node 当前 HTML 节点
 */
 func writeText(out *strings.Builder, node *html.Node) {
+	// 块级元素保留行界，行内元素之间留空格，避免相邻数字与货币单位粘连。
 	if node.Type == html.TextNode {
 		out.WriteString(node.Data)
 	}
@@ -523,6 +544,7 @@ resolveLink
 @Return url string 可用的绝对链接，无法解析时为空
 */
 func resolveLink(base *url.URL, raw string) string {
+	// 页内锚点不构成新的证据入口；相对地址必须先补全再做 HTTPS 格式校验。
 	if raw == "" || strings.HasPrefix(raw, "#") {
 		return ""
 	}
@@ -546,6 +568,7 @@ itemID
 @Return id string 用于候选去重的条目标识
 */
 func itemID(link, fallback string) string {
+	// 论坛主题数字 ID 比订阅 GUID 和可变标题路径更稳定，便于多条订阅共享候选。
 	parsed, err := url.Parse(link)
 	if err == nil {
 		if match := topicID.FindStringSubmatch(parsed.Path); len(match) > 1 {
@@ -556,23 +579,6 @@ func itemID(link, fallback string) string {
 }
 
 /*
-itemProductID
-@Description 在同一卡片的购买链接中查找商品 pid。
-@Create ShirakawaTyu 2026-12-09 23:51:40
-@Param links []string 证据中出现的链接
-@Return pid string 首个商品 ID，未命中时为空
-*/
-func itemProductID(links []string) string {
-	for _, link := range links {
-		parsed, valid := publicURL(link)
-		if valid && parsed.Query().Get("pid") != "" {
-			return parsed.Query().Get("pid")
-		}
-	}
-	return ""
-}
-
-/*
 verificationPage
 @Description 排除结算、账户和带操作参数的地址，仅供普通只读访问。
 @Create ShirakawaTyu 2026-12-09 23:51:40
@@ -580,12 +586,14 @@ verificationPage
 @Return allowed bool 是否允许普通只读抓取
 */
 func verificationPage(link *url.URL) bool {
+	// 可展示的购买链接未必能主动访问。购物车只允许走授权试券路径，不能混入通用抓取。
 	path := strings.ToLower(link.Path)
-	for _, part := range []string{"aff.php", "checkout", "cart.php", "logout", "unsubscribe", "payment", "/login", "/register", "/order/submit"} {
+	for _, part := range []string{"/aff.", "checkout", "/cart", "/basket", "logout", "unsubscribe", "payment", "/login", "/register", "/order/submit"} {
 		if strings.Contains(path, part) {
 			return false
 		}
 	}
+	// 一些站点把操作或身份信息放在查询参数而非路径里，两处都需排除。
 	for k := range link.Query() {
 		if slices.Contains([]string{"action", "a", "aff", "affiliate", "token", "session", "password"}, strings.ToLower(k)) {
 			return false
@@ -635,6 +643,7 @@ limitText
 @Return value string 处理后的文本
 */
 func limitText(value string, size int) string {
+	// range 返回字符起点的字节偏移，按字符计数后切片不会截断中文或表情。
 	for index := range value {
 		if size == 0 {
 			return value[:index]

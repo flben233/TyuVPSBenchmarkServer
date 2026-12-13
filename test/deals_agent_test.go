@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"VPSBenchmarkBackend/internal/deals/model"
+	"VPSBenchmarkBackend/internal/deals/request"
 	"VPSBenchmarkBackend/internal/deals/service"
 	"VPSBenchmarkBackend/internal/deals/store"
 )
@@ -21,6 +22,8 @@ import (
 type testBatch struct {
 	ID             string `json:"task_id"`
 	Type, Selector string
+	Cart           bool
+	Hosts          []string  // 复查与试券域名
 	AsOf           time.Time `json:"as_of"`
 	Items          []testItem
 }
@@ -81,14 +84,7 @@ func taskServer(t *testing.T, answer func(testBatch, testItem) (any, []model.Doc
 				}
 				results = append(results, result)
 				for _, doc := range docs {
-					var option uint
-					if doc.View == "cart" {
-						option = item.Options[0].ID
-					}
-					pages = append(pages, struct {
-						model.Document
-						OptionID uint `json:"option_id"`
-					}{doc, option})
+					pages = append(pages, doc)
 				}
 			}
 			if err := json.NewEncoder(w).Encode(map[string]any{"results": results, "documents": pages}); err != nil {
@@ -120,11 +116,10 @@ func TestDealsAgentCrossSource(t *testing.T) {
 	db := openDealsTestDB(t)
 	now := time.Now().UTC()
 	cfg := service.Settings{
-		Merchants: []service.Merchant{{ID: "shop", Name: "Shop", Hosts: []string{"shop.test"}}},
 		Sources: []service.Source{
-			{ID: "site", Kind: "page", Name: "Shop", Merchant: "shop", URL: "https://shop.test/sale", CampaignName: "Specials"},
+			{ID: "site", Kind: "page", Name: "Shop", URL: "https://shop.test/sale", CampaignName: "Specials"},
 			{ID: "forum", Kind: "rss", Name: "Forum", Forum: "forum", URL: "https://forum.test/feed"},
-			{ID: "channel", Kind: "telegram", Name: "Channel", Merchant: "shop", URL: "https://t.me/s/shop"},
+			{ID: "channel", Kind: "telegram", Name: "Channel", OfficialHost: "shop.test", URL: "https://t.me/s/shop"},
 		},
 	}
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -180,6 +175,76 @@ func TestDealsAgentCrossSource(t *testing.T) {
 	var evidence []model.SourceEvidence
 	if err = db.Find(&evidence).Error; err != nil || len(evidence) != 6 {
 		t.Fatalf("missing source evidence: %+v %v", evidence, err)
+	}
+}
+
+/*
+TestDealsUnlistedLinks
+@Description 无商家配置的社区批次可以跨站发现商品；拒绝借用另一帖、超深或伪造的证据。
+@Create OpenCode 2026-12-13
+@Param t *testing.T 测试上下文
+*/
+func TestDealsUnlistedLinks(t *testing.T) {
+	ctx, db, now := context.Background(), openDealsTestDB(t), time.Now().UTC()
+	const entry, sale, product = "https://blog.test/post", "https://vendor.test/sale", "https://shop.vendor.test/plan"
+	cfg := service.Settings{Sources: []service.Source{{ID: "forum", Name: "Forum", Kind: "rss", Forum: "let", URL: "https://forum.test/feed"}}}
+	api := taskServer(t, func(b testBatch, item testItem) (any, []model.Document) {
+		if b.Cart || len(b.Hosts) != 0 {
+			t.Error("community batch was granted merchant permissions")
+		}
+		var docs []model.Document
+		if item.ID == "first" {
+			docs = []model.Document{
+				{URL: entry, Links: []string{sale}},
+				{URL: sale, Text: "VPS $10/year", Official: true, Links: []string{product}},
+				{URL: product, Links: []string{product + "/4"}},
+				{URL: product + "/4", Links: []string{product + "/5"}},
+				{URL: product + "/5", Text: "VPS $10/year"},
+				{URL: product + "/fake", Parent: sale, Text: "VPS $10/year"},
+			}
+		}
+		var offers []map[string]any
+		for _, url := range []string{sale, product + "/5", product + "/fake"} {
+			offers = append(offers, map[string]any{"merchant": "New", "plan": "VPS", "campaign": item.ID + url, "price": "10", "currency": "USD", "billing_months": 12, "purchase_url": product, "quote": "VPS $10/year", "evidence_url": url})
+		}
+		return offers, docs
+	})
+	defer api.Close()
+	p, err := service.Open(db, cfg, api.URL, "internal", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for k, link := range map[string]string{"first": entry, "other": "https://another.test/"} {
+		d := model.Document{URL: "https://forum.test/" + k, Links: []string{link}}
+		if err = db.Create(&model.Candidate{Key: k, SourceID: "forum", Hash: k, CollectedAt: now, Document: d}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = p.Publish(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	syncTasks(t, p)
+	var vendors []model.Vendor
+	if err = db.Find(&vendors).Error; err != nil || len(vendors) != 1 || vendors[0].Host != "vendor.test" || vendors[0].Manual || len(vendors[0].Hosts) != 0 || len(vendors[0].Discovered) != 1 {
+		t.Fatalf("bad provisional vendor: %+v %v", vendors, err)
+	}
+	var offers []model.Offer
+	if err = db.Find(&offers).Error; err != nil || len(offers) != 1 || offers[0].VerifiedAt != nil || offers[0].Terms.PurchaseURL != product || offers[0].EvidenceRank != 1 {
+		t.Fatalf("unexpected evidence or privilege: %+v %v", offers, err)
+	}
+	// 停用后即使下架最后一条活动，仍保留禁用记录。
+	s, err := store.Open(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Manage(ctx, 1, request.Manage{Action: "vendor", Key: vendors[0].ID, Disabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Manage(ctx, 1, request.Manage{Action: "remove", ID: offers[0].CampaignID}); err != nil {
+		t.Fatal(err)
+	}
+	if !s.Disabled(ctx, vendors[0].ID) {
+		t.Fatal("disabled registration was recycled")
 	}
 }
 

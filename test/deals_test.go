@@ -485,4 +485,12 @@ func TestDealsExampleSourcesAndAffiliateFallback(t *testing.T) {
 			t.Fatalf("unexpected substitution for %q: %s", original, result)
 		}
 	}
+	// 商家自定义的标识和账期参数同样受保护，不能被推广规则覆盖。
+	merchant.ProductParams, merchant.PublicParams = []string{"bundle"}, []string{"term"}
+	for _, param := range []string{"BUNDLE", "term"} {
+		merchant.Affiliate.Parameter = param
+		if result, applied := merchant.PurchaseLink(testProduct); applied || result != testProduct {
+			t.Fatalf("overwrote protected parameter %s", param)
+		}
+	}
 }

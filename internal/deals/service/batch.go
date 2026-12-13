@@ -34,9 +34,10 @@ type agentBatch struct {
 	Source          string      `json:"source"`                     // 来源 ID
 	Merchant        string      `json:"merchant"`                   // 商家名称
 	Workflow        string      `json:"workflow"`                   // 来源 Skill
-	Selector        string      `json:"selector,omitempty"`         // 可选的原始 HTML 条目选择器
+	Selector        string      `json:"selector,omitempty"`         // 官网页面结构提示，不是原生 Fetch 参数
 	Hosts           []string    `json:"hosts"`                      // 已授权站点
 	Browser         bool        `json:"browser"`                    // 允许浏览器
+	Cart            bool        `json:"cart,omitempty"`             // 仅在授权商家的活动复查中开启
 	Email           bool        `json:"email"`                      // 禁止外发邮件链接
 	MaxFetch        int         `json:"max_fetch"`                  // 页面预算
 	AsOf            time.Time   `json:"as_of"`                      // 核验时间
@@ -53,6 +54,7 @@ taskVersion
 @Return version string 配置摘要
 */
 func (p *Pipeline) taskVersion(s Source) string {
+	// 社区帖可能引用任意已登记商家，专页名称也会改变活动归属，因此指纹不只包含当前来源。
 	data, _ := json.Marshal([]any{s, p.settings.Merchants, p.campaignNames})
 	return hashText(string(data))[:16]
 }
@@ -69,16 +71,19 @@ enqueue
 @Return err error 持久化错误
 */
 func (p *Pipeline) enqueue(ctx context.Context, batch agentBatch, merchant, parent string, actor int64) error {
+	// 每个拆分批次分别检查日预算；已入队任务仍可正常对账。
 	limit, _ := strconv.Atoi(os.Getenv("DEALS_DAILY_TOKENS"))
 	if limit > 0 && p.store.OverBudget(ctx, limit) {
 		return errBudget
 	}
 	s := p.sourceByID[batch.Source]
+	// 新任务和人工重试各生成独立 ID。网络重投走 syncOne，必须复用已保存的 ID 和请求体。
 	id := make([]byte, 16)
 	if _, err := rand.Read(id); err != nil {
 		return err
 	}
 	batch.ID = hex.EncodeToString(id)
+	// 在入队时固定工作流、推理覆盖值和访问权限，避免同一 ID 重投时请求内容不同。
 	batch.ReasoningEffort = p.reasoningEffort
 	batch.Workflow = s.Workflow
 	if s.Kind == "page" {
@@ -86,11 +91,14 @@ func (p *Pipeline) enqueue(ctx context.Context, batch agentBatch, merchant, pare
 	}
 	batch.Email = s.Kind == "email"
 	batch.Browser = s.Browser
+	batch.Cart = batch.Kind == "review" && s.Cart && s.Browser && merchant != "" && merchant == s.Merchant
 	batch.MaxFetch = s.MaxFetch
 	if batch.MaxFetch == 0 {
 		batch.MaxFetch = 4
 	}
+	// 来源配置是单条预算，交给 Agent 的是同批条目共享的总额。
 	batch.MaxFetch *= len(batch.Items)
+	// TaskItem 只存可展示的进度和版本，完整文档仅随 Payload 投递。
 	t := model.AgentTask{ID: batch.ID, Source: s.ID, Merchant: merchant, Version: p.taskVersion(s), Kind: batch.Kind, State: "pending", Parent: parent}
 	for _, i := range batch.Items {
 		t.Items = append(t.Items, model.TaskItem{ID: i.ID, Version: i.Version, Status: "pending"})
@@ -101,6 +109,7 @@ func (p *Pipeline) enqueue(ctx context.Context, batch agentBatch, merchant, pare
 		return err
 	}
 	err = p.store.Enqueue(ctx, t, actor)
+	// 占用冲突会回滚整批。定时器下轮重新选取空闲条目，手动重试则向管理员反馈冲突。
 	if errors.Is(err, store.ErrClaimed) && actor == 0 {
 		return nil
 	}
@@ -118,31 +127,22 @@ groupTasks
 @Return err error 入队错误
 */
 func (p *Pipeline) groupTasks(ctx context.Context, s Source, merchant string, batch agentBatch) error {
+	// Hosts 只限制复查结论和购物车权限。社区发现依靠原文的精确链接，不下发全库域名。
 	batch.Source = s.ID
 	m := p.merchantByID[merchant]
 	batch.Merchant = m.Name
 	batch.Hosts = append([]string{}, m.Hosts...)
-	if len(batch.Hosts) == 0 {
-		vendors, err := p.store.Vendors(ctx)
+	if merchant != "" && len(batch.Hosts) == 0 {
+		v, err := p.store.Vendor(ctx, merchant)
 		if err != nil {
 			return err
 		}
-		for _, v := range vendors {
-			if !v.Disabled && (merchant == "" || v.ID == merchant) {
-				batch.Hosts = append(batch.Hosts, v.Host)
-				if merchant != "" {
-					batch.Merchant = v.Name
-				}
-			}
-		}
-		if merchant == "" {
-			for host, owner := range p.merchantHost {
-				if !p.store.Disabled(ctx, owner.ID) {
-					batch.Hosts = append(batch.Hosts, host)
-				}
-			}
+		if v.ID != "" && !v.Disabled {
+			batch.Hosts = append(batch.Hosts, v.Host)
+			batch.Merchant = v.Name
 		}
 	}
+	// 每批只能共享一份来源工作流。邮件可能带有多张内联海报，条数上限更低。
 	items := batch.Items
 	limit := 10
 	if s.Kind == "email" {
@@ -160,6 +160,7 @@ func (p *Pipeline) groupTasks(ctx context.Context, s Source, merchant string, ba
 				}
 			}
 			size += len(raw)
+			// 超限条目留给下一批。首条即使单独超出软限制也必须前进，避免拆批死循环。
 			if n > 0 && (n >= limit || size > 100000 || images > 3) {
 				break
 			}
@@ -175,7 +176,7 @@ func (p *Pipeline) groupTasks(ctx context.Context, s Source, merchant string, ba
 
 /*
 batchCandidates
-@Description 将增量候选按来源分批提交给 Agent。
+@Description 将增量候选按来源拆成发现或提取任务，写入本地队列等待投递。
 @Create OpenCode 2026-12-12
 @Param ctx context.Context 调度上下文
 @Param rows []model.Candidate 到期候选
@@ -193,6 +194,7 @@ func (p *Pipeline) batchCandidates(ctx context.Context, rows []model.Candidate, 
 			}
 			continue
 		}
+		// 候选键用于占用，内容哈希用于结果校验。官网只发入口，其他来源随请求发送已采集原文。
 		i := agentItem{ID: c.Key, Version: c.Hash, Title: limitText(c.Title, 900)}
 		if s.Kind == "page" {
 			i.URLs = []string{s.URL}
@@ -204,6 +206,7 @@ func (p *Pipeline) batchCandidates(ctx context.Context, rows []model.Candidate, 
 			if !c.PublishedAt.IsZero() {
 				d.PublishedAt = &c.PublishedAt
 			}
+			// 图片下载失败时，短文或邮件可能失去唯一报价证据，保留候选等下一轮重试。
 			if len(d.Images) > 0 {
 				p.images(ctx, s, &d)
 				if len(d.Images) == 0 && (len(d.Text) < 20 || s.Kind == "email") {
@@ -217,6 +220,7 @@ func (p *Pipeline) batchCandidates(ctx context.Context, rows []model.Candidate, 
 		}
 		groups[s.ID] = append(groups[s.ID], i)
 	}
+	// 按来源分批，避免不同 Skill、浏览器权限和邮件隐私规则混用。
 	for id, items := range groups {
 		s := p.sourceByID[id]
 		kind := "extract"
@@ -246,8 +250,10 @@ func (p *Pipeline) batchReviews(ctx context.Context, rows []model.Campaign, now 
 		if err != nil {
 			return err
 		}
+		// 复查以活动为占用单位，套餐 ID 只用于精确关联价格、库存和验券结论。
 		var ids []uint
 		i := agentItem{ID: strconv.Itoa(int(c.ID)), Version: strconv.Itoa(int(c.Revision)), Title: c.Title, FirstSeen: &c.FirstSeen}
+		// 只把可公开核验的地址加入普通入口，购物车直链随套餐传递，单独授权。
 		add := func(raw string) {
 			if u, ok := publicURL(raw); ok && verificationPage(u) && len(i.URLs) < 16 && !slices.Contains(i.URLs, raw) {
 				i.URLs = append(i.URLs, raw)
@@ -255,15 +261,20 @@ func (p *Pipeline) batchReviews(ctx context.Context, rows []model.Campaign, now 
 		}
 		for _, o := range opts {
 			ids = append(ids, o.ID)
-			i.Options = append(i.Options, reviewOption{o.ID, o.Terms, o.Availability})
+			// 复查始终使用原商家的商品地址，不跟随任何站内推广参数。
+			terms := o.Terms
+			terms.PurchaseURL = p.merchantByID[c.MerchantID].directProduct(terms.PurchaseURL)
+			i.Options = append(i.Options, reviewOption{o.ID, terms, o.Availability})
 		}
 		ev, err := p.store.ListEvidence(ctx, ids)
 		if err != nil {
 			return err
 		}
+		// 从历史证据反查仍启用的工作流。没有证据和证据全部停用是两种不同情况。
 		var src Source
 		enabled := len(ev) == 0
 		for _, e := range ev {
+			// 人工录入没有采集源，使用内部来源承载复查，仍须提供可核验入口。
 			if e.SourceID == "" && e.Kind == "manual" {
 				enabled = true
 				src = p.sourceByID[manualReview]
@@ -282,10 +293,11 @@ func (p *Pipeline) batchReviews(ctx context.Context, rows []model.Campaign, now 
 				continue
 			}
 			enabled = true
+			// 优先复用官网证据及原有下钻路径，避免仅凭社区转述确认有效。
 			if src.ID == "" || e.Kind == "website" {
 				src = s
 			}
-			if e.Kind == "website" {
+			if e.Kind == "website" || e.Kind == "community" && len(e.Path) > 0 {
 				add(e.URL)
 				for _, url := range e.Path {
 					add(url)
@@ -308,6 +320,7 @@ func (p *Pipeline) batchReviews(ctx context.Context, rows []model.Campaign, now 
 				}
 			}
 		}
+		// 找不到合法来源时只推迟调度，不刷新活动的最后确认时间。
 		if src.ID == "" || (src.ID == manualReview && len(i.URLs) == 0) {
 			if err := p.store.DelayReview(ctx, c, now.Add(p.store.Recheck)); err != nil {
 				return err
@@ -315,9 +328,10 @@ func (p *Pipeline) batchReviews(ctx context.Context, rows []model.Campaign, now 
 			continue
 		}
 		// 优先保留活动页和原始证据路径，避免套餐链接耗尽入口上限。
-		for _, o := range opts {
-			add(o.Terms.PurchaseURL)
+		for _, o := range i.Options {
+			add(o.PurchaseURL)
 		}
+		// 一个论坛可包含多个商家，复查还要按商家隔离授权域名和套餐上下文。
 		key := [2]string{src.ID, c.MerchantID}
 		groups[key] = append(groups[key], i)
 	}

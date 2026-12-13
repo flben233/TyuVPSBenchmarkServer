@@ -22,6 +22,7 @@ type extractedOffer struct {
 	ExpiresAt        string `json:"expires_at"`       // 明确的截止时间
 	Availability     string `json:"availability"`     // 当前库存或失效状态
 	EvidenceURL      string `json:"evidence_url"`     // 引用的证据地址
+	EvidenceID       string `json:"evidence_id"`      // 同一地址下精确引用的快照
 	Quote            string `json:"quote"`            // 支撑结论的原文摘录
 }
 
@@ -45,6 +46,7 @@ func newTaskClient(baseURL, token string) taskClient {
 		endpoint: strings.TrimRight(baseURL, "/") + "/internal/deals/tasks",
 		token:    strings.TrimSpace(token),
 		client: &http.Client{
+			// 内部任务协议不需要跳转，拒绝将带令牌或原始候选的请求转发到其他地址。
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},

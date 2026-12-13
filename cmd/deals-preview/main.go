@@ -51,6 +51,7 @@ main
 @Modify description 增加在线 Agent 预览与事件打印，禁止混用离线网页模式。
 */
 func main() {
+	// 只保留指定来源，但仍加载完整商家清单，以便复现跨站归属和推广规则。
 	id := flag.String("source", "", "single source ID (required)")
 	path := flag.String("config", "", "path to the sources.json to preview (required)")
 	fixture := flag.String("fixtures", "", "JSON file mapping URLs to source content")
@@ -71,6 +72,7 @@ func main() {
 		log.Fatal("choose -source from the registry")
 	}
 	cfg.Sources = cfg.Sources[i : i+1]
+	// 离线样本只接管 Go 的公网采集。page 类型由远端 Agent 读取，不能靠本地 HTML 回放。
 	var client *http.Client
 	if *fixture != "" {
 		if cfg.Sources[0].Kind == "page" {
@@ -89,6 +91,7 @@ func main() {
 		}
 		client = &http.Client{Transport: f}
 	}
+	// 预览不发运维告警。活动、占用和采集进度都写入进程内数据库，退出后丢弃。
 	os.Unsetenv("DEALS_NOTIFY_URL")
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	if err != nil {
@@ -98,6 +101,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	// SQLite 的 :memory: 库按连接隔离，所有 goroutine 必须共用一个连接才能看到同一批数据。
 	sqlDB.SetMaxOpenConns(1)
 	defer sqlDB.Close()
 	p, err := service.Open(db, cfg, os.Getenv("DEALS_LLM_URL"), os.Getenv("DEALS_INTERNAL_TOKEN"), client)
@@ -107,6 +111,7 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 	defer cancel()
 	now := time.Now().UTC()
+	// 与正式定时任务共用采集入口；默认只查看候选，显式开启 -agent 才会投递远端任务。
 	p.Collect(ctx, now)
 	var entries []model.Candidate
 	if err = db.Find(&entries).Error; err != nil {
@@ -129,6 +134,7 @@ func main() {
 			if err = db.Omit("Payload").Find(&tasks).Error; err != nil {
 				log.Fatal(err)
 			}
+			// 终态写入和远端 ACK 分两轮完成，必须等确认后再退出，避免留下远端断点。
 			pending := false
 			for _, t := range tasks {
 				for _, e := range t.Events[seen[t.ID]:] {
@@ -154,6 +160,7 @@ func main() {
 	if err = db.First(&progress).Error; err != nil || progress.Failures != 0 {
 		log.Fatal("collection failed")
 	}
+	// 预览按公开查询口径返回已通过 Go 校验的活动，不能用模型返回的条数代替发布数。
 	rows, total, err := p.List(ctx, request.ListDealsRequest{Page: 1, PageSize: 50}, now)
 	if err != nil {
 		log.Fatal(err)
@@ -165,6 +172,7 @@ func main() {
 			}
 		}
 	}
+	// 执行器已结束不等于所有候选都被消费；证据不足的版本仍计入 pending。
 	var pending int64
 	if err = db.Model(&model.Candidate{}).Where("processed_hash <> hash").Count(&pending).Error; err != nil {
 		log.Fatal(err)

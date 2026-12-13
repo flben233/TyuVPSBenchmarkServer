@@ -38,16 +38,10 @@ type decision struct {
 	Review store.Review     // 复查结论
 }
 
-// visited 是执行器独立记录的实际访问结果。
-type visited struct {
-	model.Document      // 页面快照
-	OptionID       uint `json:"option_id"` // 试券时的报价标识
-}
-
 // batchOutput 将模型回答和工具证据分开传输。
 type batchOutput struct {
-	Results   []decision // 逐项结论
-	Documents []visited  // 工具实际访问的文档
+	Results   []decision       // 逐项结论
+	Documents []model.Document // 执行器独立记录的实际访问快照
 }
 
 /*
@@ -66,6 +60,7 @@ func (e taskClient) taskRequest(ctx context.Context, method, path string, body [
 	if e.token == "" {
 		return 0, errModelUnavailable
 	}
+	// 这里只限制一次协议请求，模型执行可跨越多次轮询。
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, method, e.endpoint+path, bytes.NewReader(body))
@@ -79,6 +74,7 @@ func (e taskClient) taskRequest(ctx context.Context, method, path string, body [
 		return 0, errModelUnavailable
 	}
 	defer resp.Body.Close()
+	// 调用方按 HTTP 状态决定是否重试；不把可能含原文或凭据的错误响应写入日志。
 	if resp.StatusCode/100 != 2 {
 		return resp.StatusCode, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
@@ -118,12 +114,14 @@ func monitorTasks() {
 	if err != nil {
 		return
 	}
+	// 用独立进度记录保存执行器告警冷却时间，避免覆盖真实来源的采集健康状态。
 	monitor, err := p.store.GetSourceProgress(ctx, "agent:queue")
 	if err != nil {
 		return
 	}
 	now := time.Now().UTC()
 	monitor.Problem = ""
+	// 未完成任务逐个检查；已完成任务每个来源只看最近一次，避免旧失败覆盖后续恢复。
 	seen := map[string]bool{}
 	for _, t := range tasks {
 		if t.Finished == nil {
@@ -144,6 +142,7 @@ func monitorTasks() {
 			break
 		}
 	}
+	// 预算耗尽影响所有来源，优先展示。恢复后仍需执行一次 alert 清除告警状态。
 	if limit, _ := strconv.Atoi(os.Getenv("DEALS_DAILY_TOKENS")); limit > 0 && p.store.OverBudget(ctx, limit) {
 		monitor.Problem = "每日模型额度已用完"
 	}
@@ -164,6 +163,7 @@ SyncTasks
 @Return err error 对账异常
 */
 func (p *Pipeline) SyncTasks(ctx context.Context) error {
+	// 整轮互斥，避免两个轮询者从相同事件游标出发并重复记账。
 	if !p.syncMu.TryLock() {
 		return nil
 	}
@@ -172,6 +172,7 @@ func (p *Pipeline) SyncTasks(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// 最多四个任务并发访问执行器。结果通道能容纳整轮错误，单个任务失败不阻塞其他任务。
 	errs := make(chan error, len(tasks))
 	limit := make(chan struct{}, 4)
 	for _, t := range tasks {
@@ -221,6 +222,7 @@ syncOne
 func (p *Pipeline) syncOne(ctx context.Context, old model.AgentTask) error {
 	path := "/" + old.ID
 	e := p.tasks
+	// 本地终态已经提交，绝不能再取结果或重复发布。远端若已清理，404 也视作确认成功。
 	if old.Finished != nil {
 		code, err := e.taskRequest(ctx, "POST", path+"/ack", nil, nil)
 		if err != nil && code != 404 {
@@ -228,6 +230,7 @@ func (p *Pipeline) syncOne(ctx context.Context, old model.AgentTask) error {
 		}
 		return p.store.AckTask(ctx, old.ID)
 	}
+	// 网络调用前只短暂读取当前授权；拿到结果后还要在业务事务中复查一次。
 	p.configMu.RLock()
 	allowed := p.taskAllowed(ctx, p.store, old)
 	p.configMu.RUnlock()
@@ -235,6 +238,7 @@ func (p *Pipeline) syncOne(ctx context.Context, old model.AgentTask) error {
 	now := time.Now().UTC()
 	var out batchOutput
 	if !allowed || old.State == "cancelling" {
+		// 取消优先于首次投递。远端不存在时可直接完成；存在时仍需轮询到终态并结算用量。
 		t.State = "cancelling"
 		code, err := e.taskRequest(ctx, "POST", path+"/cancel", nil, nil)
 		if code == 404 {
@@ -244,7 +248,9 @@ func (p *Pipeline) syncOne(ctx context.Context, old model.AgentTask) error {
 			return err
 		}
 	} else if old.State == "pending" {
+		// POST 超时不代表远端没收到。瞬时错误保持 pending，下轮原样重投，由 Python 按 ID 去重。
 		code, err := e.taskRequest(ctx, "POST", "", t.Payload, nil)
+		// 请求格式、大小或幂等冲突无法靠相同请求修复，不再等待远端结果。
 		if code == 422 || code == 409 || code == 413 {
 			t.State = "failed"
 			t.Error = "invalid task"
@@ -256,6 +262,7 @@ func (p *Pipeline) syncOne(ctx context.Context, old model.AgentTask) error {
 		}
 	}
 	if !t.Ack {
+		// 从最后一条已落库事件继续。心跳、进度和用量是完整快照，事件则只追加增量。
 		var status remoteStatus
 		seq := 0
 		if n := len(t.Events); n > 0 {
@@ -263,6 +270,7 @@ func (p *Pipeline) syncOne(ctx context.Context, old model.AgentTask) error {
 		}
 		code, err := e.taskRequest(ctx, "GET", path+"?after_seq="+strconv.Itoa(seq), nil, &status)
 		if code == 404 {
+			// 已投递任务丢失时结束本次尝试，不能假定远端从未执行过购物车等操作。
 			t.State = "failed"
 			t.Error = "remote task lost"
 			t.Ack = true
@@ -276,13 +284,14 @@ func (p *Pipeline) syncOne(ctx context.Context, old model.AgentTask) error {
 			t.Usage, t.Error = status.Usage, status.Error
 			t.Events = append(t.Events, status.Events...)
 			if t.State == "cancelling" {
+				// 即使远端恰好成功，本地取消也不能转回 succeeded 并获得发布权。
 				if !slices.Contains([]string{"running", "queued", "cancelling"}, status.State) {
 					t.State = "cancelled"
 				}
 			} else {
 				t.State = status.State
 			}
-			// 读取完所有事件之后才接受终态。
+			// 执行器每页最多返回 128 条。满页时保留旧状态继续翻页，防止遗漏尾部工具失败事件。
 			if len(status.Events) == 128 {
 				t.State = old.State
 			}
@@ -290,11 +299,14 @@ func (p *Pipeline) syncOne(ctx context.Context, old model.AgentTask) error {
 	}
 	switch t.State {
 	case "succeeded", "partial":
+		// 结果可重复读取。取结果失败时不提交终态、不释放占用，下轮仍能从原快照继续。
 		if _, err := e.taskRequest(ctx, "GET", path+"/result", nil, &out); err != nil {
 			return err
 		}
 	case "failed", "timed_out", "cancelled":
+		// 没有可采信的模型输出，仍走下方终态事务安排重试或标记失效。
 	case "running", "queued", "cancelling", "pending":
+		// 没有状态、事件或心跳变化时跳过空写。中间态不运行 applyBatch。
 		if t.State == old.State && len(t.Events) == len(old.Events) && (t.Heartbeat == old.Heartbeat || t.Heartbeat != nil && old.Heartbeat != nil && t.Heartbeat.Equal(*old.Heartbeat)) {
 			return nil
 		}
@@ -302,11 +314,13 @@ func (p *Pipeline) syncOne(ctx context.Context, old model.AgentTask) error {
 	default:
 		return errors.New("unrecognized task state")
 	}
+	// 至此网络阶段结束。先取配置读锁再开 SQLite 事务，和热导入保持一致的加锁顺序。
 	t.Finished = &now
 	p.configMu.RLock()
 	defer p.configMu.RUnlock()
 	return p.store.SyncTask(ctx, old, &t, func(db *store.Store) error {
 		if !p.taskAllowed(ctx, db, t) {
+			// 配置变更或来源停用后，旧请求既不能发布，也不能作为人工重试的输入。
 			t.State = "cancelled"
 			for i := range t.Items {
 				t.Items[i].Status = "stale"

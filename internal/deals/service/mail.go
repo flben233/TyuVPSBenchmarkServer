@@ -45,6 +45,7 @@ close
 @Create ShirakawaTyu 2026-12-12 15:44:19
 */
 func (b *mailbox) close() {
+	// 正常退出先撤销上下文回调，避免随后取消整轮任务时再次关闭连接。
 	if b.client != nil {
 		b.stop()
 		b.client.Close()
@@ -65,10 +66,12 @@ func (b *mailbox) open(ctx context.Context) error {
 	if user == "" || pass == "" || auth == "" || addr == "" {
 		return errors.New("missing IMAP settings")
 	}
+	// 只通过 TLS 登录；错误对外返回固定分类，不带账号、服务器响应或认证材料。
 	c, err := imapclient.DialTLS(addr, &imapclient.Options{Dialer: &net.Dialer{Timeout: 10 * time.Second}})
 	if err != nil {
 		return errors.New("IMAP connection failed")
 	}
+	// IMAP 的 Wait 调用不接收 context，超时或热导入时通过关闭连接解除阻塞。
 	b.client = c
 	b.stop = context.AfterFunc(ctx, func() { c.Close() })
 	if c.Login(user, pass).Wait() != nil {
@@ -78,6 +81,7 @@ func (b *mailbox) open(ctx context.Context) error {
 	if err != nil {
 		return errors.New("IMAP folder unavailable")
 	}
+	// UID 只在同一邮箱、文件夹及 UIDVALIDITY 内有意义，任一变化都按新邮箱回看。
 	b.prefix = fmt.Sprintf("%s:%d:", hashText(addr, user, folder), box.UIDValidity)
 	b.headers = make(map[imap.UID][]byte)
 	b.auth = auth
@@ -98,6 +102,7 @@ read
 @Return err error 失败原因，成功为 nil
 */
 func (b *mailbox) read(ctx context.Context, s Source, m Merchant, cursor string, now time.Time) ([]sourceItem, string, error) {
+	// 仅到期的邮件来源触发首次连接。登录或选箱失败后不在同一轮反复尝试。
 	if b.client == nil {
 		if err := b.open(ctx); err != nil {
 			return nil, cursor, err
@@ -111,6 +116,7 @@ func (b *mailbox) read(ctx context.Context, s Source, m Merchant, cursor string,
 	if strings.HasPrefix(cursor, prefix) {
 		fmt.Sscan(strings.TrimPrefix(cursor, prefix), &last)
 	}
+	// 新邮箱只回看最近七天；已有有效游标时按 UID 增量读取，与邮件已读状态无关。
 	criteria := &imap.SearchCriteria{Smaller: 8 << 20}
 	if last == 0 {
 		criteria.Since = now.Add(-7 * 24 * time.Hour)
@@ -123,6 +129,7 @@ func (b *mailbox) read(ctx context.Context, s Source, m Merchant, cursor string,
 	if err != nil {
 		return nil, cursor, errors.New("IMAP search failed")
 	}
+	// 从小到大分批推进，保留超过本轮上限的邮件给下次处理。
 	ids := found.AllUIDs()
 	slices.Sort(ids)
 	var items []sourceItem
@@ -137,6 +144,7 @@ func (b *mailbox) read(ctx context.Context, s Source, m Merchant, cursor string,
 			}
 			return rows[0].FindBodySection(section), nil
 		}
+		// 各商家共用同一轮信头缓存，但分别检查自己的发件人白名单。Peek 不改变已读标记。
 		header, ok := b.headers[id]
 		if !ok {
 			header, err = fetch(&imap.FetchItemBodySection{Peek: true, Specifier: imap.PartSpecifierHeader, HeaderFields: []string{"From", "Authentication-Results", "Subject"}})
@@ -146,6 +154,7 @@ func (b *mailbox) read(ctx context.Context, s Source, m Merchant, cursor string,
 			b.headers[id] = header
 		}
 		if allowedMessage(header, s, b.auth) {
+			// 信头通过后才下载完整 MIME。网络错误返回旧游标，不能跨过未读到的内容。
 			raw, err := fetch(&imap.FetchItemBodySection{Peek: true})
 			if err != nil {
 				return nil, cursor, err
@@ -154,6 +163,7 @@ func (b *mailbox) read(ctx context.Context, s Source, m Merchant, cursor string,
 				items = append(items, sourceItem{ID: doc.URL, Document: doc, PublishedAt: *doc.PublishedAt})
 			}
 		}
+		// 明确不属于该来源或不适合公开的邮件也算已检查，否则下一轮会一直重复扫描。
 		last = id
 	}
 	return items, fmt.Sprintf("%s%d", prefix, last), nil
@@ -174,6 +184,7 @@ func allowedMessage(data []byte, s Source, auth string) bool {
 		return false
 	}
 	defer r.Close()
+	// 只接受唯一、完整匹配的发件地址。展示名称和相似域名都不能证明商家身份。
 	from, err := r.Header.AddressList("From")
 	if err != nil || len(from) != 1 {
 		return false
@@ -187,7 +198,7 @@ func allowedMessage(data []byte, s Source, auth string) bool {
 	if privateSubject.MatchString(subject) {
 		return false
 	}
-	// Only trust the receiving provider's first Authentication-Results field.
+	// 只信任收件服务写入的首个认证头，并要求同一项 DMARC 通过且 header.from 与发件域一致。
 	server, checks, ok := strings.Cut(strings.ToLower(r.Header.Get("Authentication-Results")), ";")
 	if !ok || strings.TrimSpace(server) != auth {
 		return false
@@ -213,6 +224,7 @@ ParsePromotionMail
 @Return accepted bool 邮件能否进入优惠提取
 */
 func ParsePromotionMail(data []byte, s Source, m Merchant, auth string) (model.Document, bool) {
+	// 此入口也可直接解析离线邮件，不能假定调用者已完成 IMAP 信头预检。
 	if len(m.Hosts) == 0 || auth == "" || !allowedMessage(data, s, auth) {
 		return model.Document{}, false
 	}
@@ -243,10 +255,12 @@ func mailItem(data []byte, m Merchant) (sourceItem, bool) {
 	if sent.IsZero() || privateLine.MatchString(subject) || rawLink.MatchString(subject) {
 		return sourceItem{}, false
 	}
+	// 邮件没有可公开访问的页面地址，HTML 相对路径以登记官网为基准解析。
 	base, _ := url.Parse("https://" + m.Hosts[0] + "/")
 	doc := model.Document{}
 	var plain string
 	var images []string
+	// 分段限制解码后的大小，正文和图片分别处理，其他附件不进入模型输入。
 	for {
 		part, err := r.NextPart()
 		if err == io.EOF {
@@ -274,10 +288,12 @@ func mailItem(data []byte, m Merchant) (sourceItem, bool) {
 			}
 		}
 	}
+	// HTML 优先，纯文本兜底。任一正文版本出现私人券或账户信息提示就拒绝整封邮件。
 	text := firstText(doc.Text, plain)
 	if privateSubject.MatchString(text) || privateSubject.MatchString(plain) {
 		return sourceItem{}, false
 	}
+	// 先去掉称呼、退订和原始 URL，链接经下方独立清洗后再作为结构化字段返回。
 	var lines []string
 	for _, line := range strings.Split(text, "\n") {
 		if !privateLine.MatchString(strings.TrimSpace(line)) {
@@ -286,6 +302,7 @@ func mailItem(data []byte, m Merchant) (sourceItem, bool) {
 	}
 	doc.Text = limitText(subject+"\n"+strings.Join(lines, "\n"), maxTextRunes)
 	doc.Labels = nil
+	// 只保留商家站内的商品链接，去掉跟踪路径、个人标识和非必要查询参数。
 	var links []string
 	for _, raw := range append(doc.Links, textLink.FindAllString(text, 20)...) {
 		u, ok := publicURL(raw)
@@ -294,7 +311,7 @@ func mailItem(data []byte, m Merchant) (sourceItem, bool) {
 		}
 		q := u.Query()
 		for k := range q {
-			if !slices.Contains([]string{"pid", "gid", "billingcycle", "region", "currency"}, k) || len(q[k]) != 1 || !mailParam.MatchString(q.Get(k)) {
+			if !m.publicParam(k) || len(q[k]) != 1 || !mailParam.MatchString(q.Get(k)) {
 				q.Del(k)
 			}
 		}
@@ -304,6 +321,7 @@ func mailItem(data []byte, m Merchant) (sourceItem, bool) {
 			links = append(links, u.String())
 		}
 	}
+	// 远端图片还可能是跟踪像素；仅补充无参数、无私人路径的商家图片。
 	for _, raw := range doc.Images {
 		if u, ok := publicURL(raw); ok && slices.Contains(m.Hosts, u.Hostname()) && u.RawQuery == "" && u.Fragment == "" && len(images) < 3 && !personalPath.MatchString(u.Path) && !privateLine.MatchString(u.Path) {
 			images = append(images, raw)
@@ -311,6 +329,7 @@ func mailItem(data []byte, m Merchant) (sourceItem, bool) {
 	}
 	doc.Links = links
 	doc.Images = images
+	// 证据用不可回访的 email: 哈希定位，不公开 Message-ID。缺失时用脱敏后的内容去重。
 	id, _ := r.Header.MessageID()
 	key := hashText(m.ID, firstText(id, hashDocument(doc, "")))
 	doc.URL = "email:" + key

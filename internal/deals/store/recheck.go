@@ -17,6 +17,7 @@ Disabled
 @Return disabled bool 是否应跳过该商家
 */
 func (s *Store) Disabled(ctx context.Context, id string) bool {
+	// 公共论坛没有绑定商家；有明确商家时，查询失败也暂缓处理。
 	if id == "" {
 		return false
 	}
@@ -32,8 +33,13 @@ cleanup
 @Return err error 失败原因，成功为 nil
 */
 func cleanup(tx *gorm.DB) error {
+	// 隐藏和售罄仍可能恢复。只有不再承载活动或库存追踪的自动商家才可回收。
 	live := tx.Model(&model.Campaign{}).Select("merchant_id").Where("state IN ? OR track_stock", []string{model.Active, model.Hidden, model.Stock})
-	return tx.Where("manual = false AND id NOT IN (?)", live).Delete(&model.Vendor{}).Error
+	// 被停用的商家是持久黑名单。来源尚未首次轮询时默认启用。
+	return tx.Where(`manual = false AND disabled = false AND id NOT IN (?) AND NOT EXISTS (
+		SELECT 1 FROM json_each(deals_vendors.sources) AS binding
+		LEFT JOIN deals_source_progress AS progress ON progress.source_id = binding.value
+		WHERE COALESCE(progress.disabled, 0) = 0)`, live).Delete(&model.Vendor{}).Error
 }
 
 /*
@@ -59,8 +65,10 @@ func (s *Store) Due(ctx context.Context, now time.Time) ([]model.Campaign, error
 			{"confirmed < ?", now.Add(-model.TrackingLimit), model.Stopped, "超过 30 天无法核验"},
 			{"confirmed <= ? AND state = 'active'", now.Add(-s.HideAfter), model.Hidden, "暂时无法核验"},
 		}
+		// 即使已有复查任务占用也要准时转换状态。修订号递增会使尚未返回的旧结论失效。
 		for _, r := range targets {
 			changes := map[string]any{"state": r.state, "reason": r.reason, "revision": gorm.Expr("revision + 1")}
+			// 暂时隐藏仍要跟踪补货，只有终态清除库存追踪。
 			if r.state != model.Hidden {
 				changes["track_stock"] = false
 			}
@@ -73,6 +81,7 @@ func (s *Store) Due(ctx context.Context, now time.Time) ([]model.Campaign, error
 	if err != nil {
 		return nil, err
 	}
+	// 只有挑选新任务时才排除被占用的活动。查询只是预筛，最终所有权由 Enqueue 的主键约束确定。
 	var rows []model.Campaign
 	disabled := db.Model(&model.Vendor{}).Select("id").Where("disabled")
 	err = db.Where("state IN ? AND next_check <= ? AND merchant_id NOT IN (?)", []string{model.Active, model.Hidden, model.Stock}, now, disabled).
@@ -83,13 +92,32 @@ func (s *Store) Due(ctx context.Context, now time.Time) ([]model.Campaign, error
 
 // Review 经过证据校验的活动复查结论。
 type Review struct {
-	Image   int            `json:"image"`   // 支撑结论的图片编号
-	Verdict string         `json:"verdict"` // 活动有效、售罄、失效或无法确认
-	Reason  string         `json:"reason"`  // 状态变更或核验原因
-	URL     string         `json:"url"`     // 公开来源链接
-	Quote   string         `json:"quote"`   // 支撑结论的原文摘录
-	Method  string         `json:"-"`       // 核验方式
-	Options []OptionReview `json:"options"` // 活动下的套餐明细
+	EvidenceID string               `json:"evidence_id,omitempty"` // 公开页面的快照标识
+	Coupons    []CouponVerification `json:"coupons,omitempty"`     // 逐套餐验券证据，校验后转换为明细更新
+	Image      int                  `json:"image"`                 // 支撑结论的图片编号
+	Verdict    string               `json:"verdict"`               // 活动有效、售罄、失效或无法确认
+	Reason     string               `json:"reason"`                // 状态变更或核验原因
+	URL        string               `json:"url"`                   // 公开来源链接
+	Quote      string               `json:"quote"`                 // 支撑结论的原文摘录
+	Method     string               `json:"-"`                     // 核验方式
+	Options    []OptionReview       `json:"options"`               // 活动下的套餐明细
+}
+
+// CouponVerification 是模型对一对实际快照的引用，校验前不得直接更新库存或价格。
+type CouponVerification struct {
+	OptionID      uint   `json:"option_id"`          // 目标套餐
+	Status        string `json:"status"`             // 模型判断的验券结果
+	Coupon        string `json:"coupon"`             // 公开券码
+	Region        string `json:"region"`             // 选定地区
+	Currency      string `json:"currency"`           // 结算币种
+	BillingMonths int    `json:"billing_months"`     // 结算周期
+	PriceBefore   string `json:"price_before"`       // 试券前整期实付
+	PriceAfter    string `json:"price_after"`        // 试券后整期实付
+	Discount      string `json:"discount"`           // 本次抵扣金额
+	BeforeID      string `json:"before_evidence_id"` // 操作前快照
+	AfterID       string `json:"after_evidence_id"`  // 操作后快照
+	BeforeQuote   string `json:"before_quote"`       // 操作前连续引文
+	AfterQuote    string `json:"after_quote"`        // 操作后连续引文
 }
 
 // OptionReview 本轮可更新的单项库存及价格。
@@ -112,10 +140,12 @@ Reviewed
 */
 func (s *Store) Reviewed(ctx context.Context, c model.Campaign, r Review, now time.Time) error {
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// 条件更新锁定当前修订版。版本已变时不再写套餐、价格历史或下次检查时间。
 		claim := tx.Model(&model.Campaign{}).Where("id = ? AND revision = ?", c.ID, c.Revision).Update("revision", c.Revision+1)
 		if claim.RowsAffected == 0 || claim.Error != nil {
 			return claim.Error
 		}
+		// Checked 记录本次检查，Confirmed 只在活动仍有效或仅售罄时续期。
 		c.Revision++
 		c.Checked = &now
 		c.NextCheck = now.Add(s.Recheck)
@@ -124,20 +154,24 @@ func (s *Store) Reviewed(ctx context.Context, c model.Campaign, r Review, now ti
 		case "invalid":
 			c.State = model.Ended
 			c.TrackStock = false
-		case "valid", "sold_out":
-			c.Confirmed = now
-			if r.Method == "cart" || r.Method == "website" {
-				c.Verified = &now
-				c.Method = r.Method
-			}
-			if c.State == model.Hidden {
-				c.State = model.Active
+		case "valid", "sold_out", "inventory":
+			// 部分套餐缺货只能更新库存，不能延长整场活动的确认期限。
+			if r.Verdict != "inventory" {
+				c.Confirmed = now
+				if r.Method == "cart" || r.Method == "website" {
+					c.Verified = &now
+					c.Method = r.Method
+				}
+				if c.State == model.Hidden {
+					c.State = model.Active
+				}
 			}
 			if r.Verdict == "sold_out" {
 				if err := tx.Model(&model.Offer{}).Where("campaign_id = ?", c.ID).Update("availability", "sold_out").Error; err != nil {
 					return err
 				}
 			}
+			// 只更新通过 service 层核验的明细，查询时再限制活动归属。
 			for _, change := range r.Options {
 				var o model.Offer
 				if err := tx.Where("campaign_id = ? AND id = ?", c.ID, change.ID).Take(&o).Error; err != nil {
@@ -149,6 +183,7 @@ func (s *Store) Reviewed(ctx context.Context, c model.Campaign, r Review, now ti
 					}
 					o.Availability = change.Availability
 				}
+				// 复查只更新已有可比价格；无明确原价的通用折扣不能据此变成定价套餐。
 				if change.Price != "" && o.Terms.Price != "" && change.Price != o.Terms.Price {
 					o.Terms.Price = change.Price
 					o.ChangedAt = now
@@ -162,6 +197,7 @@ func (s *Store) Reviewed(ctx context.Context, c model.Campaign, r Review, now ti
 					return err
 				}
 			}
+			// 先写完各套餐再汇总，不能用最后处理的单个套餐代表整场活动。
 			if err := refreshStock(tx, &c); err != nil {
 				return err
 			}
@@ -169,6 +205,7 @@ func (s *Store) Reviewed(ctx context.Context, c model.Campaign, r Review, now ti
 		if err := tx.Save(&c).Error; err != nil {
 			return err
 		}
+		// 活动终结可能使自动登记商家失去最后一条追踪记录。
 		if c.Terminal() {
 			return cleanup(tx)
 		}
