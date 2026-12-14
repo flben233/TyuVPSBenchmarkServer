@@ -284,7 +284,7 @@ func (p *Pipeline) batchOffers(s Source, c model.Candidate, docs []model.Documen
 	var offers []model.OfferWithEvidence
 	for _, draft := range drafts {
 		for i, d := range docs {
-			if d.URL != draft.EvidenceURL || draft.EvidenceID != "" && draft.EvidenceID != d.ID {
+			if !sameEvidenceURL(d.URL, draft.EvidenceURL) || draft.EvidenceID != "" && draft.EvidenceID != d.ID {
 				continue
 			}
 			// 沿访问记录向前追溯父页面，再翻转为从入口到证据的展示顺序。

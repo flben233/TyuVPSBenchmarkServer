@@ -67,12 +67,13 @@ func validateReview(c model.Campaign, rows []model.Offer, docs []model.Document,
 	}
 	// URL 与引文必须命中同一份快照。登录、最低消费或用户资格限制不能证明券码失效。
 	i := slices.IndexFunc(docs, func(d model.Document) bool {
-		return (r.EvidenceID == "" || d.ID == r.EvidenceID) && d.URL == r.URL &&
+		return (r.EvidenceID == "" || d.ID == r.EvidenceID) && sameEvidenceURL(d.URL, r.URL) &&
 			(quoted(d.Text, r.Quote) || (r.Image > 0 && r.Image <= len(d.Images) && r.Quote != ""))
 	})
 	if i < 0 || loginRequired.MatchString(r.Quote) {
 		return unknown
 	}
+	r.URL = docs[i].URL
 	text := docs[i].Text
 	if r.Image > 0 {
 		text = r.Quote

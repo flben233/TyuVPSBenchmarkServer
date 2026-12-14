@@ -106,6 +106,80 @@ func syncTasks(t *testing.T, p *service.Pipeline) {
 }
 
 /*
+TestDealsSnapshotQuotesAndStock
+@Description 快照报价必须逐字命中；根地址拼写等价，不能放宽查询参数或把非零库存当作售罄。
+@Create OpenCode 2026-12-14
+@Param t *testing.T 测试上下文
+*/
+func TestDealsSnapshotQuotesAndStock(t *testing.T) {
+	ctx, db, now := context.Background(), openDealsTestDB(t), time.Now().UTC()
+	const root = "https://shop.test"
+	var restocked atomic.Bool
+	api := taskServer(t, func(b testBatch, item testItem) (any, []model.Document) {
+		doc := model.Document{ID: "page-" + item.ID, TaskID: b.ID, URL: root, Tool: "browser_snapshot", View: "browser",
+			Text: "- heading: Specials\n- generic [ref=e1]: KVM\n- generic [ref=e2]: $21.99/yr\nTokyo 0 Available\nParis 10 Available"}
+		if b.Type == "review" {
+			return store.Review{Verdict: "valid", URL: root + "/", Quote: "Specials", EvidenceID: doc.ID}, []model.Document{doc}
+		}
+		if restocked.Load() {
+			doc.Text = "Tokyo $20/year in stock"
+			return json.RawMessage(`[{"merchant":"Shop","campaign":"Budget","plan":"Tokyo","sku":"Tokyo","availability":"available","price":"20","currency":"USD","billing_months":12,"quote":"$20/year","evidence_url":"https://shop.test"}]`), []model.Document{doc}
+		}
+		return json.RawMessage(`[
+			{"merchant":"Shop","campaign":"Specials","plan":"KVM","price":"21.99","currency":"USD","billing_months":12,"quote":"$21.99/yr","evidence_url":"https://shop.test/"},
+			{"merchant":"Shop","campaign":"Spliced","plan":"KVM","price":"21.99","currency":"USD","billing_months":12,"quote":"KVM $21.99/yr","evidence_url":"https://shop.test"},
+			{"merchant":"Shop","campaign":"Wrong","plan":"KVM","price":"21.99","currency":"USD","billing_months":12,"quote":"$21.99/yr","evidence_url":"https://shop.test/?other"},
+			{"merchant":"Shop","campaign":"Budget","plan":"Tokyo","sku":"Tokyo","availability":"sold_out","quote":"Tokyo 0 Available","evidence_url":"https://shop.test"},
+			{"merchant":"Shop","campaign":"Budget","plan":"London","availability":"sold_out","quote":"0 Available","evidence_url":"https://shop.test"},
+			{"merchant":"Shop","campaign":"Budget","plan":"Paris","availability":"sold_out","quote":"Paris 10 Available","evidence_url":"https://shop.test"}
+		]`), []model.Document{doc}
+	})
+	defer api.Close()
+	cfg := service.Settings{Sources: []service.Source{{ID: "shop", Name: "Shop", Kind: "page", URL: root, Browser: true}}}
+	p, err := service.Open(db, cfg, api.URL, "internal", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Collect(ctx, now)
+	if err = p.Publish(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	syncTasks(t, p)
+	var campaigns []model.Campaign
+	if err = db.Order("title").Find(&campaigns).Error; err != nil || len(campaigns) != 2 || campaigns[0].State != model.Stock || !campaigns[0].TrackStock || campaigns[1].Title != "Specials" {
+		t.Fatalf("unexpected campaigns %+v %v", campaigns, err)
+	}
+	if err = p.Recheck(ctx, now.Add(7*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	syncTasks(t, p)
+	var c model.Campaign
+	if err = db.First(&c, campaigns[1].ID).Error; err != nil || c.Checked == nil {
+		t.Fatalf("root URL review failed: %+v %v", c, err)
+	}
+	// 无价售罄记录只在自身有证据时创建。首次补货复用原明细并写入首个价格点。
+	var old model.Offer
+	if err = db.Where("campaign_id = ?", campaigns[0].ID).First(&old).Error; err != nil {
+		t.Fatal(err)
+	}
+	restocked.Store(true)
+	later := now.Add(8 * time.Hour)
+	p.Collect(ctx, later)
+	if err = p.Publish(ctx, later); err != nil {
+		t.Fatal(err)
+	}
+	syncTasks(t, p)
+	var offers []model.Offer
+	if err = db.Where("campaign_id = ?", campaigns[0].ID).Find(&offers).Error; err != nil || len(offers) != 1 || offers[0].ID != old.ID || offers[0].Terms.Price != "20" || offers[0].Availability != "available" {
+		t.Fatalf("wrong restocked options: %+v %v", offers, err)
+	}
+	var count int64
+	if err = db.Model(&model.PricePoint{}).Where("offer_id = ?", old.ID).Count(&count).Error; err != nil || count != 1 {
+		t.Fatalf("expected one real price point: %d %v", count, err)
+	}
+}
+
+/*
 TestDealsAgentCrossSource
 @Description 论坛、频道和官网链接到同一专页时按活动合并，明确的不同期次仍独立保存。
 @Create OpenCode 2026-12-13

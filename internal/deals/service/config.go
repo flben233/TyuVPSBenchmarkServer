@@ -18,8 +18,9 @@ import (
 
 // Settings 是 sources.json 的完整导入/导出格式，不包含邮箱凭据和模型密钥。
 type Settings struct {
-	Sources   []Source   `json:"sources"`             // 关联来源列表
-	Merchants []Merchant `json:"merchants,omitempty"` // 兼容历史清单；导出时不包含商家
+	legacyIDs map[string][]string // 未确认商家只保留历史键映射，不进入官方域名索引
+	Sources   []Source            `json:"sources"`             // 关联来源列表
+	Merchants []Merchant          `json:"merchants,omitempty"` // 兼容历史清单；导出时不包含商家
 }
 
 // Source 一条发现入口及其提取和访问约束。
@@ -336,6 +337,33 @@ func publicURL(raw string) (*url.URL, bool) {
 	}
 	parsed.Host = strings.ToLower(parsed.Hostname())
 	return parsed, true
+}
+
+/*
+sameEvidenceURL
+@Description 只允许 HTTPS 根目录隐含的斜杠差异，保留查询字符串、片段和其他路径的原始拼写。
+@Create OpenCode 2026-12-14
+@Param observed string 已观察地址
+@Param cited string 模型引用地址
+@Return same bool 是否为同一证据
+*/
+func sameEvidenceURL(observed, cited string) bool {
+	if observed == cited {
+		return true
+	}
+	// 不用 canonicalURL：签名参数顺序和 SPA 片段均可能影响证据内容。
+	if len(observed) > len(cited) {
+		observed, cited = cited, observed
+	}
+	if len(cited) != len(observed)+1 || !strings.HasPrefix(observed, "https://") {
+		return false
+	}
+	i := strings.IndexAny(observed[len("https://"):], "/?#")
+	if i < 0 {
+		return cited == observed+"/"
+	}
+	i += len("https://")
+	return observed[i] != '/' && cited == observed[:i]+"/"+observed[i:]
 }
 
 /*

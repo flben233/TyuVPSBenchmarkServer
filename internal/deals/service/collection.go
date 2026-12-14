@@ -93,6 +93,9 @@ func Open(db *gorm.DB, settings Settings, modelURL, modelToken string, sourceCli
 	if err := pipeline.loadRegistry(settings); err != nil {
 		return nil, err
 	}
+	if err := pipeline.restoreLegacyVendors(context.Background()); err != nil {
+		return nil, err
+	}
 	return pipeline, nil
 }
 

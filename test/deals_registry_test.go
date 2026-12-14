@@ -239,6 +239,51 @@ func TestDealsRegistryUpload(t *testing.T) {
 }
 
 /*
+TestDealsLegacyMerchantLinks
+@Description 旧社区报价按唯一购买域名恢复商家，多域名、共用短链或无链接时不猜测归属。
+@Create OpenCode 2026-12-14
+@Param t *testing.T 测试上下文
+*/
+func TestDealsLegacyMerchantLinks(t *testing.T) {
+	db := openDealsTestDB(t)
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, err := service.Open(db, service.Settings{Sources: []service.Source{{ID: "forum", Name: "Forum", Kind: "rss", URL: "https://forum.test/feed"}}}, "", "", nil)
+	must(err)
+	// 模拟已经完成来源迁移，但活动仍使用名称键的开发库。
+	for _, row := range [][3]string{
+		{"one", "Shop", "https://www.shop.test/checkout?sku=1"},
+		{"two", "Shop", "https://shop.test/plan"},
+		{"three", "Mixed", "https://a.test/store"},
+		{"four", "Mixed", "https://b.test/store"},
+		{"five", "Unknown", ""},
+		{"six", "Short", "https://bit.ly/path"},
+	} {
+		c := model.Campaign{Key: row[0], Merchant: row[1], MerchantID: strings.ToLower(row[1]), State: model.Active}
+		must(db.Create(&c).Error)
+		must(db.Create(&model.Offer{Key: row[0], CampaignID: c.ID, Merchant: c.Merchant, MerchantID: c.MerchantID, Terms: model.OfferTerms{PurchaseURL: row[2]}}).Error)
+	}
+	for range 2 {
+		_, err = service.Open(db, service.Settings{}, "", "", nil)
+		must(err)
+		var vendors []model.Vendor
+		must(db.Find(&vendors).Error)
+		if len(vendors) != 1 || vendors[0].Name != "Shop" || vendors[0].Manual || vendors[0].Managed || vendors[0].Affiliate != nil {
+			t.Fatalf("unexpected profiles: %+v", vendors)
+		}
+		var count int64
+		must(db.Table("deals_campaigns c").Joins("JOIN deals_offers o ON o.campaign_id=c.id AND o.merchant_id=c.merchant_id").Where("c.merchant_id=? AND c.key=o.key AND c.key IN ?", vendors[0].ID, []string{"one", "two"}).Count(&count).Error)
+		if count != 2 {
+			t.Fatalf("expected both historical records to remain linked, got %d", count)
+		}
+	}
+}
+
+/*
 TestDealsLegacyRegistryMigration
 @Description 从旧库恢复时一次性迁移完整商家资料、保留禁用状态、候选和接收游标。
 @Create OpenCode 2026-12-13

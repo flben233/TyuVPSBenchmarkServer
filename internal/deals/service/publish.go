@@ -82,10 +82,11 @@ func observedLink(links []string, requested string) string {
 }
 
 var (
-	discountText = regexp.MustCompile(`(?i)([0-9]+(?:\.[0-9]+)?\s*(?:%|折)|优惠码|coupon|promo code|black friday|特价|补货)`)
-	moneyPattern = regexp.MustCompile(`[0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?`)
-	currencyCode = regexp.MustCompile(`^[A-Z]{3}$`)
-	soldOutText  = regexp.MustCompile(`(?i)(sold[\s-]+out|out of stock|\b0 in stock|售罄|缺货|库存[：: ]*0\b)`)
+	discountText  = regexp.MustCompile(`(?i)([0-9]+(?:\.[0-9]+)?\s*(?:%|折)|优惠码|coupon|promo code|black friday|特价|补货)`)
+	moneyPattern  = regexp.MustCompile(`[0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?`)
+	currencyCode  = regexp.MustCompile(`^[A-Z]{3}$`)
+	soldOutText   = regexp.MustCompile(`(?i)(sold[\s-]+out|out of stock|(?:^|[^\w.,])0\s+(?:in stock|available)\b|售罄|缺货|库存[：: ]*0\b)`)
+	zeroAvailable = regexp.MustCompile(`(?i)\b0\s+available\b`)
 )
 
 /*
@@ -163,6 +164,10 @@ func (p *Pipeline) acceptOffer(source Source, candidate model.Candidate, documen
 		return nil
 	}
 	// 库存和有效期是两条独立判断，不能把售罄误作活动结束。
+	// 库存数字在同页反复出现，不能借相邻套餐的零库存给当前套餐判售罄。
+	if zeroAvailable.MatchString(quote) && (draft.Availability != "sold_out" || !strings.Contains(labelKey(quote), labelKey(draft.Plan))) {
+		return nil
+	}
 	if draft.Availability == "sold_out" && !soldOutText.MatchString(quote) {
 		return nil
 	}
@@ -197,13 +202,15 @@ func (p *Pipeline) acceptOffer(source Source, candidate model.Candidate, documen
 		} else if anchor == "" && len(merchant.Hosts) == 0 {
 			anchor = draft.PurchaseURL
 		}
-		if u, ok := publicURL(anchor); ok && !slices.Contains([]string{"t.me", "bit.ly", "t.co", "tinyurl.com", "github.com", "linktr.ee"}, u.Hostname()) && !slices.Contains(source.allowedHosts(), u.Hostname()) && verificationPage(u) {
+		// 原文中的购买入口可以标识商家，但不能因此获得页面访问或试券权限。
+		if u, ok := publicURL(anchor); ok && !sharedHost(u.Hostname()) && !slices.Contains(source.allowedHosts(), u.Hostname()) && (verificationPage(u) || anchor == draft.PurchaseURL) {
 			if known := p.merchantHost[u.Hostname()]; known.ID != "" {
 				merchant = known
 			} else {
 				// 新域名只用于归并和追踪，不进入官方索引。商家 ID 优先沿用已知的 www 变体。
 				host = u.Hostname()
-				merchant = Merchant{ID: autoID(host), Name: strings.TrimSpace(draft.Merchant), Hosts: []string{host}}
+				id := autoID(host)
+				merchant = Merchant{ID: id, Name: strings.TrimSpace(draft.Merchant), Hosts: []string{host}, PreviousIDs: p.settings.legacyIDs[id]}
 				if known := p.merchantByID[merchant.ID]; known.ID != "" && autoID(known.Hosts[0]) == merchant.ID {
 					merchant, host = known, ""
 				}
@@ -238,6 +245,17 @@ func (p *Pipeline) acceptOffer(source Source, candidate model.Candidate, documen
 		result.Evidence.View = "image:" + strconv.Itoa(draft.Image)
 	}
 	return &result
+}
+
+/*
+sharedHost
+@Description 排除不能独立标识商家的短链、社区与共享跳转站点。
+@Create OpenCode 2026-12-14
+@Param host string 已校验的主机名
+@Return shared bool 是否为共享站点
+*/
+func sharedHost(host string) bool {
+	return slices.Contains([]string{"t.me", "bit.ly", "t.co", "tinyurl.com", "github.com", "linktr.ee", "nodeseek.com", "lowendtalk.com"}, strings.TrimPrefix(host, "www."))
 }
 
 /*
@@ -390,9 +408,10 @@ func prepareOffer(merchant Merchant, kind string, source Source, candidate model
 	}
 	campaignKey := hashText(merchant.ID, labelKey(title), labelKey(edition), labelKey(draft.Coupon))
 	// 活动键不含来源，套餐键不含价格。这样跨来源可合并，调价也能沿用原套餐的历史。
-	// 缺账期但有商品 ID 的失效通知留空键，由 saveOffer 在活动内尝试唯一匹配。
+	// 官网同时给出套餐名与零库存时可首次登记补货；仅有商品 ID 的通知仍只能更新旧记录。
 	var key, planKey string
-	if draft.BillingMonths != nil || !model.IsInactive(draft.Availability) || product == "" {
+	stockCard := kind == "website" && draft.Availability == "sold_out" && strings.Contains(labelKey(quote), labelKey(draft.Plan))
+	if draft.BillingMonths != nil || !model.IsInactive(draft.Availability) || product == "" || stockCard {
 		eligibility := draft.Eligibility
 		if eligibility == "all" {
 			eligibility = ""

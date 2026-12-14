@@ -127,6 +127,102 @@ func autoID(host string) string {
 }
 
 /*
+restoreLegacyVendors
+@Description 启动时只用旧报价的唯一购买域名补关联，不猜测同名商家，也不把购买入口升级为官网。
+@Create OpenCode 2026-12-14
+@Param ctx context.Context 启动上下文
+@Return err error 查询或迁移失败原因
+*/
+func (p *Pipeline) restoreLegacyVendors(ctx context.Context) error {
+	offers, err := p.store.LegacyOffers(ctx)
+	if err != nil || len(offers) == 0 {
+		return err
+	}
+	rows, err := p.store.Vendors(ctx)
+	if err != nil {
+		return err
+	}
+	// 主域名、管理员确认的附加域名以及来源绑定均已有归属，不能重复创建。
+	owners := map[string]string{}
+	vendors := map[string]model.Vendor{}
+	for _, v := range rows {
+		vendors[v.ID] = v
+		for _, h := range vendorProfile(v).Hosts {
+			owners[h] = v.ID
+		}
+	}
+	for host, m := range p.merchantHost {
+		owners[host] = m.ID
+	}
+	// 短链、社区平台、同名多站及多个名称共用同一站点均不能证明唯一商家身份。
+	blocked := map[string]bool{}
+	for _, s := range p.settings.Sources {
+		if s.Merchant == "" {
+			for _, host := range s.allowedHosts() {
+				blocked[host] = true
+			}
+		}
+	}
+	candidates := map[string]model.Vendor{}
+	names := map[string]string{}
+	ambiguous := map[string]bool{}
+	for _, o := range offers {
+		old := o.MerchantID
+		u, ok := publicURL(o.Terms.PurchaseURL)
+		if !ok || old != labelKey(o.Merchant) || old == "" || blocked[u.Hostname()] || sharedHost(u.Hostname()) {
+			ambiguous[old] = true
+			continue
+		}
+		host := u.Hostname()
+		id := owners[host]
+		if id == "" {
+			id = autoID(host)
+		}
+		v := vendors[id]
+		if v.ID == "" {
+			v = model.Vendor{ID: id, Host: host, Name: o.Merchant}
+		} else if v.Disabled || (owners[host] == "" && autoID(v.Host) != id) ||
+			(labelKey(v.Name) != old && !slices.ContainsFunc(v.Aliases, func(alias string) bool { return labelKey(alias) == old })) {
+			ambiguous[old] = true
+			continue
+		}
+		if prev := candidates[old]; prev.ID != "" && prev.ID != id {
+			ambiguous[old] = true
+		}
+		if other := names[id]; other != "" && other != old {
+			ambiguous[old], ambiguous[other] = true, true
+		}
+		names[id], candidates[old] = old, v
+	}
+	// 沿用合并事务重写商家引用和价格比较键，不重新发布活动或改变原始业务键。
+	changed := false
+	for old, v := range candidates {
+		if ambiguous[old] {
+			continue
+		}
+		if !slices.Contains(v.PreviousIDs, old) {
+			v.PreviousIDs = append(v.PreviousIDs, old)
+		}
+		if err := p.store.SaveVendor(ctx, 0, "backfill", v, old); err != nil {
+			return err
+		}
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	rows, err = p.store.Vendors(ctx)
+	if err != nil {
+		return err
+	}
+	_, runtime, _, err := sourceRegistry(p.sources, rows)
+	if err == nil {
+		p.indexSettings(runtime)
+	}
+	return err
+}
+
+/*
 sourceRegistry
 @Description 将旧清单转换为纯来源配置，按已确认的入口主机绑定商家。社区源不能批量声明外链为官网。
 @Create OpenCode 2026-12-13
@@ -225,8 +321,12 @@ func sourceRegistry(raw Settings, rows []model.Vendor) (clean, runtime Settings,
 	for host, id := range update.Owners {
 		extra[id] = append(extra[id], host)
 	}
+	runtime.legacyIDs = map[string][]string{}
 	for _, v := range byID {
 		if !v.Manual && len(v.Sources) == 0 {
+			if len(v.PreviousIDs) > 0 {
+				runtime.legacyIDs[v.ID] = v.PreviousIDs
+			}
 			continue
 		}
 		update.Vendors = append(update.Vendors, v)

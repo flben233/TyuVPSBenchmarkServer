@@ -153,7 +153,7 @@ func (s *Store) saveOffer(tx *gorm.DB, item model.OfferWithEvidence) error {
 	o.CampaignID = c.ID
 	var matches []model.Offer
 	q := tx.Where("campaign_id = ?", c.ID)
-	if o.Key == "" {
+	if o.Key == "" || o.Terms.BillingMonths == nil && o.Availability == "sold_out" && o.ProductID != "" {
 		// 缺少账期的状态通知只能按商品和可选地区查找，下面要求唯一命中。
 		q = q.Where("product_id = ?", o.ProductID)
 		if o.Terms.Region != "" {
@@ -166,6 +166,14 @@ func (s *Store) saveOffer(tx *gorm.DB, item model.OfferWithEvidence) error {
 	// 只需要区分零条、唯一命中和有歧义三种情况。有歧义时不能猜测要更新哪个套餐。
 	if err := q.Limit(2).Find(&matches).Error; err != nil {
 		return err
+	}
+	// 首次只看到售罄卡片时没有账期。补货后的第一份完整报价应复用该明细，避免留下永久缺货的副本。
+	if len(matches) == 0 && o.Terms.BillingMonths != nil && o.Terms.Price != "" && !model.IsInactive(o.Availability) {
+		if err := tx.Where(`campaign_id = ? AND availability = 'sold_out' AND billing_months IS NULL
+			AND price = '' AND plan = ? AND region = ? AND (product_id = '' OR product_id = ? OR ? = '')`,
+			c.ID, o.Terms.Plan, o.Terms.Region, o.ProductID, o.ProductID).Limit(2).Find(&matches).Error; err != nil {
+			return err
+		}
 	}
 	if len(matches) > 1 || (len(matches) == 0 && o.Key == "") {
 		return nil
@@ -189,6 +197,7 @@ func (s *Store) saveOffer(tx *gorm.DB, item model.OfferWithEvidence) error {
 			}
 			if o.Terms.Price == "" && old.Terms.Price != "" {
 				o.Terms = old.Terms
+				o.PlanKey = old.PlanKey
 			}
 			// 重复核验可以刷新确认时间，但不能让内容未变的活动反复排到列表顶部。
 			if reflect.DeepEqual(o.Terms, old.Terms) && o.Availability == old.Availability {

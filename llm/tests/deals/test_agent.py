@@ -36,6 +36,69 @@ def sample():
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("tool", ["fetch", "browser_navigate"])
+async def test_root_location_and_redirects(tmp_path, tool):
+    """A transport-added root slash preserves the observed URL, never a different destination."""
+    batch = sample()
+    batch.max_fetch = 10
+    root = "https://shop.test"
+    batch.items[0].document.links = [root]
+    q = Queue(tmp_path, None)
+    q.submit(batch)
+    try:
+        run = Run(q, batch.task_id)
+        for original, actual, allowed in [(root, root + "/", True), (root, root + "/?x", False),
+                                          (root, "https://other.test/", False),
+                                          (root + "/sale", root + "/sale/", False)]:
+            journal = evidence.Evidence(batch, run, set(), set())
+            async def read(request):
+                text = f"Contents of {actual}:\n$10" if tool == "fetch" else f"- Page URL: {actual}\n$10"
+                return CallToolResult(content=[TextContent(type="text", text=text)])
+            result = await journal(SimpleNamespace(name=tool, args={"url": original}), read)
+            assert result.isError == (not allowed)
+            if allowed and tool == "fetch":
+                assert list(run.documents.values())[-1]["url"] == original
+    finally:
+        q.db.close()
+
+
+@pytest.mark.anyio
+async def test_agent_stops_repeated_failed_reads_after_resume(tmp_path, monkeypatch):
+    """After three consecutive failed reads the graph may only submit its decisions."""
+    monkeypatch.setenv("DEALS_LLM_BASE_URL", "https://model.test/v1")
+    monkeypatch.setenv("DEALS_LLM_API_KEY", "test-key")
+    monkeypatch.setenv("DEALS_LLM_MODEL", "test-model")
+    monkeypatch.setenv("DEALS_LLM_STREAM", "0")
+    monkeypatch.setattr(mcp_tools, "connections", lambda: ({}, set(), set()))
+    batch = sample()
+    q = Queue(tmp_path, execute)
+    q.submit(batch)
+    run = Run(q, batch.task_id)
+    run.event("tool_failed", tool="fetch", error="mcp")
+    run.event("tool_finished", tool="browser_snapshot")
+    for _ in range(3):
+        run.event("tool_failed", tool="fetch", error="PermissionError")
+        run.event("model_started")
+
+    async def reply(self, request, **kwargs):
+        tools = [t["function"]["name"] for t in json.loads(request.content)["tools"]]
+        assert tools == ["BatchResult"]
+        call = dict(type="function", id="final", function=dict(name="BatchResult", arguments='{"results":[]}'))
+        return httpx.Response(200, request=request, json={
+            "id": "mock", "object": "chat.completion", "created": 1, "model": "test-model",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "", "tool_calls": [call]},
+                         "finish_reason": "tool_calls"}]})
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", reply)
+    try:
+        await q.process(q.row(batch.task_id))
+        assert q.row(batch.task_id)["state"] == "partial"
+        assert q.status(batch.task_id)["usage"]["model_calls"] == 1
+    finally:
+        q.db.close()
+
+
+@pytest.mark.anyio
 async def test_dynamic_observed_links_resume_and_denials(tmp_path):
     batch = sample()
     batch.hosts = []

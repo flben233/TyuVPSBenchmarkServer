@@ -49,8 +49,8 @@ class Offer(BaseModel):
     evidence_url: URL
     quote: str = Field(
         min_length=1, max_length=1000,
-        description="One exact substring of the evidence. Copy just the price line or coupon sentence. "
-                    "Never splice excerpts with ... or translate.",
+        description="Exact original price text from ONE snapshot node, or the coupon/status sentence. "
+                    "Do not join nodes, reformat or translate.",
     )
 
 

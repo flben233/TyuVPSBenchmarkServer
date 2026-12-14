@@ -39,8 +39,21 @@ class Run:
             SELECT count(*) FROM events WHERE id=? AND json_extract(event,'$.step')='tool_started'
               AND json_extract(event,'$.tool') IN ('fetch','browser_navigate','browser_tabs','browser_navigate_back')
         """, (task_id,)).fetchone()[0]
+        # Model/heartbeat events between retries do not constitute a successful tool call.
+        self.tool_failures = 0
+        for (step,) in queue.db.execute("""
+            SELECT json_extract(event,'$.step') AS step FROM events
+            WHERE id=? AND step IN ('tool_finished','tool_failed') ORDER BY seq DESC LIMIT 3
+        """, (task_id,)):
+            if step == "tool_finished":
+                break
+            self.tool_failures += 1
 
     def event(self, step, **fields):
+        if step == "tool_failed":
+            self.tool_failures += 1
+        elif step == "tool_finished":
+            self.tool_failures = 0
         at = now()
         entry = {"at": at, "step": step, **fields}
         db = self.queue.db

@@ -29,6 +29,11 @@ BLOCKED_PATH = re.compile(
     r"order/(?:submit|confirm|complete)|place-order|subscribe|download)", re.I)
 
 
+def root_path(url):
+    """Add only the implicit HTTPS root slash; keep query, fragment and escaped bytes intact."""
+    return re.sub(r"^(https://[^/?#]+)(?=[?#]|$)", r"\1/", url)
+
+
 def permitted(url, hosts=None, cart=False):
     """Ordinary fetches never get the permissions of an isolated shopping session."""
     try:
@@ -182,16 +187,22 @@ class Evidence:
                 self.applied = False
                 self.history.clear()
                 self.run.event("cart_open", host=urlsplit(url).hostname)
-            elif url not in self.parents or not permitted(url) or (self.batch.email and self.batch.type != "review"):
-                raise PermissionError("Only observed public links are allowed.")
-            elif name == "fetch":
+            else:
+                # The browser may spell an observed bare origin with a slash. Journal the input
+                # spelling so Go can independently reconstruct the exact observed parent chain.
+                if url not in self.parents:
+                    target = root_path(url)
+                    url = next((link for link in self.parents if root_path(link) == target), url)
+                if url not in self.parents or not permitted(url) or (self.batch.email and self.batch.type != "review"):
+                    raise PermissionError("Only observed public links are allowed.")
+            if name == "fetch":
                 if urlsplit(url).hostname in self.browser_only:
                     raise PermissionError("Use the desktop browser.")
                 if not 0 <= args.get("start_index", 0) <= 180000 or not 0 < args.get("max_length", 5000) <= 180000:
                     raise PermissionError("Fetch a smaller page segment.")
-            elif self.option:
+            elif name == "browser_navigate" and self.option:
                 raise PermissionError("Do not reuse a basket session for public navigation.")
-            elif self.url:
+            elif name == "browser_navigate" and self.url:
                 self.history.append(self.url)
             self.run.page_calls += 1
             return url
@@ -211,7 +222,7 @@ class Evidence:
         doc = {}
         if name == "fetch":
             location = re.match(r"Contents of (https://[^\s]+):\s", body)
-            if location and location[1] != url:
+            if location and root_path(location[1]) != root_path(url):
                 raise ValueError("redirect")
         if name != "fetch":
             actual = re.findall(r"(?m)^- Page URL: (.+)$", body)
@@ -236,7 +247,7 @@ class Evidence:
                         raise ValueError("missing snapshot")
                     body = snapshot.partition("\n")[2].split("\n### ", 1)[0]
             else:
-                if actual and actual[0].strip() != url:
+                if actual and root_path(actual[0].strip()) != root_path(url):
                     raise ValueError("redirect")
                 if name == "browser_snapshot":
                     _, marker, snapshot = body.partition("### Snapshot")
@@ -278,6 +289,10 @@ class Evidence:
         if doc.get("phase"):
             note += f" option_id={doc['option_id']} phase={doc['phase']} before_evidence_id={self.before}"
             self.run.event("cart_" + doc["phase"], tool=name, host=urlsplit(url).hostname)
+        elif name == "browser_snapshot" and self.batch.type != "review":
+            note += (" For each available priced offer copy just the price text from ONE node as quote. "
+                     "Never join nodes. Include currency and billing_months separately. "
+                     "For zero stock quote the exact plan and count together, including intervening snapshot text.")
         result.content.append(TextContent(type="text", text=note))
 
     async def __call__(self, request, handler):

@@ -122,6 +122,24 @@ func (s *Store) ReplaceRegistry(ctx context.Context, actor int64, update Registr
 }
 
 /*
+LegacyOffers
+@Description 仅读取仍在追踪且没有商家档案的名称键及购买入口；同键历史链接也用于排除歧义。
+@Create OpenCode 2026-12-14
+@Param ctx context.Context 启动上下文
+@Return rows []model.Offer 去重后的旧身份与链接
+@Return err error 查询错误
+*/
+func (s *Store) LegacyOffers(ctx context.Context) (rows []model.Offer, err error) {
+	db := s.db.WithContext(ctx)
+	live := db.Model(&model.Campaign{}).Select("merchant_id").
+		Where("(state IN ? OR track_stock) AND merchant_id NOT LIKE 'auto:%'", []string{model.Active, model.Hidden, model.Stock}).
+		Where("merchant_id NOT IN (?)", db.Model(&model.Vendor{}).Select("id"))
+	err = db.Model(&model.Offer{}).Distinct("merchant_id", "merchant", "purchase_url").
+		Where("merchant_id IN (?) AND purchase_url <> ''", live).Order("merchant_id, purchase_url").Find(&rows).Error
+	return
+}
+
+/*
 SaveVendor
 @Description 原子更新商家、历史展示名和价格比较键，保留活动、套餐及价格点原 ID。
 @Create OpenCode 2026-12-13
@@ -142,11 +160,21 @@ func (s *Store) SaveVendor(ctx context.Context, actor int64, action string, v mo
 				Update("comparison", gorm.Expr(`json_set(comparison, '$[0]', ?)`, v.ID)).Error; err != nil {
 				return err
 			}
-			if err := tx.Where("id = ?", from).Delete(&model.Vendor{}).Error; err != nil {
-				return err
+			// 启动补关联的旧键没有商家档案，不能借此删除或覆盖已登记的商家。
+			if action == "merge" {
+				if err := tx.Where("id = ?", from).Delete(&model.Vendor{}).Error; err != nil {
+					return err
+				}
 			}
 		}
-		if err := tx.Save(&v).Error; err != nil {
+		if action == "backfill" {
+			// 既有档案只补历史键；不改人工资料、授权、禁用状态和目标活动版本。
+			ids = []string{from}
+			if err := tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "id"}},
+				DoUpdates: clause.AssignmentColumns([]string{"previous_ids"})}).Create(&v).Error; err != nil {
+				return err
+			}
+		} else if err := tx.Save(&v).Error; err != nil {
 			return err
 		}
 		// 推进修订号，拒绝仍在使用合并前身份的复查结果。
@@ -157,6 +185,9 @@ func (s *Store) SaveVendor(ctx context.Context, actor int64, action string, v mo
 		changes["revision"] = gorm.Expr("revision + 1")
 		if err := tx.Model(&model.Campaign{}).Where("merchant_id IN ?", ids).Updates(changes).Error; err != nil {
 			return err
+		}
+		if actor == 0 {
+			return nil
 		}
 		return tx.Create(&model.Audit{Actor: actor, Action: action, Target: v.ID, Detail: from}).Error
 	})
