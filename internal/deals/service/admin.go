@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"os"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -20,7 +19,7 @@ import (
 
 /*
 AdminOverview
-@Description 合并来源配置、运行状态与活动证据，游标和内部访问路径不进入公开接口。
+@Description 合并来源配置、运行状态和商家统计，不加载活动明细和证据。
 @Create ShirakawaTyu 2026-12-12 15:44:19
 @Param ctx context.Context 请求上下文和取消信号
 @Return overview *response.AdminOverview 管理页面数据
@@ -44,29 +43,69 @@ func AdminOverview(ctx context.Context) (*response.AdminOverview, error) {
 		v.Cursor = ""
 		statuses[v.SourceID] = v
 	}
-	// 管理页展示单个来源的短指纹；任务发布权使用包含商家与专页映射的 taskVersion。
-	sources := make([]response.SourceStatus, 0, len(p.settings.Sources))
-	for _, s := range p.settings.Sources {
+	// 管理页展示单个来源的短指纹；任务发布权另用包含商家与专页映射的版本。
+	sources := make([]response.SourceStatus, 0, len(p.feeds))
+	for _, s := range p.feeds {
 		encoded, _ := json.Marshal(s)
 		sources = append(sources, response.SourceStatus{
 			ID: s.ID, Name: s.Name, Version: hashText(string(encoded))[:8], Pending: data.Pending[s.ID], State: statuses[s.ID],
 		})
 	}
-	// 与公开列表共用套餐和证据组装逻辑，管理页另列出从入口到最终证据的完整访问路径。
-	details, err := p.details(ctx, data.Campaigns)
-	paths := map[uint][][]string{}
-	for _, d := range details {
-		for _, e := range d.Sources {
-			if len(e.Path) > 0 {
-				paths[d.ID] = append(paths[d.ID], append(e.Path, e.URL))
-			}
-		}
-	}
 	return &response.AdminOverview{
 		ReasoningEffort: firstText(p.reasoningEffort, "default"),
-		Enabled:         p.enabled, Campaigns: data.Campaigns, Details: details, Merchants: data.Merchants,
-		Sources: sources, Audit: data.Audit, Paths: paths,
-	}, err
+		Enabled:         p.enabled, Merchants: data.Merchants, Sources: sources, Audit: data.Audit,
+	}, nil
+}
+
+/*
+AdminCampaigns
+@Description 分页读取活动摘要，不加载证据与价格历史。
+@Create OpenCode 2026-12-14
+@Param ctx context.Context 请求上下文
+@Param f request.AdminFilter 筛选条件
+@Return rows []model.Campaign 活动摘要
+@Return total int64 活动总数
+@Return err error 查询错误
+*/
+func AdminCampaigns(ctx context.Context, f request.AdminFilter) ([]model.Campaign, int64, error) {
+	if scheduled == nil {
+		return nil, 0, ErrStoreUnavailable
+	}
+	f.Keyword = strings.TrimSpace(f.Keyword)
+	return scheduled.store.AdminCampaigns(ctx, f)
+}
+
+/*
+AdminDetail
+@Description 按活动复用公开详情组装，再附上仅管理员可见的访问路径。
+@Create OpenCode 2026-12-14
+@Param ctx context.Context 请求上下文
+@Param id string 活动编号
+@Return detail *response.AdminDetail 活动不存在时为空
+@Return err error 查询错误
+*/
+func AdminDetail(ctx context.Context, id string) (*response.AdminDetail, error) {
+	p := scheduled
+	if p == nil {
+		return nil, ErrStoreUnavailable
+	}
+	p.configMu.RLock()
+	defer p.configMu.RUnlock()
+	c, err := p.store.Campaign(ctx, id)
+	if err != nil || c.ID == 0 {
+		return nil, err
+	}
+	rows, err := p.details(ctx, []model.Campaign{c})
+	if err != nil {
+		return nil, err
+	}
+	d := &response.AdminDetail{Deal: rows[0]}
+	for _, e := range d.Sources {
+		if len(e.Path) > 0 {
+			d.Paths = append(d.Paths, append(e.Path, e.URL))
+		}
+	}
+	return d, nil
 }
 
 /*
@@ -113,7 +152,10 @@ func Manage(ctx context.Context, actor int64, r request.Manage) error {
 	case "retry":
 		// 只允许对已完成、仍有失败输入且配置授权未变化的任务发起重试。
 		t, err := p.store.Task(ctx, r.Key)
-		if err != nil || t.Finished == nil || len(t.Payload) == 0 || !p.taskAllowed(ctx, p.store, t) {
+		if err != nil || t.Finished == nil || len(t.Payload) == 0 {
+			return errors.New("no retryable task")
+		}
+		if allowed, err := p.taskAllowed(ctx, p.store, t); err != nil || !allowed {
 			return errors.New("no retryable task")
 		}
 		var batch agentBatch
@@ -129,7 +171,7 @@ func Manage(ctx context.Context, actor int64, r request.Manage) error {
 				if err != nil {
 					return err
 				}
-				if c.ID == 0 || c.Terminal() || strconv.Itoa(int(c.Revision)) != item.Version {
+				if !item.currentCampaign(c, t.Merchant) {
 					continue
 				}
 			} else {
@@ -138,7 +180,7 @@ func Manage(ctx context.Context, actor int64, r request.Manage) error {
 				if err != nil {
 					return err
 				}
-				if c.Hash != item.Version || c.ProcessedHash == c.Hash {
+				if !item.currentCandidate(c, t.Source) {
 					continue
 				}
 			}
@@ -160,7 +202,7 @@ func Manage(ctx context.Context, actor int64, r request.Manage) error {
 		if s := p.sourceByID[r.Key]; r.Action == "source" && !r.Disabled && s.Merchant != "" {
 			m := p.merchantByID[s.Merchant]
 			v := model.Vendor{ID: m.ID, Name: m.Name, Host: m.Hosts[0]}
-			for _, src := range p.settings.Sources {
+			for _, src := range p.feeds {
 				if src.Merchant == m.ID {
 					v.Sources = append(v.Sources, src.ID)
 				}
@@ -181,7 +223,7 @@ func Manage(ctx context.Context, actor int64, r request.Manage) error {
 
 /*
 manageVendor
-@Description 在切换索引前校验商家身份、域名冲突与推广样例，合并时保留旧活动键。
+@Description 在切换索引前校验商家身份、域名冲突与推广配置，合并时保留旧活动键。
 @Create OpenCode 2026-12-13
 @Param ctx context.Context 操作上下文
 @Param actor int64 管理员 ID
@@ -199,8 +241,9 @@ func (p *Pipeline) manageVendor(ctx context.Context, actor int64, r request.Mana
 	}
 	// 辅助域名与主域名使用相同的唯一归属约束。
 	if r.Action == "register" {
-		r.Key = labelKey(r.Merchant)
-		if !validID(r.Key) || strings.HasPrefix(r.Key, "auto:") || slices.ContainsFunc(rows, func(v model.Vendor) bool { return v.ID == r.Key }) {
+		r.Host = strings.ToLower(strings.TrimSpace(r.Host))
+		r.Key = autoID(r.Host)
+		if !validHost(r.Host) || slices.ContainsFunc(rows, func(v model.Vendor) bool { return v.ID == r.Key || sameSite(vendorProfile(v).Hosts, r.Host) }) {
 			return errors.New("invalid merchant")
 		}
 		rows = append(rows, model.Vendor{ID: r.Key, Name: r.Merchant, Host: r.Host})
@@ -225,23 +268,8 @@ func (p *Pipeline) manageVendor(ctx context.Context, actor int64, r request.Mana
 		// 冲突的推广规则必须先由管理员取舍，不自动覆盖。
 		old := v
 		v, from = rows[j], old.ID
-		if old.Affiliate != nil {
-			if v.Affiliate != nil && *v.Affiliate != *old.Affiliate {
-				return errors.New("conflicting affiliate rules")
-			}
-			v.Affiliate = old.Affiliate
-		}
-		v.PreviousIDs = slices.Concat(v.PreviousIDs, old.PreviousIDs, []string{from})
-		v.Hosts = slices.Concat(v.Hosts, vendorProfile(old).Hosts)
-		v.Aliases = slices.Concat(v.Aliases, old.Aliases, []string{old.Name})
-		v.Discovered = slices.Concat(v.Discovered, old.Discovered)
-		v.ProductParams = slices.Concat(v.ProductParams, old.ProductParams)
-		v.PublicParams = slices.Concat(v.PublicParams, old.PublicParams)
-		if v.ForumAccounts == nil {
-			v.ForumAccounts = map[string][]string{}
-		}
-		for forum, names := range old.ForumAccounts {
-			v.ForumAccounts[forum] = append(v.ForumAccounts[forum], names...)
+		if err := mergeVendor(&v, old); err != nil {
+			return err
 		}
 		rows = slices.Delete(rows, i, i+1)
 		i = slices.IndexFunc(rows, func(row model.Vendor) bool { return row.ID == v.ID })
@@ -250,10 +278,10 @@ func (p *Pipeline) manageVendor(ctx context.Context, actor int64, r request.Mana
 	v.Manual, v.Managed = true, true
 	v.Discovered = slices.DeleteFunc(v.Discovered, func(h string) bool { return h == v.Host || slices.Contains(v.Hosts, h) })
 	rows[i] = v
-	if err := (Settings{Merchants: []Merchant{vendorProfile(v)}}).validate(); err != nil {
+	if err := vendorProfile(v).validate(); err != nil {
 		return err
 	}
-	_, runtime, update, err := sourceRegistry(p.sources, rows)
+	runtime, update, err := sourceRegistry(p.sources, rows)
 	if err != nil {
 		return err
 	}
@@ -265,7 +293,39 @@ func (p *Pipeline) manageVendor(ctx context.Context, actor int64, r request.Mana
 	if err := p.store.SaveVendor(ctx, actor, r.Action, v, from); err != nil {
 		return err
 	}
-	p.indexSettings(runtime)
+	p.registry = runtime
+	return nil
+}
+
+/*
+mergeVendor
+@Description 合并手动选择或域名迁移的商家资料，保留历史身份和禁用状态。
+@Create OpenCode 2026-12-15
+@Param v *model.Vendor 目标商家
+@Param old model.Vendor 原商家
+@Return err error 推广规则冲突
+*/
+func mergeVendor(v *model.Vendor, old model.Vendor) error {
+	if old.Affiliate != nil {
+		if v.Affiliate != nil && *v.Affiliate != *old.Affiliate {
+			return errors.New("conflicting affiliate rules")
+		}
+		v.Affiliate = old.Affiliate
+	}
+	v.Manual, v.Managed, v.Disabled = v.Manual || old.Manual, v.Managed || old.Managed, v.Disabled || old.Disabled
+	v.Sources = slices.Concat(v.Sources, old.Sources)
+	v.PreviousIDs = slices.Concat(v.PreviousIDs, old.PreviousIDs, []string{old.ID})
+	v.Hosts = slices.Concat(v.Hosts, vendorProfile(old).Hosts)
+	v.Aliases = slices.Concat(v.Aliases, old.Aliases, []string{old.Name})
+	v.Discovered = slices.Concat(v.Discovered, old.Discovered)
+	v.ProductParams = slices.Concat(v.ProductParams, old.ProductParams)
+	v.PublicParams = slices.Concat(v.PublicParams, old.PublicParams)
+	if v.ForumAccounts == nil {
+		v.ForumAccounts = map[string][]string{}
+	}
+	for forum, names := range old.ForumAccounts {
+		v.ForumAccounts[forum] = append(v.ForumAccounts[forum], names...)
+	}
 	return nil
 }
 

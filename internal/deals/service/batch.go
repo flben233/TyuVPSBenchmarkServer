@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
 	"slices"
 	"strconv"
@@ -20,44 +21,30 @@ type agentItem struct {
 	ID        string          `json:"id"`                   // 候选键或活动编号
 	Version   string          `json:"version"`              // 哈希或修订号
 	Title     string          `json:"title"`                // 标题
-	Document  *model.Document `json:"document,omitempty"`   // 已脱敏原文
+	Document  *model.Document `json:"document,omitempty"`   // 采集的来源原文
 	URLs      []string        `json:"urls,omitempty"`       // 可访问入口
 	Options   []reviewOption  `json:"options,omitempty"`    // 复查报价
 	FirstSeen *time.Time      `json:"first_seen,omitempty"` // 活动首次发现时间
 }
 
-// agentBatch 仅发送模型所需的来源配置，不传递发件人、AFF 规则或 MCP 凭据。
+// agentBatch 发送任务上下文及本次上新适用的推广规则，不传递收件和 MCP 凭据。
 type agentBatch struct {
-	ReasoningEffort string      `json:"reasoning_effort,omitempty"` // 当前批次的推理强度覆盖
-	ID              string      `json:"task_id"`                    // 幂等键
-	Kind            string      `json:"type"`                       // 任务类型
-	Source          string      `json:"source"`                     // 来源 ID
-	Merchant        string      `json:"merchant"`                   // 商家名称
-	Workflow        string      `json:"workflow"`                   // 来源 Skill
-	Selector        string      `json:"selector,omitempty"`         // 官网页面结构提示，不是原生 Fetch 参数
-	Hosts           []string    `json:"hosts"`                      // 已授权站点
-	Browser         bool        `json:"browser"`                    // 允许浏览器
-	Cart            bool        `json:"cart,omitempty"`             // 仅在授权商家的活动复查中开启
-	Email           bool        `json:"email"`                      // 禁止外发邮件链接
-	MaxFetch        int         `json:"max_fetch"`                  // 页面预算
-	AsOf            time.Time   `json:"as_of"`                      // 核验时间
-	Items           []agentItem `json:"items"`                      // 输入批次
+	Affiliates      map[string]model.AffiliateRule `json:"affiliates,omitempty"`       // 按商家注册域选择
+	ReasoningEffort string                         `json:"reasoning_effort,omitempty"` // 当前批次的推理强度覆盖
+	ID              string                         `json:"task_id"`                    // 幂等键
+	Kind            string                         `json:"type"`                       // 任务类型
+	Source          string                         `json:"source"`                     // 来源 ID
+	Merchant        string                         `json:"merchant"`                   // 商家名称
+	Workflow        string                         `json:"workflow"`                   // 来源 Skill
+	Selector        string                         `json:"selector,omitempty"`         // 官网页面结构提示，不是原生 Fetch 参数
+	Hosts           []string                       `json:"hosts"`                      // 已授权站点
+	Email           bool                           `json:"email"`                      // 禁止外发邮件链接
+	MaxFetch        int                            `json:"max_fetch"`                  // 页面预算
+	AsOf            time.Time                      `json:"as_of"`                      // 核验时间
+	Items           []agentItem                    `json:"items"`                      // 输入批次
 }
 
 var errBudget = errors.New("daily deals token budget exhausted")
-
-/*
-taskVersion
-@Description 来源或商家授权变化时拒绝旧任务结果。
-@Create OpenCode 2026-12-12
-@Param s Source 本次来源
-@Return version string 配置摘要
-*/
-func (p *Pipeline) taskVersion(s Source) string {
-	// 社区帖可能引用任意已登记商家，专页名称也会改变活动归属，因此指纹不只包含当前来源。
-	data, _ := json.Marshal([]any{s, p.settings.Merchants, p.campaignNames})
-	return hashText(string(data))[:16]
-}
 
 /*
 enqueue
@@ -90,8 +77,15 @@ func (p *Pipeline) enqueue(ctx context.Context, batch agentBatch, merchant, pare
 		batch.Selector = firstText(s.ItemSelector, s.ContentSelector)
 	}
 	batch.Email = s.Kind == "email"
-	batch.Browser = s.Browser
-	batch.Cart = batch.Kind == "review" && s.Cart && s.Browser && merchant != "" && merchant == s.Merchant
+	// 社区批次可能涉及多家，仅下发有推广配置的商家；复查始终使用原商品地址。
+	if batch.Kind != "review" {
+		batch.Affiliates = map[string]model.AffiliateRule{}
+		for root, m := range p.byRoot {
+			if m.Affiliate != nil && (merchant == "" || merchant == m.ID) {
+				batch.Affiliates[root] = *m.Affiliate
+			}
+		}
+	}
 	batch.MaxFetch = s.MaxFetch
 	if batch.MaxFetch == 0 {
 		batch.MaxFetch = 4
@@ -99,7 +93,7 @@ func (p *Pipeline) enqueue(ctx context.Context, batch agentBatch, merchant, pare
 	// 来源配置是单条预算，交给 Agent 的是同批条目共享的总额。
 	batch.MaxFetch *= len(batch.Items)
 	// TaskItem 只存可展示的进度和版本，完整文档仅随 Payload 投递。
-	t := model.AgentTask{ID: batch.ID, Source: s.ID, Merchant: merchant, Version: p.taskVersion(s), Kind: batch.Kind, State: "pending", Parent: parent}
+	t := model.AgentTask{ID: batch.ID, Source: s.ID, Merchant: merchant, Version: p.versions[s.ID], Kind: batch.Kind, State: "pending", Parent: parent}
 	for _, i := range batch.Items {
 		t.Items = append(t.Items, model.TaskItem{ID: i.ID, Version: i.Version, Status: "pending"})
 	}
@@ -127,20 +121,11 @@ groupTasks
 @Return err error 入队错误
 */
 func (p *Pipeline) groupTasks(ctx context.Context, s Source, merchant string, batch agentBatch) error {
-	// Hosts 只限制复查结论和购物车权限。社区发现依靠原文的精确链接，不下发全库域名。
 	batch.Source = s.ID
-	m := p.merchantByID[merchant]
-	batch.Merchant = m.Name
-	batch.Hosts = append([]string{}, m.Hosts...)
-	if merchant != "" && len(batch.Hosts) == 0 {
-		v, err := p.store.Vendor(ctx, merchant)
-		if err != nil {
-			return err
-		}
-		if v.ID != "" && !v.Disabled {
-			batch.Hosts = append(batch.Hosts, v.Host)
-			batch.Merchant = v.Name
-		}
+	// 复查已经解析过自动登记的商家。社区发现依靠原文链接，不下发全库域名。
+	if batch.Hosts == nil {
+		m := p.merchantByID[merchant]
+		batch.Merchant, batch.Hosts = m.Name, append([]string{}, m.Hosts...)
 	}
 	// 每批只能共享一份来源工作流。邮件可能带有多张内联海报，条数上限更低。
 	items := batch.Items
@@ -206,10 +191,10 @@ func (p *Pipeline) batchCandidates(ctx context.Context, rows []model.Candidate, 
 			if !c.PublishedAt.IsZero() {
 				d.PublishedAt = &c.PublishedAt
 			}
-			// 图片下载失败时，短文或邮件可能失去唯一报价证据，保留候选等下一轮重试。
+			// 有正文的邮件无需等待外链图片加载。
 			if len(d.Images) > 0 {
 				p.images(ctx, s, &d)
-				if len(d.Images) == 0 && (len(d.Text) < 20 || s.Kind == "email") {
+				if len(d.Images) == 0 && d.Text == "" {
 					if err := p.store.ScheduleRetry(ctx, c, now.Add(15*time.Minute)); err != nil {
 						return err
 					}
@@ -220,7 +205,7 @@ func (p *Pipeline) batchCandidates(ctx context.Context, rows []model.Candidate, 
 		}
 		groups[s.ID] = append(groups[s.ID], i)
 	}
-	// 按来源分批，避免不同 Skill、浏览器权限和邮件隐私规则混用。
+	// 按来源分批，避免不同 Skill 和邮件输入混用。
 	for id, items := range groups {
 		s := p.sourceByID[id]
 		kind := "extract"
@@ -244,101 +229,132 @@ batchReviews
 @Return err error 查询或入队错误
 */
 func (p *Pipeline) batchReviews(ctx context.Context, rows []model.Campaign, now time.Time) error {
-	groups := map[[2]string][]agentItem{}
+	if len(rows) == 0 {
+		return nil
+	}
+	inputs, disabled, err := p.store.ReviewInputs(ctx, rows)
+	if err != nil {
+		return err
+	}
+	// 只复用仍启用的官网工作流，优先选择清单中的首个入口。
+	enabled := maps.Clone(p.sourceByID)
+	for _, id := range disabled {
+		delete(enabled, id)
+	}
+	pages := map[string]Source{}
+	for _, s := range p.feeds {
+		if s.Kind == "page" && pages[s.Merchant].ID == "" && enabled[s.ID].ID != "" {
+			pages[s.Merchant] = s
+		}
+	}
+	groups := map[[2]string]agentBatch{}
 	for _, c := range rows {
-		opts, err := p.store.Options(ctx, []uint{c.ID})
-		if err != nil {
-			return err
+		// 未经确认的商家只允许在自身登记域核验，不进入官方索引。
+		input := inputs[c.ID]
+		m := p.merchantByID[c.MerchantID]
+		if v := input.Vendor; m.ID == "" && v.Host != "" {
+			m = Merchant{ID: v.ID, Name: v.Name, Hosts: []string{v.Host}}
 		}
 		// 复查以活动为占用单位，套餐 ID 只用于精确关联价格、库存和验券结论。
-		var ids []uint
 		i := agentItem{ID: strconv.Itoa(int(c.ID)), Version: strconv.Itoa(int(c.Revision)), Title: c.Title, FirstSeen: &c.FirstSeen}
-		// 只把可公开核验的地址加入普通入口，购物车直链随套餐传递，单独授权。
-		add := func(raw string) {
-			if u, ok := publicURL(raw); ok && verificationPage(u) && len(i.URLs) < 16 && !slices.Contains(i.URLs, raw) {
-				i.URLs = append(i.URLs, raw)
-			}
-		}
-		for _, o := range opts {
-			ids = append(ids, o.ID)
-			// 复查始终使用原商家的商品地址，不跟随任何站内推广参数。
-			terms := o.Terms
-			terms.PurchaseURL = p.merchantByID[c.MerchantID].directProduct(terms.PurchaseURL)
-			i.Options = append(i.Options, reviewOption{o.ID, terms, o.Availability})
-		}
-		ev, err := p.store.ListEvidence(ctx, ids)
-		if err != nil {
-			return err
-		}
-		// 从历史证据反查仍启用的工作流。没有证据和证据全部停用是两种不同情况。
-		var src Source
-		enabled := len(ev) == 0
-		for _, e := range ev {
-			// 人工录入没有采集源，使用内部来源承载复查，仍须提供可核验入口。
-			if e.SourceID == "" && e.Kind == "manual" {
-				enabled = true
-				src = p.sourceByID[manualReview]
-				add(e.URL)
-				continue
-			}
-			s, ok := p.sourceByID[e.SourceID]
-			if !ok {
-				continue
-			}
-			state, err := p.store.GetSourceProgress(ctx, s.ID)
-			if err != nil {
-				return err
-			}
-			if state.Disabled {
-				continue
-			}
-			enabled = true
-			// 优先复用官网证据及原有下钻路径，避免仅凭社区转述确认有效。
-			if src.ID == "" || e.Kind == "website" {
-				src = s
-			}
-			if e.Kind == "website" || e.Kind == "community" && len(e.Path) > 0 {
-				add(e.URL)
-				for _, url := range e.Path {
-					add(url)
-				}
-			}
-		}
-		// 不能用同商家其他页面绕过所有原始来源的停用或移除。
-		if enabled && !src.Browser {
-			for _, s := range p.settings.Sources {
-				if s.Merchant == c.MerchantID && s.Kind == "page" {
-					state, err := p.store.GetSourceProgress(ctx, s.ID)
-					if err != nil {
-						return err
-					}
-					if !state.Disabled {
-						src = s
-						add(s.URL)
-						break
-					}
-				}
-			}
-		}
-		// 找不到合法来源时只推迟调度，不刷新活动的最后确认时间。
-		if src.ID == "" || (src.ID == manualReview && len(i.URLs) == 0) {
-			if err := p.store.DelayReview(ctx, c, now.Add(p.store.Recheck)); err != nil {
+		src := i.reviewSource(enabled, pages[c.MerchantID], input.Evidence)
+		if src.ID == "" || !i.reviewOptions(input.Options, m) {
+			// 没有入口时不占用队列，也不刷新确认时间。
+			if err := p.store.DelayReview(ctx, c, now, "no_entry"); err != nil {
 				return err
 			}
 			continue
 		}
-		// 优先保留活动页和原始证据路径，避免套餐链接耗尽入口上限。
-		for _, o := range i.Options {
-			add(o.PurchaseURL)
-		}
-		// 一个论坛可包含多个商家，复查还要按商家隔离授权域名和套餐上下文。
+		// 同一论坛可包含多个商家，复查还要按商家隔离授权域名。
 		key := [2]string{src.ID, c.MerchantID}
-		groups[key] = append(groups[key], i)
+		batch := groups[key]
+		if len(batch.Items) == 0 {
+			batch = agentBatch{AsOf: now, Kind: "review", Hosts: append([]string{}, m.Hosts...), Merchant: firstText(m.Name, c.Merchant)}
+		}
+		batch.Items = append(batch.Items, i)
+		groups[key] = batch
 	}
-	for key, items := range groups {
-		if err := p.groupTasks(ctx, p.sourceByID[key[0]], key[1], agentBatch{AsOf: now, Kind: "review", Items: items}); err != nil {
+	for key, batch := range groups {
+		if err := p.groupTasks(ctx, enabled[key[0]], key[1], batch); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+/*
+addReviewURL
+@Description 按证据优先级收集网页和商品入口。
+@Create OpenCode 2026-12-14
+@Param raw string 历史入口或商品地址
+*/
+func (i *agentItem) addReviewURL(raw string) {
+	if len(i.URLs) >= 16 || slices.Contains(i.URLs, raw) {
+		return
+	}
+	if _, ok := publicURL(raw); ok {
+		i.URLs = append(i.URLs, raw)
+	}
+}
+
+/*
+reviewSource
+@Description 从启用的证据重建访问路径并选择复查工作流，禁止通过官网绕过停用的来源。
+@Create OpenCode 2026-12-14
+@Param enabled map[string]Source 当前启用的工作流
+@Param page Source 同商家官网备用入口
+@Param evidence []model.SourceEvidence 按时间倒序的历史证据
+@Return src Source 选中的工作流，零值表示不可复查
+*/
+func (i *agentItem) reviewSource(enabled map[string]Source, page Source, evidence []model.SourceEvidence) Source {
+	var src Source
+	for _, e := range evidence {
+		// 人工录入没有采集源，使用内部来源承载复查，仍须提供可核验入口。
+		if e.SourceID == "" && e.Kind == "manual" {
+			src = enabled[manualReview]
+			i.addReviewURL(e.URL)
+			continue
+		}
+		s, ok := enabled[e.SourceID]
+		if !ok {
+			continue
+		}
+		// 优先复用官网证据及原有下钻路径，避免仅凭社区转述确认有效。
+		if src.ID == "" || e.Kind == "website" {
+			src = s
+		}
+		i.addReviewURL(e.URL)
+		for _, url := range e.Path {
+			i.addReviewURL(url)
+		}
+	}
+	if len(evidence) > 0 && src.ID == "" {
+		return Source{}
+	}
+	if page.ID != "" && (src.Kind != "page" || len(i.URLs) == 0) {
+		i.addReviewURL(page.URL)
+		return page
+	}
+	return src
+}
+
+/*
+reviewOptions
+@Description 收集套餐和商品入口，只有商家域名时从官网首页开始。
+@Create OpenCode 2026-12-14
+@Param options []model.Offer 本活动的套餐
+@Param m Merchant 复查商家
+@Return ready bool 是否有可用入口
+*/
+func (i *agentItem) reviewOptions(options []model.Offer, m Merchant) bool {
+	for _, o := range options {
+		terms := o.Terms
+		terms.PurchaseURL = m.directProduct(terms.PurchaseURL)
+		i.addReviewURL(terms.PurchaseURL)
+		i.Options = append(i.Options, reviewOption{o.ID, terms, o.Availability})
+	}
+	if len(i.URLs) == 0 && len(m.Hosts) > 0 {
+		i.addReviewURL("https://" + m.Hosts[0] + "/")
+	}
+	return len(i.URLs) > 0
 }

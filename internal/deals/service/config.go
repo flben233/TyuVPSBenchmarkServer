@@ -18,9 +18,8 @@ import (
 
 // Settings 是 sources.json 的完整导入/导出格式，不包含邮箱凭据和模型密钥。
 type Settings struct {
-	legacyIDs map[string][]string // 未确认商家只保留历史键映射，不进入官方域名索引
-	Sources   []Source            `json:"sources"`             // 关联来源列表
-	Merchants []Merchant          `json:"merchants,omitempty"` // 兼容历史清单；导出时不包含商家
+	Sources   []Source   `json:"sources"`             // 关联来源列表
+	Merchants []Merchant `json:"merchants,omitempty"` // 兼容历史清单；导出时不包含商家
 }
 
 // Source 一条发现入口及其提取和访问约束。
@@ -32,16 +31,16 @@ type Source struct {
 	Merchant        string            `json:"merchant,omitempty"`      // 兼容旧清单；新清单加载后按域名解析
 	OfficialHost    string            `json:"official_host,omitempty"` // 经管理员确认的渠道官网；独立于采集域名
 	Forum           string            `json:"forum"`                   // 跨订阅共用的论坛标识
-	Categories      []string          `json:"categories"`              // 订阅分类
+	Categories      []string          `json:"categories,omitempty"`    // 仅兼容旧订阅，不参与筛选
 	Hosts           []string          `json:"hosts"`                   // 允许访问的域名
 	Interval        string            `json:"interval"`                // 独立轮询时长
-	ContentSelector string            `json:"content_selector"`        // 商品区域、首帖正文或单条 Telegram 内容
+	ContentSelector string            `json:"content_selector"`        // 商品区域或单条 Telegram 内容
 	ItemSelector    string            `json:"item_selector"`           // 区域内的套餐卡、列表链接或 Telegram 消息容器
-	IndexURL        string            `json:"index_url"`               // 补充订阅缺失公告的索引页
+	IndexURL        string            `json:"index_url,omitempty"`     // 仅兼容旧订阅，不抓取索引
 	Workflow        string            `json:"workflow"`                // 运营者维护的来源 Skill 正文
 	CampaignName    string            `json:"campaign_name,omitempty"` // 单活动官网页的固定名称，跨来源引用该页时共用
-	Browser         bool              `json:"browser"`                 // 是否允许浏览器渲染
-	Cart            bool              `json:"cart,omitempty"`          // 复查时允许在部署授权的商家站点匿名试券
+	Browser         bool              `json:"browser,omitempty"`       // 旧清单渲染偏好，不控制浏览器权限
+	Cart            bool              `json:"cart,omitempty"`          // 兼容历史清单，不控制验券
 	Images          []string          `json:"image_hosts"`             // 允许加载图片的附加域名
 	Senders         []string          `json:"senders"`                 // 邮件来源的精确发件地址
 	Views           map[string]string `json:"views"`                   // 仅兼容已保存的来源清单，不向 MCP 提供点击选择器
@@ -55,13 +54,13 @@ type Merchant struct {
 	Hosts         []string            `json:"hosts"`                    // 允许访问的域名
 	Aliases       []string            `json:"aliases"`                  // 商家别名
 	ForumAccounts map[string][]string `json:"forum_accounts"`           // 按论坛归组的已确认商家账号
-	Affiliate     *AffiliateRule      `json:"affiliate"`                // 经样例验证的推广规则
+	Affiliate     *AffiliateRule      `json:"affiliate"`                // 模型使用的推广规则
 	ProductParams []string            `json:"product_params,omitempty"` // 商家公开商品标识参数，按优先级排列
 	PublicParams  []string            `json:"public_params,omitempty"`  // 邮件允许保留的其他公开结算参数
 	PreviousIDs   []string            `json:"-"`                        // 合并前的商家键，供匹配历史活动
 }
 
-// AffiliateRule 仅对能复现已确认样例的商品链接应用的替换规则。
+// AffiliateRule 商家推广入口和自然语言替换规则。
 type AffiliateRule = model.AffiliateRule
 
 /*
@@ -120,51 +119,33 @@ func (settings Settings) validate() error {
 	merchants := make(map[string]Merchant, len(settings.Merchants))
 	owners := make(map[string]string)
 	for _, merchant := range settings.Merchants {
-		if !validID(merchant.ID) || strings.TrimSpace(merchant.Name) == "" || len(merchant.Hosts) == 0 {
-			return fmt.Errorf("merchant requires id, name and hosts")
+		if err := merchant.validate(); err != nil {
+			return err
 		}
 		if _, exists := merchants[merchant.ID]; exists {
 			return fmt.Errorf("duplicate merchant %q", merchant.ID)
 		}
 		merchants[merchant.ID] = merchant
-		// 只接受公开商品及结算参数名，不能借助导入放行个性化追踪参数。
-		for _, key := range slices.Concat(merchant.ProductParams, merchant.PublicParams) {
-			if !mailParam.MatchString(key) || privateParam.MatchString(key) {
-				return fmt.Errorf("invalid public product parameter for %s", merchant.ID)
-			}
-		}
 		for _, host := range merchant.Hosts {
-			if !validHost(host) || (owners[host] != "" && owners[host] != merchant.ID) {
+			if owners[host] != "" && owners[host] != merchant.ID {
 				return fmt.Errorf("invalid or shared merchant host %q", host)
 			}
 			owners[host] = merchant.ID
-		}
-		if merchant.Affiliate != nil {
-			// 用公开列表的同一套改写逻辑回放确认样例，不能仅凭参数名推断推广规则正确。
-			rule := merchant.Affiliate
-			got, replaced := merchant.PurchaseLink(rule.ExampleProduct)
-			want, valid := publicURL(rule.ExampleResult)
-			if !replaced || !valid || canonicalURL(got) != canonicalURL(want.String()) {
-				return fmt.Errorf("affiliate rule for %q must reproduce its confirmed example", merchant.ID)
-			}
 		}
 	}
 	// 旧版 merchant 外键只允许引用同一份旧清单；新版按管理员指定的来源识别。
 	ids := make(map[string]bool, len(settings.Sources))
 	campaigns := map[string]string{}
 	for _, source := range settings.Sources {
-		parsed, valid := publicURL(source.URL)
-		if !validID(source.ID) || strings.TrimSpace(source.Name) == "" || ids[source.ID] || (!valid && source.Kind != "email") || source.MaxFetch < 0 || source.MaxFetch > 4 {
+		if !validID(source.ID) || strings.TrimSpace(source.Name) == "" || ids[source.ID] {
 			return fmt.Errorf("invalid or duplicate source %q", source.ID)
 		}
 		ids[source.ID] = true
-		// 只允许明确绑定商家的浏览器来源授权匿名试券，不能由公共论坛或 Skill 自行开启。
-		if source.Kind == "page" && source.Forum != "" || source.OfficialHost != "" && (!validHost(source.OfficialHost) || source.Merchant != "" || source.Forum != "" || source.Kind == "forum" || source.OfficialHost == "t.me") {
-			return fmt.Errorf("invalid official_host for %s", source.ID)
+		if err := source.validateAuthority(); err != nil {
+			return err
 		}
-		if source.Cart && (!source.Browser || source.Kind == "email" || source.Kind == "forum" || source.Forum != "" ||
-			source.Kind != "page" && source.Merchant == "" && source.OfficialHost == "") {
-			return fmt.Errorf("cart requires a merchant browser source: %s", source.ID)
+		if err := source.validateWorkflow(); err != nil {
+			return err
 		}
 		if name := source.CampaignName; name != "" {
 			// 固定活动名会影响所有引用这张专页的证据，同一地址不能有两个归并目标。
@@ -174,82 +155,162 @@ func (settings Settings) validate() error {
 			}
 			campaigns[key] = name
 		}
-		if source.IndexURL != "" {
-			// 索引是 RSS 的补漏入口，沿用来源授权，不能通过额外 URL 扩大访问范围。
-			index, ok := publicURL(source.IndexURL)
-			if !ok || source.Kind != "rss" || source.ItemSelector == "" || !slices.Contains(source.allowedHosts(), index.Hostname()) {
-				return fmt.Errorf("invalid announcement index for %s", source.ID)
-			}
-		}
-		if source.Interval != "" {
-			interval, err := time.ParseDuration(source.Interval)
-			if err != nil || interval < time.Minute {
-				return fmt.Errorf("source %q interval must be at least one minute", source.ID)
-			}
-		}
-		for _, host := range slices.Concat(source.Images, source.Hosts) {
-			if !validHost(host) {
-				return fmt.Errorf("invalid host %q for source %q", host, source.ID)
-			}
-		}
-		// 工作流最终作为 Skill 发送。旧 views 字段仍可往返导入，但不会自动触发浏览器操作。
-		if len(source.Workflow) > 16000 || len(source.Views) > 15 {
-			return fmt.Errorf("workflow too large for %s", source.ID)
-		}
-		for name, selector := range source.Views {
-			if name == "" || name == "cart" || name == "default" || len(name) > 160 || !source.Browser || len(selector) > 300 || strings.TrimSpace(selector) == "" {
-				return fmt.Errorf("invalid browser view for %s", source.ID)
-			}
-		}
-		if source.Kind == "rss" && source.IndexURL == "" && source.ItemSelector != "" {
-			return fmt.Errorf("%s: RSS 按条目解析，item_selector 仅用于 index_url", source.ID)
-		}
+		merchant := merchants[source.Merchant]
 		if source.Kind == "email" {
-			// 邮件走独立的发件人白名单和收件服务器认证，不走网页 URL 校验。
-			if source.URL != "" || source.ItemSelector != "" || source.ContentSelector != "" {
-				return fmt.Errorf("%s: 邮件来源不使用 URL 或 CSS 选择器", source.ID)
+			if err := source.validateMail(merchant); err != nil {
+				return err
 			}
-			if _, ok := merchants[source.Merchant]; source.Merchant != "" && !ok || len(source.Senders) == 0 {
-				return fmt.Errorf("email source %s needs valid senders", source.ID)
-			}
-			for _, sender := range source.Senders {
-				name, domain, ok := strings.Cut(sender, "@")
-				if !ok || name == "" || sender != strings.ToLower(sender) || strings.ContainsAny(name, "* \t\r\n") || !validHost(domain) {
-					return fmt.Errorf("email source %s requires exact lowercase sender addresses", source.ID)
-				}
-				if source.OfficialHost == "" && source.Merchant == "" && !strings.HasSuffix(source.Senders[0], "@"+domain) {
-					return fmt.Errorf("email source %s needs official_host for multiple sender domains", source.ID)
-				}
-			}
-			continue
+		} else if err := source.validateWeb(merchant); err != nil {
+			return err
 		}
-		// Telegram 入口归 t.me，其余绑定商家的网页入口及跳转目标必须属于该商家。
-		switch source.Kind {
-		case "rss", "page", "forum", "telegram":
-		default:
-			return fmt.Errorf("invalid kind for source %q", source.ID)
+	}
+	return nil
+}
+
+/*
+validate
+@Description 后台和旧清单共用商家资料校验，校验推广入口和文字说明。
+@Create OpenCode 2026-12-14
+@Return err error 无效的身份、公开参数或推广规则
+*/
+func (m Merchant) validate() error {
+	if !validID(m.ID) || strings.TrimSpace(m.Name) == "" || len(m.Hosts) == 0 {
+		return fmt.Errorf("merchant requires id, name and hosts")
+	}
+	for _, host := range m.Hosts {
+		if !validHost(host) {
+			return fmt.Errorf("invalid or shared merchant host %q", host)
 		}
-		if source.Kind == "telegram" && (parsed.Hostname() != "t.me" ||
-			!strings.HasPrefix(parsed.Path, "/s/")) {
-			return fmt.Errorf("source %q needs a public Telegram channel", source.ID)
+	}
+	// 不能借助导入放行个性化追踪参数。
+	for _, key := range slices.Concat(m.ProductParams, m.PublicParams) {
+		if !productParamName.MatchString(key) || privateParam.MatchString(key) {
+			return fmt.Errorf("invalid public product parameter for %s", m.ID)
 		}
-		if source.Merchant != "" {
-			merchant, found := merchants[source.Merchant]
-			if !found || (source.Kind != "telegram" && !slices.Contains(merchant.Hosts, parsed.Hostname())) {
-				return fmt.Errorf("source %q does not belong to its merchant", source.ID)
+	}
+	if rule := m.Affiliate; rule != nil {
+		if _, ok := publicURL(rule.URL); !ok || len([]rune(rule.Rule)) > 4000 || strings.TrimSpace(rule.Rule) == "" {
+			return fmt.Errorf("商家 %s 需要有效的 AFF 链接及替换说明", m.ID)
+		}
+	}
+	return nil
+}
+
+/*
+validateAuthority
+@Description 区分社区和官方渠道，拒绝相互冲突的归属。
+@Create OpenCode 2026-12-14
+@Return err error 授权冲突
+*/
+func (s Source) validateAuthority() error {
+	community := s.Kind == "forum" || s.Forum != ""
+	host := s.OfficialHost
+	if s.Kind == "page" && community || host != "" && (community || s.Merchant != "" || host == "t.me" || !validHost(host)) {
+		return fmt.Errorf("invalid official_host for %s", s.ID)
+	}
+	return nil
+}
+
+/*
+validateWorkflow
+@Description 核对采集预算、入口、轮询间隔及旧浏览器视图约束。
+@Create OpenCode 2026-12-14
+@Return err error 采集配置错误
+*/
+func (source Source) validateWorkflow() error {
+	if source.MaxFetch < 0 || source.MaxFetch > 4 {
+		return fmt.Errorf("invalid or duplicate source %q", source.ID)
+	}
+	if source.Interval != "" {
+		interval, err := time.ParseDuration(source.Interval)
+		if err != nil || interval < time.Minute {
+			return fmt.Errorf("source %q interval must be at least one minute", source.ID)
+		}
+	}
+	for _, host := range slices.Concat(source.Images, source.Hosts) {
+		if !validHost(host) {
+			return fmt.Errorf("invalid host %q for source %q", host, source.ID)
+		}
+	}
+	// 工作流最终作为 Skill 发送。旧 views 字段仍可往返导入，但不会自动触发浏览器操作。
+	if len(source.Workflow) > 16000 || len(source.Views) > 15 {
+		return fmt.Errorf("workflow too large for %s", source.ID)
+	}
+	for name, selector := range source.Views {
+		if name == "" || name == "cart" || name == "default" || len(name) > 160 || len(selector) > 300 || strings.TrimSpace(selector) == "" {
+			return fmt.Errorf("invalid browser view for %s", source.ID)
+		}
+	}
+	return nil
+}
+
+/*
+validateMail
+@Description 邮件只允许精确的发件人地址，跨域发信需明确指定商家。
+@Create OpenCode 2026-12-14
+@Param merchant Merchant 旧清单引用的商家，未绑定时为零值
+@Return err error 发件人或邮件来源配置错误
+*/
+func (source Source) validateMail(merchant Merchant) error {
+	// 邮件走独立的发件人白名单和收件服务器认证，不走网页 URL 校验。
+	if source.URL != "" || source.ItemSelector != "" || source.ContentSelector != "" {
+		return fmt.Errorf("%s: 邮件来源不使用 URL 或 CSS 选择器", source.ID)
+	}
+	if source.Merchant != "" && merchant.ID == "" || len(source.Senders) == 0 {
+		return fmt.Errorf("email source %s needs valid senders", source.ID)
+	}
+	for _, sender := range source.Senders {
+		name, domain, ok := strings.Cut(sender, "@")
+		if !ok || name == "" || sender != strings.ToLower(sender) || strings.ContainsAny(name, "* \t\r\n") || !validHost(domain) {
+			return fmt.Errorf("email source %s requires exact lowercase sender addresses", source.ID)
+		}
+		if source.OfficialHost == "" && source.Merchant == "" && !strings.HasSuffix(source.Senders[0], "@"+domain) {
+			return fmt.Errorf("email source %s needs official_host for multiple sender domains", source.ID)
+		}
+	}
+	return nil
+}
+
+/*
+validateWeb
+@Description 核对网页入口、商家归属和 CSS 选择器。
+@Create OpenCode 2026-12-14
+@Param merchant Merchant 旧清单引用的商家，未绑定时为零值
+@Return err error 网页来源配置错误
+*/
+func (source Source) validateWeb(merchant Merchant) error {
+	parsed, valid := publicURL(source.URL)
+	if !valid {
+		return fmt.Errorf("invalid or duplicate source %q", source.ID)
+	}
+	// Telegram 入口归 t.me，其余绑定商家的网页入口及跳转目标必须属于该商家。
+	switch source.Kind {
+	case "rss", "page", "forum", "telegram":
+	default:
+		return fmt.Errorf("invalid kind for source %q", source.ID)
+	}
+	if source.Kind == "telegram" && (parsed.Hostname() != "t.me" ||
+		!strings.HasPrefix(parsed.Path, "/s/")) {
+		return fmt.Errorf("source %q needs a public Telegram channel", source.ID)
+	}
+	if source.Merchant != "" {
+		if merchant.ID == "" || (source.Kind != "telegram" && !slices.Contains(merchant.Hosts, parsed.Hostname())) {
+			return fmt.Errorf("source %q does not belong to its merchant", source.ID)
+		}
+		for _, host := range source.Hosts {
+			if source.Kind != "telegram" && !slices.Contains(merchant.Hosts, host) {
+				return fmt.Errorf("source %q redirects outside its merchant", source.ID)
 			}
-			for _, host := range source.Hosts {
-				if source.Kind != "telegram" && !slices.Contains(merchant.Hosts, host) {
-					return fmt.Errorf("source %q redirects outside its merchant", source.ID)
-				}
-			}
 		}
-		// 在替换清单前拒绝无效 CSS，避免定时采集时才发现选择器不可用。
-		for _, selector := range []string{source.ContentSelector, source.ItemSelector} {
-			if selector != "" {
-				if _, err := cascadia.Compile(selector); err != nil {
-					return fmt.Errorf("invalid selector %q for source %q: %w", selector, source.ID, err)
-				}
+	}
+	// RSS 直接使用订阅内容，不再编译旧论坛正文选择器。
+	if source.Kind == "forum" || source.Kind == "rss" {
+		return nil
+	}
+	for _, selector := range []string{source.ContentSelector, source.ItemSelector} {
+		if selector != "" {
+			if _, err := cascadia.Compile(selector); err != nil {
+				return fmt.Errorf("invalid selector %q for source %q: %w", selector, source.ID, err)
 			}
 		}
 	}
@@ -300,6 +361,7 @@ func validID(id string) bool {
 	return id != "" && len(id) <= 160 && !strings.ContainsAny(id, " \t\r\n\x00")
 }
 
+var productParamName = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,24}$`)
 var publicHostname = regexp.MustCompile(`^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$`)
 
 /*
@@ -382,55 +444,4 @@ func canonicalURL(raw string) string {
 	parsed.RawQuery = parsed.Query().Encode()
 	parsed.Fragment = ""
 	return parsed.String()
-}
-
-/*
-PurchaseLink
-@Description 仅对匹配的商品应用人工确认的推广规则，保留结算参数，失败返回原地址。
-@Create ShirakawaTyu 2026-12-09 23:51:40
-@Param original string 原始购买链接
-@Return url string 实际展示的购买地址
-@Return applied bool 是否使用了推广规则
-*/
-func (merchant Merchant) PurchaseLink(original string) (string, bool) {
-	// 任何条件不满足都返回原始地址。推广参数不能覆盖商品、账期、地区或券码等结算信息。
-	rule := merchant.Affiliate
-	target, valid := publicURL(original)
-	if !valid || rule == nil || !slices.Contains(merchant.Hosts, target.Hostname()) ||
-		rule.Parameter == "" || rule.Value == "" || (rule.ProductParam == "" && rule.ProductPath == "") ||
-		rule.ProductPath == "/" || strings.EqualFold(rule.ProductParam, rule.Parameter) ||
-		merchant.protectedParam(rule.Parameter) {
-		return original, false
-	}
-	// 只改写命中商品特征的链接，不将普通官网首页或公告页变成推广入口。
-	values, err := url.ParseQuery(target.RawQuery)
-	if err != nil || (rule.ProductParam != "" && values.Get(rule.ProductParam) == "") ||
-		(rule.ProductPath != "" && target.Path != rule.ProductPath &&
-			!strings.HasPrefix(target.Path, strings.TrimRight(rule.ProductPath, "/")+"/")) {
-		return original, false
-	}
-	if rule.WrapperURL != "" {
-		// 跳转型规则把去掉旧推广参数的原商品地址作为目标，不能再同时替换商品路径。
-		wrapper, valid := publicURL(rule.WrapperURL)
-		if !valid || rule.TargetPath != "" || rule.TargetParameter == "" || rule.TargetParameter == rule.Parameter {
-			return original, false
-		}
-		values.Del(rule.Parameter)
-		target.RawQuery = values.Encode()
-		query := wrapper.Query()
-		query.Set(rule.Parameter, rule.Value)
-		query.Set(rule.TargetParameter, target.String())
-		wrapper.RawQuery = query.Encode()
-		return wrapper.String(), true
-	}
-	if rule.TargetPath != "" {
-		// 直链型规则只允许改站内路径，保留原主机与其余商品参数。
-		if !strings.HasPrefix(rule.TargetPath, "/") || strings.ContainsAny(rule.TargetPath, "?#\\") {
-			return original, false
-		}
-		target.Path, target.RawPath = rule.TargetPath, ""
-	}
-	values.Set(rule.Parameter, rule.Value)
-	target.RawQuery = values.Encode()
-	return target.String(), true
 }

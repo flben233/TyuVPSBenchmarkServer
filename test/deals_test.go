@@ -3,7 +3,6 @@ package test
 
 import (
 	"context"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -118,7 +117,7 @@ func TestDealsRackNerdDiscoverySelector(t *testing.T) {
 
 /*
 TestDealsForumSharedTopic
-@Description 验证同一首帖在不同工作流间切换时保留处理进度，正文变化后仍可重新提取。
+@Description 验证跨订阅重复和内容修改仍沿用首次入池的快照和进度。
 @Create OpenCode 2026-12-13
 @Param t *testing.T 测试上下文
 */
@@ -167,84 +166,50 @@ func TestDealsForumSharedTopic(t *testing.T) {
 		t.Fatal("an unchanged post was requeued")
 	}
 	price = "15"
-	if changed := collect(now.Add(18 * time.Minute)); changed.Hash == first.Hash || !changed.RetryAfter.IsZero() {
-		t.Fatal("a real price change must invalidate the old progress")
+	if changed := collect(now.Add(18 * time.Minute)); changed.Hash != first.Hash || !changed.RetryAfter.Equal(retry) || changed.ProcessedHash != first.Hash {
+		t.Fatal("an edited RSS post must not be collected again")
 	}
 }
 
 /*
-TestDealsLETUsesFirstPostTime
-@Description 验证回复时间不能使旧的 LET 首帖重新上架。
-@Create ShirakawaTyu 2026-12-09 23:51:40
+TestDealsRSSOnce
+@Description 只读订阅，不按正文关键词预筛或请求详情。同一 GUID 修改 URL，或 URL 相同但 GUID 变化均不重复入池。
+@Create OpenCode 2026-12-15
 @Param t *testing.T 测试上下文
 */
-func TestDealsLETUsesFirstPostTime(t *testing.T) {
-	now := time.Date(2026, 12, 9, 1, 30, 0, 0, time.UTC)
-	fresh := now.Add(-36 * time.Hour)
-	bumped := now.Add(-45 * 24 * time.Hour)
-	var lastReply atomic.Int64
-	lastReply.Store(now.Unix())
-	source := service.Source{
-		ID: "let", Name: "LowEndTalk", Kind: "rss", Forum: "let",
-		URL: "https://lowendtalk.com/categories/offers/feed.rss", ContentSelector: ".ItemDiscussion .Message",
-	}
-	sourceClient := &http.Client{Transport: dealsTransport(func(req *http.Request) (*http.Response, error) {
-		replyTime := time.Unix(lastReply.Load(), 0).UTC()
-		if ua := req.Header.Get("User-Agent"); !strings.HasPrefix(ua, "Mozilla/5.0 ") || !strings.Contains(ua, "Chrome/") {
-			t.Errorf("expected a desktop browser user agent, got %q", ua)
+func TestDealsRSSOnce(t *testing.T) {
+	db := openDealsTestDB(t)
+	source := service.Source{ID: "news", Name: "News", Kind: "rss", URL: "https://news.test/feed", Forum: "news", ContentSelector: ".legacy"}
+	feed := `<rss><channel><item><guid>a</guid><title>Bonjour</title><link>https://news.test/thread/123#reply</link></item></channel></rss>`
+	client := &http.Client{Transport: dealsTransport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path != "/feed" || !strings.HasPrefix(r.UserAgent(), "Mozilla/5.0 ") {
+			t.Errorf("unexpected request: %s", r.URL)
 		}
-		var body string
-		if req.URL.Path == "/categories/offers/feed.rss" {
-			body = fmt.Sprintf(`<rss><channel>
-<item><title>Bumped VPS special</title><link>https://lowendtalk.com/discussion/11/old</link><pubDate>%s</pubDate></item>
-<item><title>Recent VPS special</title><link>https://lowendtalk.com/discussion/22/recent</link><pubDate>%s</pubDate></item>
-</channel></rss>`, replyTime.Format(time.RFC1123Z), fresh.Format(time.RFC1123Z))
-		} else {
-			posted := fresh
-			if req.URL.Path == "/discussion/11/old" {
-				posted = bumped
-			}
-			body = fmt.Sprintf(`<div class="ItemDiscussion">
-<span class="DateCreated"><time datetime="%s">Original post</time></span>
-<div class="Message">VPS $12.99 / year until tomorrow</div></div>
-<div class="Comment"><time datetime="%s">Last reply</time></div>`, posted.Format(time.RFC3339), replyTime.Format(time.RFC3339))
-		}
-		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+		return &http.Response{Request: r, StatusCode: 200, Body: io.NopCloser(strings.NewReader(feed))}, nil
 	})}
-	var calls atomic.Int32
-	model := taskServer(t, func(input testBatch, item testItem) (any, []model.Document) {
-		calls.Add(1)
-		if doc := item.Document; doc.URL != "https://lowendtalk.com/discussion/22/recent" || doc.PublishedAt == nil || !doc.PublishedAt.Equal(fresh) || !input.AsOf.Equal(now) {
-			t.Error("expected the new thread with its first-post time and the batch time")
+	now := time.Now().UTC()
+	for n := range 4 {
+		p, err := service.Open(db, service.Settings{Sources: []service.Source{source}}, "", "", client)
+		if err != nil {
+			t.Fatal(err)
 		}
-		return []map[string]any{{"merchant": "Vendor", "plan": "VPS", "price": "12.99", "currency": "USD", "billing_months": 12, "availability": "expired", "expires_at": fresh.Format(time.RFC3339), "evidence_url": item.Document.URL, "quote": "VPS $12.99 / year until tomorrow"}}, nil
-	})
-	defer model.Close()
-	pipeline, err := service.Open(openDealsTestDB(t), service.Settings{Sources: []service.Source{source}}, model.URL, "test-internal", sourceClient)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	pipeline.Collect(ctx, now)
-	if err := pipeline.Publish(ctx, now); err != nil {
-		t.Fatal(err)
-	}
-	syncTasks(t, pipeline)
-	if calls.Load() != 1 {
-		t.Fatalf("only the new thread should reach the model, got %d calls", calls.Load())
-	}
-	if _, total, err := pipeline.List(ctx, request.ListDealsRequest{Page: 1, PageSize: 10}, now); err != nil || total != 0 {
-		t.Fatalf("an expired community offer must not publish: total=%d, err=%v", total, err)
-	}
-	tomorrow := now.Add(24 * time.Hour)
-	lastReply.Store(tomorrow.Unix())
-	pipeline.Collect(ctx, tomorrow)
-	if err := pipeline.Publish(ctx, tomorrow); err != nil {
-		t.Fatal(err)
-	}
-	syncTasks(t, pipeline)
-	if calls.Load() != 1 {
-		t.Fatalf("a newer reply must not reprocess the original post: calls=%d, err=%v", calls.Load(), err)
+		p.Collect(context.Background(), now.Add(time.Duration(n)*time.Hour))
+		var rows []model.Candidate
+		if err = db.Find(&rows).Error; err != nil || len(rows) != 1 || rows[0].Title != "Bonjour" {
+			t.Fatalf("RSS: %+v %v", rows, err)
+		}
+		if n == 0 {
+			feed = strings.ReplaceAll(strings.ReplaceAll(feed, "Bonjour", "Changed"), "thread/123", "thread/124")
+		} else if n == 1 {
+			// 模拟旧版按论坛主题键保存的记录，此时只能靠原帖 URL 补关联。
+			if err = db.Model(&rows[0]).Updates(map[string]any{"key": "legacy", "feed_url": nil, "processed_hash": rows[0].Hash}).Error; err != nil {
+				t.Fatal(err)
+			}
+			feed = strings.ReplaceAll(strings.ReplaceAll(feed, "thread/124#reply", "thread/123"), ">a<", ">b<")
+		} else if n == 2 {
+			source.Workflow = "New instructions"
+			feed = `<feed><entry><id>atom:3</id><title>Changed again</title><link href="https://news.test/thread/123"/></entry></feed>`
+		}
 	}
 }
 
@@ -261,8 +226,7 @@ func TestDealsPipeline(t *testing.T) {
 		Merchants: []service.Merchant{{
 			ID: "vendor", Name: "Vendor", Hosts: []string{"billing.vendor.test"},
 			Affiliate: &service.AffiliateRule{
-				Parameter: "aff", Value: "ours", ProductParam: "pid", ProductPath: "/cart.php",
-				ExampleProduct: testProduct, ExampleResult: testAFF,
+				URL: testAFF, Rule: "保留商品参数并替换 aff",
 			},
 		}},
 		Sources: []service.Source{
@@ -292,6 +256,9 @@ func TestDealsPipeline(t *testing.T) {
 		return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
 	})}
 	api := taskServer(t, func(b testBatch, item testItem) (any, []model.Document) {
+		if b.Affiliates["vendor.test"].URL != testAFF || b.Affiliates["vendor.test"].Rule == "" {
+			t.Error("missing affiliate instruction")
+		}
 		modelCalls.Add(1)
 		doc := item.Document
 		var pages []model.Document
@@ -312,7 +279,7 @@ func TestDealsPipeline(t *testing.T) {
 		}
 		offers := []map[string]any{{
 			"merchant": "Vendor", "plan": "Edge VPS", "price": price, "currency": "USD",
-			"billing_months": 12, "coupon": "", "purchase_url": testProduct,
+			"billing_months": 12, "coupon": "", "purchase_url": testProduct, "affiliate_url": testAFF,
 			"evidence_url": doc.URL, "quote": "Edge VPS $" + price + " / year",
 		}}
 		if strings.Contains(doc.Text, "Sold out") {
@@ -458,7 +425,7 @@ func TestDealsPublicList(t *testing.T) {
 
 /*
 TestDealsExampleSourcesAndAffiliateFallback
-@Description 验证示例清单和推广链接替换失败时的原链接回退。
+@Description 验证推广链接与商品直链独立存储，规则变化时不沿用旧链接。
 @Create ShirakawaTyu 2026-12-09 23:51:40
 @Param t *testing.T 测试上下文
 @Modify description 从文档样例读取配置。
@@ -468,29 +435,52 @@ func TestDealsExampleSourcesAndAffiliateFallback(t *testing.T) {
 	if err != nil || len(settings.Sources) < 10 {
 		t.Fatalf("invalid example sources: %d, %v", len(settings.Sources), err)
 	}
-	merchant := service.Merchant{
-		Hosts: []string{"billing.vendor.test"},
-		Affiliate: &service.AffiliateRule{
-			ProductPath: "/cart.php", ProductParam: "pid", Parameter: "aff", Value: "ours",
-			WrapperURL: "https://ref.vendor.test/go", TargetParameter: "target",
-		},
-	}
-	wrapped, applied := merchant.PurchaseLink(testProduct)
-	if !applied || !strings.Contains(wrapped, "aff=ours") ||
-		!strings.Contains(wrapped, "pid%3D42%26promocode%3DVPS10") || strings.Contains(wrapped, "old") {
-		t.Fatalf("wrapper must retain the product and promocode: %s", wrapped)
-	}
-	for _, original := range []string{"https://other.test/cart.php?pid=42", "https://billing.vendor.test/cart.php"} {
-		if result, applied := merchant.PurchaseLink(original); applied || result != original {
-			t.Fatalf("unexpected substitution for %q: %s", original, result)
+	for _, raw := range []string{
+		`{"sources":[],"merchants":[{"id":"s","name":"Shop","hosts":["shop.test"],"affiliate":{"url":"javascript:alert(1)","rule":"ref"}}]}`,
+		`{"sources":[],"merchants":[{"id":"s","name":"Shop","hosts":["shop.test"],"affiliate":{"url":"https://shop.test/aff"}}]}`,
+	} {
+		if _, err := service.ParseSettings([]byte(raw)); err == nil {
+			t.Fatalf("invalid AFF configuration accepted: %s", raw)
 		}
 	}
-	// 商家自定义的标识和账期参数同样受保护，不能被推广规则覆盖。
-	merchant.ProductParams, merchant.PublicParams = []string{"bundle"}, []string{"term"}
-	for _, param := range []string{"BUNDLE", "term"} {
-		merchant.Affiliate.Parameter = param
-		if result, applied := merchant.PurchaseLink(testProduct); applied || result != testProduct {
-			t.Fatalf("overwrote protected parameter %s", param)
+	// 模型返回的链接与原始推广入口不同，不能用入口直接替换商品。
+	db, ctx, now := openDealsTestDB(t), context.Background(), time.Now().UTC()
+	const sale = "https://www.vendor.test/sale"
+	api := taskServer(t, func(b testBatch, i testItem) (any, []model.Document) {
+		if b.Affiliates["vendor.test"].URL != "https://ref.vendor.test/start" {
+			t.Error("missing merchant rule")
 		}
+		return []map[string]any{{"merchant": "Vendor", "plan": "Edge", "coupon": "VPS10", "purchase_url": testProduct, "affiliate_url": testAFF, "evidence_url": sale}}, []model.Document{{URL: sale, Text: "Edge VPS10"}}
+	})
+	defer api.Close()
+	cfg := service.Settings{Sources: []service.Source{{ID: "sale", Name: "Vendor", Kind: "page", URL: sale}}}
+	p, err := service.Open(db, cfg, api.URL, "internal", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setRule := func(rule string) {
+		t.Helper()
+		if err := db.Model(&model.Vendor{}).Where("id=?", "auto:vendor.test").Update("affiliate", rule).Error; err != nil {
+			t.Fatal(err)
+		}
+		p, err = service.Open(db, service.Settings{}, api.URL, "internal", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	setRule(`{"url":"https://ref.vendor.test/start","rule":"换成站主的 aff，保留优惠码"}`)
+	p.Collect(ctx, now)
+	if err = p.Publish(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	syncTasks(t, p)
+	var o model.Offer
+	if err := db.First(&o).Error; err != nil || o.Terms.PurchaseURL != testProduct || o.AffiliateURL != testAFF {
+		t.Fatalf("lost product or affiliate link: %+v %v", o, err)
+	}
+	setRule(`{"url":"https://ref.vendor.test/start","rule":"切换到新版推广链接"}`)
+	items, total, err := p.List(ctx, request.ListDealsRequest{Page: 1, PageSize: 10}, now)
+	if err != nil || total != 1 || len(items) != 1 || items[0].Affiliate || items[0].PurchaseURL != testProduct {
+		t.Fatalf("stale affiliate: %+v %v", items, err)
 	}
 }

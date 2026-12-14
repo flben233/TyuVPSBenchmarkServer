@@ -90,10 +90,91 @@ func (s *Store) Due(ctx context.Context, now time.Time) ([]model.Campaign, error
 	return rows, err
 }
 
-// Review 经过证据校验的活动复查结论。
+// CampaignData 单场活动的资料，证据保持从新到旧的顺序。
+type CampaignData struct {
+	Vendor   model.Vendor           // 自动商家的登记主机和名称
+	Options  []model.Offer          // 本活动套餐
+	Evidence []model.SourceEvidence // 关联来源
+}
+
+/*
+ReviewInputs
+@Description 批量读取本轮复查的套餐、证据和停用来源，避免按活动及证据反复查询。
+@Create OpenCode 2026-12-14
+@Param ctx context.Context 调度上下文
+@Param rows []model.Campaign 到期活动
+@Return inputs map[uint]*CampaignData 按活动隔离的资料
+@Return disabled []string 已停用来源
+@Return err error 数据库错误
+*/
+func (s *Store) ReviewInputs(ctx context.Context, rows []model.Campaign) (map[uint]*CampaignData, []string, error) {
+	inputs, _, err := s.CampaignData(ctx, rows)
+	if err != nil {
+		return nil, nil, err
+	}
+	merchants := make([]string, len(rows))
+	for i, c := range rows {
+		merchants[i] = c.MerchantID
+	}
+	var vendors []model.Vendor
+	if err := s.db.WithContext(ctx).Select("id", "host", "name").Where("id IN ? AND NOT disabled", merchants).Find(&vendors).Error; err != nil {
+		return nil, nil, err
+	}
+	byID := map[string]model.Vendor{}
+	for _, v := range vendors {
+		byID[v.ID] = v
+	}
+	for _, c := range rows {
+		inputs[c.ID].Vendor = byID[c.MerchantID]
+	}
+	var disabled []string
+	err = s.db.WithContext(ctx).Model(&model.SourceProgress{}).Where("disabled").Pluck("source_id", &disabled).Error
+	return inputs, disabled, err
+}
+
+/*
+CampaignData
+@Description 列表、详情和复查共用按活动归组的套餐与证据，保留套餐列表供批量比价。
+@Create OpenCode 2026-12-14
+@Param ctx context.Context 查询上下文
+@Param rows []model.Campaign 目标活动
+@Return inputs map[uint]*CampaignData 按活动隔离的资料
+@Return opts []model.Offer 全部套餐
+@Return err error 数据库错误
+*/
+func (s *Store) CampaignData(ctx context.Context, rows []model.Campaign) (map[uint]*CampaignData, []model.Offer, error) {
+	inputs := make(map[uint]*CampaignData, len(rows))
+	ids := make([]uint, len(rows))
+	for i, c := range rows {
+		ids[i], inputs[c.ID] = c.ID, &CampaignData{}
+	}
+	opts, err := s.Options(ctx, ids)
+	if err != nil {
+		return nil, nil, err
+	}
+	// 证据表关联的是套餐 ID，不是活动 ID。
+	owner := make(map[uint]*CampaignData, len(opts))
+	ids = make([]uint, len(opts))
+	for i, o := range opts {
+		row := inputs[o.CampaignID]
+		row.Options = append(row.Options, o)
+		ids[i], owner[o.ID] = o.ID, row
+	}
+	ev, err := s.ListEvidence(ctx, ids)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, e := range ev {
+		row := owner[e.DealID]
+		row.Evidence = append(row.Evidence, e)
+	}
+	return inputs, opts, nil
+}
+
+// Review 模型返回的活动复查结论。
 type Review struct {
 	EvidenceID string               `json:"evidence_id,omitempty"` // 公开页面的快照标识
-	Coupons    []CouponVerification `json:"coupons,omitempty"`     // 逐套餐验券证据，校验后转换为明细更新
+	Coupons    []CouponVerification `json:"coupons,omitempty"`     // 逐套餐验券结果
 	Image      int                  `json:"image"`                 // 支撑结论的图片编号
 	Verdict    string               `json:"verdict"`               // 活动有效、售罄、失效或无法确认
 	Reason     string               `json:"reason"`                // 状态变更或核验原因
@@ -103,21 +184,16 @@ type Review struct {
 	Options    []OptionReview       `json:"options"`               // 活动下的套餐明细
 }
 
-// CouponVerification 是模型对一对实际快照的引用，校验前不得直接更新库存或价格。
+// CouponVerification 记录模型判定的券码状态及整期金额。
 type CouponVerification struct {
-	OptionID      uint   `json:"option_id"`          // 目标套餐
-	Status        string `json:"status"`             // 模型判断的验券结果
-	Coupon        string `json:"coupon"`             // 公开券码
-	Region        string `json:"region"`             // 选定地区
-	Currency      string `json:"currency"`           // 结算币种
-	BillingMonths int    `json:"billing_months"`     // 结算周期
-	PriceBefore   string `json:"price_before"`       // 试券前整期实付
-	PriceAfter    string `json:"price_after"`        // 试券后整期实付
-	Discount      string `json:"discount"`           // 本次抵扣金额
-	BeforeID      string `json:"before_evidence_id"` // 操作前快照
-	AfterID       string `json:"after_evidence_id"`  // 操作后快照
-	BeforeQuote   string `json:"before_quote"`       // 操作前连续引文
-	AfterQuote    string `json:"after_quote"`        // 操作后连续引文
+	OptionID      uint   `json:"option_id"`      // 目标套餐
+	Status        string `json:"status"`         // 模型判断的验券结果
+	Coupon        string `json:"coupon"`         // 公开券码
+	Currency      string `json:"currency"`       // 结算币种
+	BillingMonths int    `json:"billing_months"` // 结算周期
+	PriceBefore   string `json:"price_before"`   // 试券前整期实付
+	PriceAfter    string `json:"price_after"`    // 试券后整期实付
+
 }
 
 // OptionReview 本轮可更新的单项库存及价格。
@@ -134,7 +210,7 @@ Reviewed
 @Create ShirakawaTyu 2026-12-12 15:44:19
 @Param ctx context.Context 请求上下文和取消信号
 @Param c model.Campaign 当前活动
-@Param r Review 经过证据校验的复查结论
+@Param r Review 模型返回的复查结论
 @Param now time.Time 本轮处理时间
 @Return err error 失败原因，成功为 nil
 */
@@ -148,6 +224,7 @@ func (s *Store) Reviewed(ctx context.Context, c model.Campaign, r Review, now ti
 		// Checked 记录本次检查，Confirmed 只在活动仍有效或仅售罄时续期。
 		c.Revision++
 		c.Checked = &now
+		c.ReviewFailures = 0
 		c.NextCheck = now.Add(s.Recheck)
 		c.Reason = r.Reason
 		switch r.Verdict {

@@ -19,6 +19,7 @@ log = logging.getLogger("uvicorn.error")
 router = APIRouter(prefix="/internal/deals/tasks", dependencies=[Depends(require_internal_access)],
                    include_in_schema=False)
 ACTIVE = {"queued", "running", "cancelling"}
+PAGE_TOOLS = {"fetch", "browser_navigate"}
 
 
 def now():
@@ -31,29 +32,35 @@ class Run:
     def __init__(self, queue, task_id):
         self.queue, self.id = queue, task_id
         self.checkpoint = queue.path / f"{task_id}.db"
-        row = queue.db.execute("SELECT usage,documents FROM jobs WHERE id=?", (task_id,)).fetchone()
-        self.usage = json.loads(row["usage"])
-        self.documents = json.loads(row["documents"])
-        # Resume the navigation budget even when the previous request failed before a snapshot.
-        self.page_calls = queue.db.execute("""
-            SELECT count(*) FROM events WHERE id=? AND json_extract(event,'$.step')='tool_started'
-              AND json_extract(event,'$.tool') IN ('fetch','browser_navigate','browser_tabs','browser_navigate_back')
-        """, (task_id,)).fetchone()[0]
-        # Model/heartbeat events between retries do not constitute a successful tool call.
-        self.tool_failures = 0
-        for (step,) in queue.db.execute("""
-            SELECT json_extract(event,'$.step') AS step FROM events
-            WHERE id=? AND step IN ('tool_finished','tool_failed') ORDER BY seq DESC LIMIT 3
-        """, (task_id,)):
-            if step == "tool_finished":
-                break
-            self.tool_failures += 1
+        self.usage = json.loads(queue.db.execute("SELECT usage FROM jobs WHERE id=?", (task_id,)).fetchone()[0])
+        self.documents = {}
+        self.last_evidence = 0
+        self.page_calls = self.tool_failures = self.total_failures = 0
+        # Recovery uses the same counters as live execution, including denied calls.
+        for (entry,) in queue.db.execute("SELECT event FROM events WHERE id=? ORDER BY seq", (task_id,)):
+            self._count(**json.loads(entry))
+        for key, body, calls in queue.db.execute(
+                "SELECT key,body,calls FROM snapshots WHERE id=? ORDER BY rowid", (task_id,)):
+            self.documents[key] = json.loads(body)
+            self.last_evidence = calls
 
-    def event(self, step, **fields):
+    @property
+    def finish_only(self):
+        """Reserve the next model turn for BatchResult when tools stop making progress."""
+        return (self.tool_failures >= 3 or self.total_failures >= 6 or
+                self.usage["model_calls"] - self.last_evidence >= 6)
+
+    def _count(self, step, tool="", **_):
         if step == "tool_failed":
             self.tool_failures += 1
+            self.total_failures += 1
         elif step == "tool_finished":
             self.tool_failures = 0
+        elif step == "tool_started" and tool in PAGE_TOOLS:
+            self.page_calls += 1
+
+    def event(self, step, **fields):
+        self._count(step, **fields)
         at = now()
         entry = {"at": at, "step": step, **fields}
         db = self.queue.db
@@ -67,15 +74,15 @@ class Run:
         # Bound evidence separately from model context; the Go reader caps results at 32 MiB.
         if document.get("images") and sum(bool(d.get("images")) for d in self.documents.values()) >= 4:
             raise ValueError("screenshot budget")
+        # Preserve every observation for provenance, but identical reads are not progress.
+        duplicate = any(all(d.get(k) == document.get(k) for k in ("url", "text", "images", "option_id", "phase"))
+                        for d in self.documents.values())
+        progress = self.last_evidence if duplicate else self.usage["model_calls"]
+        with self.queue.db as db:
+            db.execute("INSERT INTO snapshots VALUES (?,?,?,?)",
+                       (self.id, key, json.dumps(document, ensure_ascii=False), progress))
+        self.last_evidence = progress
         self.documents[key] = document
-        with self.queue.db as db:
-            db.execute("UPDATE jobs SET documents=? WHERE id=?", (json.dumps(self.documents), self.id))
-
-    def claim_cart(self, option_id, action):
-        # Claim before sending a non-idempotent action, even if the response is lost.
-        with self.queue.db as db:
-            return db.execute("INSERT OR IGNORE INTO cart_actions VALUES (?,?,?)",
-                              (self.id, option_id, action)).rowcount == 1
 
     def charge(self, input_tokens, output_tokens, ms=0):
         self.usage["input_tokens"] += input_tokens
@@ -109,25 +116,26 @@ class Queue:
             CREATE TABLE IF NOT EXISTS jobs(
                 id TEXT PRIMARY KEY, digest TEXT, payload TEXT, state TEXT, created TEXT,
                 started TEXT, heartbeat TEXT, progress TEXT, usage TEXT,
-                documents TEXT DEFAULT '{}', result TEXT, error TEXT DEFAULT '', acknowledged TEXT);
+                result TEXT, error TEXT DEFAULT '', acknowledged TEXT);
+            CREATE TABLE IF NOT EXISTS snapshots(id TEXT, key TEXT, body TEXT, calls INTEGER, PRIMARY KEY(id,key));
             CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT,event TEXT);
             CREATE INDEX IF NOT EXISTS event_cursor ON events(id,seq);
             CREATE TABLE IF NOT EXISTS daily(day TEXT PRIMARY KEY,tokens INTEGER);
-            CREATE TABLE IF NOT EXISTS cart_actions(id TEXT, option_id INTEGER, action TEXT,
-                PRIMARY KEY(id,option_id,action));
             UPDATE jobs SET state='queued' WHERE state='running';
             UPDATE jobs SET state='cancelled' WHERE state='cancelling';
         """)
-        # The old one-shot claim covers the whole attempt, including navigating to the product.
-        if self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='carts'").fetchone():
+        # Convert old inline journals once, preserving traversal order across a restart.
+        if any(r["name"] == "documents" for r in self.db.execute("PRAGMA table_info(jobs)")):
             with self.db:
-                self.db.execute("INSERT OR IGNORE INTO cart_actions SELECT id,option_id,'open' FROM carts")
-                self.db.execute("DROP TABLE carts")
+                self.db.execute("""INSERT INTO snapshots SELECT j.id,d.key,d.value,json_extract(j.usage,'$.model_calls')
+                                   FROM jobs j,json_each(j.documents) d ORDER BY j.rowid,d.id""")
+                self.db.execute("ALTER TABLE jobs DROP COLUMN documents")
         self.wake = asyncio.Event()
         self.current = None
 
-    def row(self, task_id):
-        row = self.db.execute("SELECT * FROM jobs WHERE id=?", (task_id,)).fetchone()
+    def row(self, task_id, columns="*"):
+        """Read only the requested internal columns; large payloads are needed solely for execution."""
+        row = self.db.execute(f"SELECT {columns} FROM jobs WHERE id=?", (task_id,)).fetchone()
         if not row:
             raise HTTPException(404, "unknown task")
         return row
@@ -139,6 +147,8 @@ class Queue:
         data = batch.model_dump(mode="json")
         if not batch.reasoning_effort:
             data.pop("reasoning_effort")
+        if not batch.affiliates:
+            data.pop("affiliates")
         if not batch.cart:
             data.pop("cart")
         payload = json.dumps(data, sort_keys=True, ensure_ascii=False)
@@ -164,17 +174,14 @@ class Queue:
         self.wake.set()
 
     def status(self, task_id, after=0):
-        row = self.db.execute("""SELECT id,state,created,started,heartbeat,progress,error,usage
-                                 FROM jobs WHERE id=?""", (task_id,)).fetchone()
-        if not row:
-            raise HTTPException(404, "unknown task")
+        data = dict(self.row(task_id, "id,state,created,started,heartbeat,progress,error,usage"))
+        data["usage"] = json.loads(data["usage"])
         events = [dict(seq=r[0], **json.loads(r[1])) for r in self.db.execute(
             "SELECT seq,event FROM events WHERE id=? AND seq>? ORDER BY seq LIMIT 128", (task_id, after))]
-        return {k: row[k] for k in ("id", "state", "created", "started", "heartbeat", "progress", "error")} | {
-            "usage": json.loads(row["usage"]), "events": events}
+        return data | {"events": events}
 
     def cancel(self, task_id):
-        state = self.row(task_id)["state"]
+        state = self.row(task_id, "state")["state"]
         if state not in ("running", "queued"):
             return
         target = "cancelled" if state == "queued" else "cancelling"
@@ -185,12 +192,12 @@ class Queue:
             self.current.cancel()
 
     def ack(self, task_id):
-        if self.row(task_id)["state"] in ACTIVE:
+        if self.row(task_id, "state")["state"] in ACTIVE:
             raise HTTPException(409, "task still running")
         with self.db:
             self.db.execute("""UPDATE jobs SET acknowledged=coalesce(acknowledged,?),payload=NULL,
-                            documents='{}',result=NULL WHERE id=?""", (now(), task_id))
-            self.db.execute("DELETE FROM cart_actions WHERE id=?", (task_id,))
+                            result=NULL WHERE id=?""", (now(), task_id))
+            self.db.execute("DELETE FROM snapshots WHERE id=?", (task_id,))
         for suffix in (".db", ".db-wal", ".db-shm"):
             (self.path / (task_id + suffix)).unlink(missing_ok=True)
 
@@ -238,14 +245,11 @@ class Queue:
                     decision.status = "retry"
                 decisions.append(decision.model_dump(mode="json"))
             state = "partial" if any(d["status"] in ("failed", "retry") for d in decisions) else "succeeded"
-            result = json.dumps({"results": decisions, "documents": list(run.documents.values())}, ensure_ascii=False)
+            result = json.dumps({"results": decisions}, ensure_ascii=False)
         except asyncio.CancelledError:
             if asyncio.current_task().cancelling():
                 raise  # shutdown: preserve running state and graph checkpoint
-            if self.row(task_id)["state"] == "cancelling":
-                state = "cancelled"
-            else:
-                state, error = "failed", "execution_interrupted"
+            state, error = "failed", "execution_interrupted"
         except TimeoutError:
             state, error = "timed_out", "deadline"
         except Exception as exc:
@@ -255,8 +259,8 @@ class Queue:
                 self.current.cancel()
                 await asyncio.gather(self.current, return_exceptions=True)
             self.current = None
-        if self.row(task_id)["state"] == "cancelling":
-            state, result = "cancelled", None
+        if self.row(task_id, "state")["state"] == "cancelling":
+            state, result, error = "cancelled", None, ""
         with self.db:
             self.db.execute("UPDATE jobs SET state=?,result=?,error=? WHERE id=?", (state, result, error, task_id))
         run.event(state, error=error)
@@ -300,10 +304,15 @@ async def status(request: Request, task_id: str, after_seq: int = 0):
 
 @router.get("/{task_id}/result")
 async def result(request: Request, task_id: str):
-    row = request.app.state.deals.row(task_id)
+    queue = request.app.state.deals
+    row = queue.row(task_id, "result")
     if not row["result"]:
         raise HTTPException(409, "no result available")
-    return json.loads(row["result"])
+    data = json.loads(row["result"])
+    if "documents" not in data:
+        data["documents"] = [json.loads(body) for (body,) in queue.db.execute(
+            "SELECT body FROM snapshots WHERE id=? ORDER BY rowid", (task_id,))]
+    return data
 
 
 @router.post("/{task_id}/cancel")

@@ -22,7 +22,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "包含调度开关、来源版本与用量、活动及复查记录、商家和操作日志。",
+                "description": "包含调度开关、来源版本与用量、商家追踪计数和操作日志。",
                 "produces": [
                     "application/json"
                 ],
@@ -106,6 +106,170 @@ const docTemplate = `{
                     },
                     "403": {
                         "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/common.APIResponse-any"
+                        }
+                    }
+                }
+            }
+        },
+        "/admin/deals/campaigns": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "deals"
+                ],
+                "summary": "分页查询所有状态的优惠活动",
+                "parameters": [
+                    {
+                        "maximum": 100000,
+                        "minimum": 1,
+                        "type": "integer",
+                        "description": "从 1 开始",
+                        "name": "page",
+                        "in": "query"
+                    },
+                    {
+                        "maximum": 50,
+                        "minimum": 1,
+                        "type": "integer",
+                        "description": "每页活动数",
+                        "name": "page_size",
+                        "in": "query"
+                    },
+                    {
+                        "maxLength": 120,
+                        "type": "string",
+                        "description": "商家或活动名称",
+                        "name": "q",
+                        "in": "query"
+                    },
+                    {
+                        "enum": [
+                            "website",
+                            "telegram",
+                            "merchant_forum",
+                            "community",
+                            "email",
+                            "manual"
+                        ],
+                        "type": "string",
+                        "description": "证据类别",
+                        "name": "source",
+                        "in": "query"
+                    },
+                    {
+                        "enum": [
+                            "active",
+                            "hidden",
+                            "stock",
+                            "ended",
+                            "stopped",
+                            "removed"
+                        ],
+                        "type": "string",
+                        "description": "追踪状态",
+                        "name": "state",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/common.PaginatedResponse-array_model_Campaign"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/common.APIResponse-any"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/common.APIResponse-any"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/common.APIResponse-any"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/common.APIResponse-any"
+                        }
+                    }
+                }
+            }
+        },
+        "/admin/deals/campaigns/{id}": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "deals"
+                ],
+                "summary": "查询优惠活动管理详情",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "description": "活动 ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/common.APIResponse-response_AdminDetail"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/common.APIResponse-any"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/common.APIResponse-any"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/common.APIResponse-any"
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/common.APIResponse-any"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
                         "schema": {
                             "$ref": "#/definitions/common.APIResponse-any"
                         }
@@ -2618,6 +2782,20 @@ const docTemplate = `{
                 }
             }
         },
+        "common.APIResponse-response_AdminDetail": {
+            "type": "object",
+            "properties": {
+                "code": {
+                    "type": "integer"
+                },
+                "data": {
+                    "$ref": "#/definitions/response.AdminDetail"
+                },
+                "message": {
+                    "type": "string"
+                }
+            }
+        },
         "common.APIResponse-response_AdminOverview": {
             "type": "object",
             "properties": {
@@ -2758,6 +2936,32 @@ const docTemplate = `{
                 }
             }
         },
+        "common.PaginatedResponse-array_model_Campaign": {
+            "type": "object",
+            "properties": {
+                "code": {
+                    "type": "integer"
+                },
+                "data": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/model.Campaign"
+                    }
+                },
+                "message": {
+                    "type": "string"
+                },
+                "page": {
+                    "type": "integer"
+                },
+                "page_size": {
+                    "type": "integer"
+                },
+                "total": {
+                    "type": "integer"
+                }
+            }
+        },
         "common.PaginatedResponse-array_response_Deal": {
             "type": "object",
             "properties": {
@@ -2819,40 +3023,12 @@ const docTemplate = `{
         "model.AffiliateRule": {
             "type": "object",
             "properties": {
-                "example_product": {
-                    "description": "已确认的原始商品地址",
+                "rule": {
+                    "description": "替换规则",
                     "type": "string"
                 },
-                "example_result": {
-                    "description": "应复现的推广地址",
-                    "type": "string"
-                },
-                "parameter": {
-                    "description": "推广参数名",
-                    "type": "string"
-                },
-                "product_param": {
-                    "description": "标识具体商品的查询参数",
-                    "type": "string"
-                },
-                "product_path": {
-                    "description": "允许转换的商品路径",
-                    "type": "string"
-                },
-                "target_parameter": {
-                    "description": "包装链接中的目标参数名",
-                    "type": "string"
-                },
-                "target_path": {
-                    "description": "转换后的目标路径",
-                    "type": "string"
-                },
-                "value": {
-                    "description": "站主推广标识",
-                    "type": "string"
-                },
-                "wrapper_url": {
-                    "description": "包装商品地址的推广入口",
+                "url": {
+                    "description": "推广入口",
                     "type": "string"
                 }
             }
@@ -4028,7 +4204,7 @@ const docTemplate = `{
                     "type": "boolean"
                 },
                 "discovered": {
-                    "description": "仅观察过的商品域名，不能授予操作权限",
+                    "description": "新观察到的商品域名",
                     "type": "array",
                     "items": {
                         "type": "string"
@@ -4087,6 +4263,99 @@ const docTemplate = `{
                     "items": {
                         "type": "string"
                     }
+                }
+            }
+        },
+        "model.VendorSummary": {
+            "type": "object",
+            "properties": {
+                "affiliate": {
+                    "description": "管理员确认的推广规则",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/model.AffiliateRule"
+                        }
+                    ]
+                },
+                "aliases": {
+                    "description": "展示名别名",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "disabled": {
+                    "description": "是否暂停该目标",
+                    "type": "boolean"
+                },
+                "discovered": {
+                    "description": "新观察到的商品域名",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "forumAccounts": {
+                    "description": "已确认的论坛账号",
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        }
+                    }
+                },
+                "host": {
+                    "description": "注册官网域名",
+                    "type": "string"
+                },
+                "hosts": {
+                    "description": "额外确认的域名",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "id": {
+                    "description": "记录标识",
+                    "type": "string"
+                },
+                "manual": {
+                    "description": "人工维护的商家不参与自动清理",
+                    "type": "boolean"
+                },
+                "name": {
+                    "description": "展示名称",
+                    "type": "string"
+                },
+                "productParams": {
+                    "description": "公开商品参数",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "publicParams": {
+                    "description": "公开结算参数",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "sources": {
+                    "description": "当前清单明确绑定的一手来源",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "stock": {
+                    "description": "追踪库存的活动数",
+                    "type": "integer"
+                },
+                "tracking": {
+                    "description": "仍在追踪的活动数",
+                    "type": "integer"
                 }
             }
         },
@@ -4255,7 +4524,7 @@ const docTemplate = `{
                     ]
                 },
                 "affiliate": {
-                    "description": "管理员确认的推广样例",
+                    "description": "原始 AFF 链接和自然语言规则",
                     "allOf": [
                         {
                             "$ref": "#/definitions/model.AffiliateRule"
@@ -4459,6 +4728,131 @@ const docTemplate = `{
                 }
             }
         },
+        "response.AdminDetail": {
+            "type": "object",
+            "properties": {
+                "affiliate": {
+                    "description": "购买链接是否使用推广规则",
+                    "type": "boolean"
+                },
+                "billing_months": {
+                    "description": "首期月数，未提供时为空",
+                    "type": "integer"
+                },
+                "conditions": {
+                    "description": "适用条件和限制",
+                    "type": "string"
+                },
+                "configuration": {
+                    "description": "套餐资源配置",
+                    "type": "string"
+                },
+                "coupon": {
+                    "description": "优惠码",
+                    "type": "string"
+                },
+                "currency": {
+                    "description": "实付币种",
+                    "type": "string"
+                },
+                "eligibility": {
+                    "description": "适用人群",
+                    "type": "string"
+                },
+                "expires_at": {
+                    "description": "明确的截止时间",
+                    "type": "string"
+                },
+                "first_seen": {
+                    "description": "首次发现时间",
+                    "type": "string"
+                },
+                "id": {
+                    "description": "记录标识",
+                    "type": "integer"
+                },
+                "merchant": {
+                    "description": "商家名称",
+                    "type": "string"
+                },
+                "method": {
+                    "description": "核验方式",
+                    "type": "string"
+                },
+                "options": {
+                    "description": "活动下的套餐明细",
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/response.Option"
+                    }
+                },
+                "paths": {
+                    "description": "本活动证据的访问路径",
+                    "type": "array",
+                    "items": {
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        }
+                    }
+                },
+                "plan": {
+                    "description": "套餐名称",
+                    "type": "string"
+                },
+                "price": {
+                    "description": "首期实付金额",
+                    "type": "string"
+                },
+                "purchase_url": {
+                    "description": "对应套餐的购买链接",
+                    "type": "string"
+                },
+                "region": {
+                    "description": "可用机房或区域",
+                    "type": "string"
+                },
+                "renewal_currency": {
+                    "description": "续费币种",
+                    "type": "string"
+                },
+                "renewal_months": {
+                    "description": "续费周期月数",
+                    "type": "integer"
+                },
+                "renewal_price": {
+                    "description": "续费金额",
+                    "type": "string"
+                },
+                "sku": {
+                    "description": "商家标注的商品编号",
+                    "type": "string"
+                },
+                "sources": {
+                    "description": "关联来源列表",
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/model.SourceEvidence"
+                    }
+                },
+                "title": {
+                    "description": "活动或条目标题",
+                    "type": "string"
+                },
+                "updated_at": {
+                    "description": "最近更新时间",
+                    "type": "string"
+                },
+                "verification": {
+                    "description": "对外核验状态",
+                    "type": "string"
+                },
+                "verified_at": {
+                    "description": "最近核验时间",
+                    "type": "string"
+                }
+            }
+        },
         "response.AdminOverview": {
             "type": "object",
             "properties": {
@@ -4469,42 +4863,15 @@ const docTemplate = `{
                         "$ref": "#/definitions/model.Audit"
                     }
                 },
-                "campaigns": {
-                    "description": "活动记录",
-                    "type": "array",
-                    "items": {
-                        "$ref": "#/definitions/model.Campaign"
-                    }
-                },
-                "details": {
-                    "description": "按活动顺序排列的展示详情",
-                    "type": "array",
-                    "items": {
-                        "$ref": "#/definitions/response.Deal"
-                    }
-                },
                 "enabled": {
                     "description": "自动任务总开关",
                     "type": "boolean"
                 },
                 "merchants": {
-                    "description": "商家列表",
+                    "description": "商家及追踪计数",
                     "type": "array",
                     "items": {
-                        "$ref": "#/definitions/model.Vendor"
-                    }
-                },
-                "paths": {
-                    "description": "按活动 ID 归组的证据访问路径",
-                    "type": "object",
-                    "additionalProperties": {
-                        "type": "array",
-                        "items": {
-                            "type": "array",
-                            "items": {
-                                "type": "string"
-                            }
-                        }
+                        "$ref": "#/definitions/model.VendorSummary"
                     }
                 },
                 "reasoning_effort": {
@@ -5026,40 +5393,12 @@ const docTemplate = `{
         "service.AffiliateRule": {
             "type": "object",
             "properties": {
-                "example_product": {
-                    "description": "已确认的原始商品地址",
+                "rule": {
+                    "description": "替换规则",
                     "type": "string"
                 },
-                "example_result": {
-                    "description": "应复现的推广地址",
-                    "type": "string"
-                },
-                "parameter": {
-                    "description": "推广参数名",
-                    "type": "string"
-                },
-                "product_param": {
-                    "description": "标识具体商品的查询参数",
-                    "type": "string"
-                },
-                "product_path": {
-                    "description": "允许转换的商品路径",
-                    "type": "string"
-                },
-                "target_parameter": {
-                    "description": "包装链接中的目标参数名",
-                    "type": "string"
-                },
-                "target_path": {
-                    "description": "转换后的目标路径",
-                    "type": "string"
-                },
-                "value": {
-                    "description": "站主推广标识",
-                    "type": "string"
-                },
-                "wrapper_url": {
-                    "description": "包装商品地址的推广入口",
+                "url": {
+                    "description": "推广入口",
                     "type": "string"
                 }
             }
@@ -5068,7 +5407,7 @@ const docTemplate = `{
             "type": "object",
             "properties": {
                 "affiliate": {
-                    "description": "经样例验证的推广规则",
+                    "description": "模型使用的推广规则",
                     "allOf": [
                         {
                             "$ref": "#/definitions/service.AffiliateRule"
@@ -5106,6 +5445,20 @@ const docTemplate = `{
                 "name": {
                     "description": "展示名称",
                     "type": "string"
+                },
+                "product_params": {
+                    "description": "商家公开商品标识参数，按优先级排列",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "public_params": {
+                    "description": "邮件允许保留的其他公开结算参数",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
                 }
             }
         },
@@ -5132,22 +5485,26 @@ const docTemplate = `{
             "type": "object",
             "properties": {
                 "browser": {
-                    "description": "是否允许浏览器渲染",
+                    "description": "旧清单渲染偏好，不控制浏览器权限",
                     "type": "boolean"
                 },
                 "campaign_name": {
                     "description": "单活动官网页的固定名称，跨来源引用该页时共用",
                     "type": "string"
                 },
+                "cart": {
+                    "description": "兼容历史清单，不控制验券",
+                    "type": "boolean"
+                },
                 "categories": {
-                    "description": "订阅分类",
+                    "description": "仅兼容旧订阅，不参与筛选",
                     "type": "array",
                     "items": {
                         "type": "string"
                     }
                 },
                 "content_selector": {
-                    "description": "商品区域、首帖正文或单条 Telegram 内容",
+                    "description": "商品区域或单条 Telegram 内容",
                     "type": "string"
                 },
                 "forum": {
@@ -5173,7 +5530,7 @@ const docTemplate = `{
                     }
                 },
                 "index_url": {
-                    "description": "补充订阅缺失公告的索引页",
+                    "description": "仅兼容旧订阅，不抓取索引",
                     "type": "string"
                 },
                 "interval": {
@@ -5193,11 +5550,15 @@ const docTemplate = `{
                     "type": "integer"
                 },
                 "merchant": {
-                    "description": "引用的商家 ID",
+                    "description": "兼容旧清单；新清单加载后按域名解析",
                     "type": "string"
                 },
                 "name": {
                     "description": "展示名称",
+                    "type": "string"
+                },
+                "official_host": {
+                    "description": "经管理员确认的渠道官网；独立于采集域名",
                     "type": "string"
                 },
                 "senders": {
@@ -5212,7 +5573,7 @@ const docTemplate = `{
                     "type": "string"
                 },
                 "views": {
-                    "description": "只读视图名到页面选择器的映射",
+                    "description": "仅兼容已保存的来源清单，不向 MCP 提供点击选择器",
                     "type": "object",
                     "additionalProperties": {
                         "type": "string"

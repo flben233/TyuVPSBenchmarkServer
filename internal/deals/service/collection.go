@@ -11,6 +11,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -28,24 +29,20 @@ import (
 
 // Pipeline 同一 SQLite 库上共享配置的采集、发布和复查任务。
 type Pipeline struct {
-	reasoningEffort                 string              // 管理员设置，入队时快照到任务
-	campaignNames                   map[string]string   // 仅明确指定的单活动落地页使用固定名称
-	syncMu                          sync.Mutex          // 避免并发重复对账
-	store                           *store.Store        // 活动和采集状态的持久化入口
-	settings                        Settings            // 当前生效的只读配置
-	sources                         Settings            // 去除旧商家字段的可导出来源快照
-	collector                       collector           // 来源抓取器
-	tasks                           taskClient          // 异步任务客户端
-	sourceByID                      map[string]Source   // 按来源 ID 查询工作流
-	merchantByID                    map[string]Merchant // 按商家 ID 查询条款和推广规则
-	merchantHost                    map[string]Merchant // 域名到已确认商家的映射
-	update                          time.Duration       // 上新周期及高频来源的图片缓存时长
-	publishMu, recheckMu, collectMu sync.Mutex          // 各任务独立互斥，防止同类任务重叠
-	enabled                         bool                // 是否启用定时任务
-	configMu                        sync.RWMutex        // 保证同一任务只读取一版配置
-	importMu                        sync.Mutex          // 串行化配置替换请求
-	jobs                            context.Context     // 本版配置下所有任务的取消信号
-	stopJobs                        context.CancelFunc  // 导入前通知旧任务退出
+	*registry                                          // 同一版本的来源、商家与授权索引
+	reasoningEffort                 string             // 管理员设置，入队时快照到任务
+	syncMu                          sync.Mutex         // 避免并发重复对账
+	nextQueuePoll                   time.Time          // 长时间排队的任务降低轮询频率
+	store                           *store.Store       // 活动和采集状态的持久化入口
+	collector                       collector          // 来源抓取器
+	tasks                           taskClient         // 异步任务客户端
+	update                          time.Duration      // 上新周期及高频来源的图片缓存时长
+	publishMu, recheckMu, collectMu sync.Mutex         // 各任务独立互斥，防止同类任务重叠
+	enabled                         bool               // 是否启用定时任务
+	configMu                        sync.RWMutex       // 保证同一任务只读取一版配置
+	importMu                        sync.Mutex         // 串行化配置替换请求
+	jobs                            context.Context    // 本版配置下所有任务的取消信号
+	stopJobs                        context.CancelFunc // 导入前通知旧任务退出
 }
 
 /*
@@ -93,9 +90,6 @@ func Open(db *gorm.DB, settings Settings, modelURL, modelToken string, sourceCli
 	if err := pipeline.loadRegistry(settings); err != nil {
 		return nil, err
 	}
-	if err := pipeline.restoreLegacyVendors(context.Background()); err != nil {
-		return nil, err
-	}
 	return pipeline, nil
 }
 
@@ -119,7 +113,7 @@ func (p *Pipeline) Collect(ctx context.Context, now time.Time) {
 	var wg sync.WaitGroup
 	parallel := make(chan struct{}, 4)
 	var mailSources []Source
-	for _, source := range p.settings.Sources {
+	for _, source := range p.feeds {
 		if source.Kind == "email" {
 			mailSources = append(mailSources, source)
 			continue
@@ -204,17 +198,15 @@ func (p *Pipeline) collectSource(ctx context.Context, source Source, now time.Ti
 	} else {
 		items, cursor, fetchErr = p.collector.items(ctx, source, state.Cursor)
 	}
-	// 详情失败次数按本来源、本轮累计，达到阈值后 keepItem 不再连续请求受阻页面。
-	articleFailures := 0
 	for _, item := range items {
-		if err := p.keepItem(ctx, source, item, now, &articleFailures); err != nil {
+		if err := p.keepItem(ctx, source, item, now); err != nil {
 			fetchErr = err
 			break
 		}
 	}
 	if ctx.Err() != nil {
 		// 热导入主动中断旧任务，不计入来源连续失败或发送告警。
-		if ctx.Err() == context.Canceled {
+		if errors.Is(ctx.Err(), context.Canceled) {
 			return ctx.Err()
 		}
 		fetchErr = ctx.Err()
@@ -245,8 +237,6 @@ func (p *Pipeline) collectSource(ctx context.Context, source Source, now time.Ti
 	switch {
 	case state.Failures >= 3:
 		state.Problem = "连续采集失败，请检查来源和选择器"
-	case articleFailures >= 2:
-		state.Problem = "连续无法读取详情，使用摘要，请检查来源和选择器"
 	case state.EmptyPolls >= 3:
 		state.Problem = "连续未读到来源条目，请检查页面结构"
 	case p.store.Backlogged(ctx, source.ID, now.Add(-max(2*p.update, time.Hour))):
@@ -262,128 +252,68 @@ func (p *Pipeline) collectSource(ctx context.Context, source Source, now time.Ti
 
 /*
 keepItem
-@Description 用论坛加主题 ID 跨订阅去重。先比较摘要决定是否下钻，再按实际交给模型的内容判重。
-@Create ShirakawaTyu 2026-12-09 23:51:40
-@Param ctx context.Context 请求上下文和取消信号
-@Param source Source 当前来源配置
-@Param item sourceItem 待保存条目
-@Param now time.Time 本轮处理时间
-@Param articleFailures *int 本轮正文访问失败计数
-@Return err error 失败原因，成功为 nil
-@Modify description 单独记录图片快照时间，复用缓存不再依赖内容变更时间。
-@Modify description 同一论坛的重复订阅不能仅因工作流不同而覆盖原来源的处理进度。
+@Description RSS/Atom 按帖子首次入池，邮件和 Telegram 沿用可更新的快照。
+@Create OpenCode 2026-12-15
+@Param ctx context.Context 采集上下文
+@Param source Source 来源
+@Param item sourceItem 订阅条目
+@Param now time.Time 轮询时间
+@Return err error 保存错误
 */
-func (p *Pipeline) keepItem(ctx context.Context, source Source, item sourceItem, now time.Time, articleFailures *int) error {
-	if item.Document.Text == "" && len(item.Document.Images) == 0 {
-		return nil
+func (p *Pipeline) keepItem(ctx context.Context, source Source, item sourceItem, now time.Time) error {
+	next := model.Candidate{Key: hashText(source.ID, item.ID), SourceID: source.ID, ItemID: item.ID,
+		Title: item.Title, Author: item.Author, PublishedAt: item.PublishedAt, Document: item.Document, CollectedAt: now}
+	next.Document.Official = source.Merchant != "" && source.Kind != "telegram" && source.Kind != "email"
+	if source.Kind == "rss" {
+		// 只保存订阅自带内容。图片在实际投递前下载，重复轮询不读取详情或海报。
+		link := canonicalURL(item.Document.URL)
+		next.FeedURL = &link
+		next.Key = hashText(firstText(source.Forum, source.ID), item.ID)
+		next.Hash = next.Key
+		return p.store.SaveCandidate(ctx, next)
 	}
-	// 同一论坛的多个订阅共享主题键，其余来源各自划分命名空间。键标识条目，Hash 标识内容版本。
-	identity := firstText(source.Forum, source.ID)
-	key := hashText(identity, item.ID)
-	previous, err := p.store.GetCandidate(ctx, key)
+	previous, err := p.store.GetCandidate(ctx, next.Key)
 	if err != nil {
 		return err
 	}
-	// 时间窗只限制首次发现，已入池的旧帖仍允许更新价格和库存。
-	cutoff := now.Add(-14 * 24 * time.Hour)
-	if previous.Key == "" && !item.PublishedAt.IsZero() && item.PublishedAt.Before(cutoff) {
+	if source.Kind == "telegram" && previous.Key == "" && !item.PublishedAt.IsZero() && item.PublishedAt.Before(now.Add(-14*24*time.Hour)) {
 		return nil
 	}
-	// 先算列表摘要指纹，再用正文和图片快照算最终版本；两者分别节省抓取和模型调用。
-	previewHash := hashText(hashDocument(item.Document, item.Author), source.Workflow, source.ContentSelector)
-	articleReadAt := previous.ArticleReadAt
-	articleTriedAt := previous.ArticleTriedAt
-	if (source.Kind == "rss" && source.ContentSelector != "") || source.Kind == "forum" {
-		// 按上次尝试而非上次成功限频，避免暂时被拦的帖子每轮都重试。
-		if previous.PreviewHash == previewHash && now.Sub(previous.ArticleTriedAt) < 12*time.Hour {
-			return nil
-		}
-		if *articleFailures < 2 {
-			articleTriedAt = now
-			article, err := p.collector.article(ctx, item.Document.URL, source.ContentSelector, source.allowedHosts(), item.Title)
-			if err == nil && (strings.TrimSpace(article.Text) != strings.TrimSpace(item.Title) || len(article.Images) > 0) {
-				// LET 被回复顶起时列表时间可能很新，拿到首帖时间后再做一次首次发现检查。
-				if article.PublishedAt != nil {
-					item.PublishedAt = *article.PublishedAt
-					if previous.Key == "" && item.PublishedAt.Before(cutoff) {
-						return nil
-					}
-				}
-				item.Document = article
-				articleReadAt = now
-			} else {
-				*articleFailures += 1
-			}
-		}
-		// 正文读取失败时只记录尝试时间，不能让列表摘要覆盖之前读到的完整首帖。
-		if articleReadAt.Equal(previous.ArticleReadAt) && !articleReadAt.IsZero() {
-			return p.store.MarkArticleTried(ctx, previous, articleTriedAt)
+	next.PreviewHash = hashText(hashDocument(next.Document, next.Author), source.Workflow, source.ContentSelector)
+	p.refreshImages(ctx, source, &next, previous)
+	next.Hash = hashText(hashDocument(next.Document, next.Author), source.Workflow)
+	if next.Hash == previous.Hash && next.PreviewHash == previous.PreviewHash && next.PublishedAt.Equal(previous.PublishedAt) && next.ImagesReadAt.Equal(previous.ImagesReadAt) {
+		return nil
+	}
+	return p.store.SaveCandidate(ctx, next)
+}
+
+/*
+refreshImages
+@Description 使用图片字节计算版本；临时失败只回退到同一预览的旧快照，不延长缓存。
+@Create OpenCode 2026-12-14
+@Param ctx context.Context 采集上下文
+@Param source Source 来源配置
+@Param next *model.Candidate 本轮候选
+@Param previous model.Candidate 上次持久化快照
+*/
+func (p *Pipeline) refreshImages(ctx context.Context, source Source, next *model.Candidate, previous model.Candidate) {
+	if len(next.Document.Images) == 0 {
+		return
+	}
+	cached := previous.PreviewHash == next.PreviewHash && !previous.ImagesReadAt.IsZero() && len(previous.Document.Images) > 0
+	fresh := (source.Kind == "telegram" || source.Kind == "email") && next.CollectedAt.Sub(previous.ImagesReadAt) < p.update
+	if !cached || !fresh {
+		media := next.Document
+		p.images(ctx, source, &media)
+		if len(media.Images) > 0 {
+			next.Document.Images, next.ImagesReadAt = media.Images, next.CollectedAt
+			return
 		}
 	}
-	item.Document.Official = source.Merchant != "" && source.Kind != "telegram" && source.Kind != "email"
-	// 海报可能原址换图。预览指纹含原始 URL，最终内容指纹使用下载后的图片字节。
-	// Telegram 和邮件轮询较频繁，只有预览未变且快照仍新鲜才复用。
-	var imagesReadAt time.Time
-	if len(item.Document.Images) > 0 {
-		cached := previous.PreviewHash == previewHash && !previous.ImagesReadAt.IsZero() && len(previous.Document.Images) > 0
-		if cached && (source.Kind == "telegram" || source.Kind == "email") && now.Sub(previous.ImagesReadAt) < p.update {
-			item.Document.Images = previous.Document.Images
-			imagesReadAt = previous.ImagesReadAt
-		} else {
-			media := item.Document
-			p.images(ctx, source, &media)
-			if len(media.Images) > 0 {
-				item.Document.Images = media.Images
-				imagesReadAt = now
-			} else if cached {
-				// 暂时下载失败时保留同一预览的快照，不延长缓存；没有可用快照则保留原 URL 供提取时重试。
-				item.Document.Images = previous.Document.Images
-				imagesReadAt = previous.ImagesReadAt
-			}
-		}
+	if cached {
+		next.Document.Images, next.ImagesReadAt = previous.Document.Images, previous.ImagesReadAt
 	}
-	content := hashDocument(item.Document, item.Author)
-	// 同帖跨订阅时按原来源的工作流比较版本，正文变化或原来源停用才允许接管。
-	if owner, ok := p.sourceByID[previous.SourceID]; ok && source.Forum != "" && owner.Forum == source.Forum &&
-		owner.ID != source.ID && hashText(content, owner.Workflow) == previous.Hash {
-		state, err := p.store.GetSourceProgress(ctx, owner.ID)
-		if err != nil {
-			return err
-		}
-		if !state.Disabled && !p.store.Disabled(ctx, owner.Merchant) {
-			return nil
-		}
-	}
-	newHash := hashText(content, source.Workflow)
-	collectedAt := now
-	retryAfter := time.Time{}
-	// 同版只刷新抓取元数据，保留原排队位置和退避时间；新版本则重新参与上新。
-	if newHash == previous.Hash {
-		collectedAt = previous.CollectedAt
-		retryAfter = previous.RetryAfter
-		if previewHash == previous.PreviewHash && item.PublishedAt.Equal(previous.PublishedAt) &&
-			imagesReadAt.Equal(previous.ImagesReadAt) &&
-			articleReadAt.Equal(previous.ArticleReadAt) &&
-			articleTriedAt.Equal(previous.ArticleTriedAt) {
-			return nil
-		}
-	}
-	return p.store.SaveCandidate(ctx, model.Candidate{
-		Key:            key,
-		SourceID:       source.ID,
-		ItemID:         item.ID,
-		Title:          item.Title,
-		Author:         item.Author,
-		PublishedAt:    item.PublishedAt,
-		Document:       item.Document,
-		PreviewHash:    previewHash,
-		Hash:           newHash,
-		CollectedAt:    collectedAt,
-		ImagesReadAt:   imagesReadAt,
-		ArticleReadAt:  articleReadAt,
-		ArticleTriedAt: articleTriedAt,
-		RetryAfter:     retryAfter,
-	})
 }
 
 /*

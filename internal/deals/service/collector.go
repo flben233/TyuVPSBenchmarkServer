@@ -39,9 +39,7 @@ type sourceItem struct {
 }
 
 var (
-	topicID     = regexp.MustCompile(`(?:/post-|/discussion/)([0-9]+)`)
 	textLink    = regexp.MustCompile(`https://[^\s<>"'\x60]+`)
-	vpsMention  = regexp.MustCompile(`(?i)(vps|kvm|virtual server|virtuozzo|openvz|vds|cloud server|云服务器|虚拟服务器|小鸡|年付|三网|流量|机房|内存)`)
 	nonPublicIP = []netip.Prefix{
 		netip.MustParsePrefix("100.64.0.0/10"),
 		netip.MustParsePrefix("192.0.0.0/24"),
@@ -109,7 +107,7 @@ fetch
 func (c collector) fetch(ctx context.Context, rawURL string, hosts []string) ([]byte, *url.URL, error) {
 	// 来源域名授权与页面用途分别校验；已登记域名上的登录、退订、购物车也不能作为普通采集页。
 	initial, valid := publicURL(rawURL)
-	if !valid || !slices.Contains(hosts, initial.Hostname()) || !verificationPage(initial) {
+	if !valid || !slices.Contains(hosts, initial.Hostname()) {
 		return nil, nil, errors.New("URL outside configured hosts")
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, initial.String(), nil)
@@ -121,7 +119,7 @@ func (c collector) fetch(ctx context.Context, rawURL string, hosts []string) ([]
 	client := *c.client
 	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		target, valid := publicURL(req.URL.String())
-		if len(via) >= 4 || !valid || !slices.Contains(hosts, target.Hostname()) || !verificationPage(target) {
+		if len(via) >= 4 || !valid || !slices.Contains(hosts, target.Hostname()) {
 			return errors.New("redirect outside configured hosts")
 		}
 		return nil
@@ -147,7 +145,7 @@ func (c collector) fetch(ctx context.Context, rawURL string, hosts []string) ([]
 
 /*
 items
-@Description 按来源选择解析器，公告订阅可通过静态索引补齐漏项。
+@Description 订阅统一读 RSS/Atom，频道按 Telegram 游标读取。
 @Create ShirakawaTyu 2026-12-09 23:51:40
 @Param ctx context.Context 请求上下文和取消信号
 @Param source Source 当前来源配置
@@ -158,46 +156,16 @@ items
 */
 func (c collector) items(ctx context.Context, source Source, cursor string) ([]sourceItem, string, error) {
 	data, base, err := c.fetch(ctx, source.URL, source.allowedHosts())
-	if source.IndexURL != "" {
-		// 优先保留订阅声明的日期。静态索引只按规范化 URL 补漏，不从路径猜发布时间。
-		var items []sourceItem
-		if err == nil {
-			items, err = feedItems(data, base, source)
-		}
-		seen := map[string]bool{}
-		for i := range items {
-			items[i].ID = canonicalURL(items[i].Document.URL)
-			seen[items[i].ID] = true
-		}
-		// 订阅与索引任一有可用条目即可继续，两个入口都没有结果时保留旧游标。
-		index, u, indexErr := c.fetch(ctx, source.IndexURL, source.allowedHosts())
-		if indexErr == nil {
-			var links []sourceItem
-			links, indexErr = forumItems(index, u, source)
-			for _, item := range links {
-				if !seen[item.ID] {
-					items = append(items, item)
-				}
-			}
-		}
-		if len(items) == 0 {
-			return nil, cursor, errors.Join(err, indexErr)
-		}
-		return items, firstItemID(items, cursor), nil
-	}
 	if err != nil {
 		return nil, cursor, err
 	}
-	// RSS 和论坛重读列表以发现编辑；Telegram 用旧游标决定是否向前翻页。
+	// RSS 只保存首次出现的条目；Telegram 用旧游标决定是否向前翻页。
 	switch source.Kind {
 	case "rss":
-		items, err := feedItems(data, base, source)
+		items, err := feedItems(data, base)
 		return items, firstItemID(items, cursor), err
 	case "telegram":
 		return c.telegram(ctx, source, data, base, cursor)
-	case "forum":
-		items, err := forumItems(data, base, source)
-		return items, firstItemID(items, cursor), err
 	default:
 		return nil, cursor, errors.New("unsupported feed source")
 	}
@@ -235,7 +203,6 @@ type feedEntry struct {
 	Summary     string     `xml:"summary"`     // Atom 摘要
 	Content     string     `xml:"content"`     // Atom 正文
 	Encoded     string     `xml:"encoded"`     // RSS 扩展正文
-	Categories  []string   `xml:"category"`    // 订阅分类
 	Creator     string     `xml:"creator"`     // RSS 创建者
 	Author      string     `xml:"author>name"` // 原文发布账号
 	PubDate     string     `xml:"pubDate"`     // RSS 发布日期原文
@@ -244,15 +211,14 @@ type feedEntry struct {
 
 /*
 feedItems
-@Description 解析 RSS 和 Atom，过滤分类并保留来源声明的发布时间。
+@Description 解析 RSS 和 Atom，保留订阅提供的发布时间。
 @Create ShirakawaTyu 2026-12-09 23:51:40
 @Param data []byte 原始响应内容
 @Param base *url.URL 页面最终地址，用于解析相对链接
-@Param source Source 当前来源配置
 @Return items []sourceItem 解析成功的候选条目
 @Return err error 失败原因，成功为 nil
 */
-func feedItems(data []byte, base *url.URL, source Source) ([]sourceItem, error) {
+func feedItems(data []byte, base *url.URL) ([]sourceItem, error) {
 	// 两种订阅格式共用条目解析逻辑，根节点用于排除错误页。
 	var feed struct {
 		XMLName xml.Name    // rss 或 feed
@@ -265,15 +231,9 @@ func feedItems(data []byte, base *url.URL, source Source) ([]sourceItem, error) 
 	if feed.XMLName.Local != "rss" && feed.XMLName.Local != "feed" {
 		return nil, errors.New("not an RSS or Atom feed")
 	}
-	// 分类白名单在请求详情前过滤，减少与目标板块无关的访问。
 	items := make([]sourceItem, 0)
 	for _, entry := range append(feed.Items, feed.Entries...) {
-		if len(source.Categories) > 0 && !slices.ContainsFunc(entry.Categories, func(category string) bool {
-			return slices.Contains(source.Categories, strings.ToLower(strings.TrimSpace(category)))
-		}) {
-			continue
-		}
-		// Atom 的 self 等链接可能指向订阅自身；只接受正文链接，且必须属于来源站点。
+		// Atom 的 self 等链接可能指向订阅自身；只接受正文链接。
 		var link string
 		for _, candidate := range entry.Links {
 			if candidate.Rel == "" || candidate.Rel == "alternate" {
@@ -283,8 +243,10 @@ func feedItems(data []byte, base *url.URL, source Source) ([]sourceItem, error) 
 				}
 			}
 		}
+		// 有的订阅只在 GUID/Atom ID 中提供原文地址。
+		link = firstText(link, entry.GUID, entry.ID)
 		parsed, valid := publicURL(link)
-		if !valid || !slices.Contains(source.allowedHosts(), parsed.Hostname()) {
+		if !valid {
 			continue
 		}
 		// 优先取内嵌全文，缺失时使用摘要。相对链接以文章地址而非订阅地址解析。
@@ -295,58 +257,10 @@ func feedItems(data []byte, base *url.URL, source Source) ([]sourceItem, error) 
 		}
 		title := strings.TrimSpace(html.UnescapeString(entry.Title))
 		content := makeDocument(parsed, title, document.Find("body"))
-		// 仅对论坛做粗筛，纯海报可能包含全部价格信息，留到图文提取阶段判断。
-		if source.Forum != "" && !vpsMention.MatchString(content.Text) && len(content.Images) == 0 && !discountText.MatchString(content.Text) {
-			continue
-		}
 		items = append(items, sourceItem{
-			ID: itemID(link, firstText(entry.GUID, entry.ID)), Title: title, Author: firstText(entry.Creator, entry.Author),
+			ID: firstText(entry.GUID, entry.ID, canonicalURL(link)), Title: title, Author: firstText(entry.Creator, entry.Author),
 			PublishedAt: parseDate(firstText(entry.Published, entry.PubDate)), Document: content,
 		})
-	}
-	return items, nil
-}
-
-/*
-forumItems
-@Description 从主题列表或公告索引提取允许域名下的链接并去重。
-@Create ShirakawaTyu 2026-12-09 23:51:40
-@Param data []byte 原始响应内容
-@Param base *url.URL 页面最终地址，用于解析相对链接
-@Param source Source 当前来源配置
-@Return items []sourceItem 解析成功的候选条目
-@Return err error 失败原因，成功为 nil
-*/
-func forumItems(data []byte, base *url.URL, source Source) ([]sourceItem, error) {
-	page, err := goquery.NewDocumentFromReader(bytes.NewReader(data))
-	if err != nil {
-		return nil, err
-	}
-	items := make([]sourceItem, 0)
-	// 同一主题可能有标题、置顶等多个链接。列表只建一次摘要，正文由 keepItem 按需补取。
-	seen := make(map[string]bool)
-	page.Find(firstText(source.ItemSelector, `a[href*="/post-"], a[href*="/discussion/"]`)).Each(func(_ int, item *goquery.Selection) {
-		href, _ := item.Attr("href")
-		link := resolveLink(base, href)
-		title := strings.TrimSpace(item.Text())
-		target, valid := publicURL(link)
-		if !valid || !slices.Contains(source.allowedHosts(), target.Hostname()) || title == "" {
-			return
-		}
-		id := itemID(link, "")
-		if seen[id] {
-			return
-		}
-		seen[id] = true
-		post := sourceItem{ID: id, Title: title, Document: model.Document{URL: link, Text: title}}
-		if source.IndexURL != "" {
-			post.PublishedAt = parseDate(item.Find("time[datetime]").First().AttrOr("datetime", ""))
-		}
-		items = append(items, post)
-	})
-	// 列表连一个可读主题都没有时视作解析异常，避免把拦截页误认成采集成功。
-	if len(items) == 0 {
-		return nil, errors.New("forum list contains no readable topics")
 	}
 	return items, nil
 }
@@ -415,46 +329,6 @@ func (c collector) telegram(ctx context.Context, source Source, data []byte, bas
 		}
 	}
 	return items, newCursor, nil
-}
-
-/*
-article
-@Description 提取正文；LET 仅从首帖头部读取创建时间，避免回复顶帖造成误判。
-@Create ShirakawaTyu 2026-12-09 23:51:40
-@Param ctx context.Context 请求上下文和取消信号
-@Param rawURL string 目标地址
-@Param selector string 正文 CSS 选择器
-@Param hosts []string 允许访问的域名集合
-@Param title string 来源给出的标题
-@Return doc model.Document 可引用的证据快照
-@Return err error 失败原因，成功为 nil
-*/
-func (c collector) article(ctx context.Context, rawURL, selector string, hosts []string, title string) (model.Document, error) {
-	data, base, err := c.fetch(ctx, rawURL, hosts)
-	if err != nil {
-		return model.Document{}, err
-	}
-	page, err := goquery.NewDocumentFromReader(bytes.NewReader(data))
-	if err != nil {
-		return model.Document{}, err
-	}
-	// 显式选择器失效应上报，不能回退整页把评论、推荐或页脚当成首帖证据。
-	selected := page.Find(firstText(selector, "main, article, #products")).First()
-	if selected.Length() == 0 && selector == "" {
-		selected = page.Find("body")
-	}
-	if selected.Length() == 0 {
-		return model.Document{}, errors.New("article content not found")
-	}
-	document := makeDocument(base, title, selected)
-	if base.Hostname() == "lowendtalk.com" || base.Hostname() == "www.lowendtalk.com" {
-		// Vanilla 的主题头才是首帖创建时间，页面其他时间可能来自最近回复或编辑。
-		created := page.Find(".ItemDiscussion").First().Find(".DateCreated time[datetime]").First()
-		if posted := parseDate(created.AttrOr("datetime", "")); !posted.IsZero() {
-			document.PublishedAt = &posted
-		}
-	}
-	return document, nil
 }
 
 /*
@@ -557,49 +431,6 @@ func resolveLink(base *url.URL, raw string) string {
 		return ""
 	}
 	return parsed.String()
-}
-
-/*
-itemID
-@Description 优先按论坛主题编号去重，无主题号时回退到来源 ID 或规范链接。
-@Create ShirakawaTyu 2026-12-09 23:51:40
-@Param link string 待解析或核验的链接
-@Param fallback string 无可用标识时的备选值
-@Return id string 用于候选去重的条目标识
-*/
-func itemID(link, fallback string) string {
-	// 论坛主题数字 ID 比订阅 GUID 和可变标题路径更稳定，便于多条订阅共享候选。
-	parsed, err := url.Parse(link)
-	if err == nil {
-		if match := topicID.FindStringSubmatch(parsed.Path); len(match) > 1 {
-			return match[1]
-		}
-	}
-	return firstText(fallback, canonicalURL(link))
-}
-
-/*
-verificationPage
-@Description 排除结算、账户和带操作参数的地址，仅供普通只读访问。
-@Create ShirakawaTyu 2026-12-09 23:51:40
-@Param link *url.URL 页面最终地址，用于解析相对链接
-@Return allowed bool 是否允许普通只读抓取
-*/
-func verificationPage(link *url.URL) bool {
-	// 可展示的购买链接未必能主动访问。购物车只允许走授权试券路径，不能混入通用抓取。
-	path := strings.ToLower(link.Path)
-	for _, part := range []string{"/aff.", "checkout", "/cart", "/basket", "logout", "unsubscribe", "payment", "/login", "/register", "/order/submit"} {
-		if strings.Contains(path, part) {
-			return false
-		}
-	}
-	// 一些站点把操作或身份信息放在查询参数而非路径里，两处都需排除。
-	for k := range link.Query() {
-		if slices.Contains([]string{"action", "a", "aff", "affiliate", "token", "session", "password"}, strings.ToLower(k)) {
-			return false
-		}
-	}
-	return true
 }
 
 /*

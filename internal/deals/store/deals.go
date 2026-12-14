@@ -84,32 +84,78 @@ saveOffer
 @Return err error 失败原因，成功为 nil
 */
 func (s *Store) saveOffer(tx *gorm.DB, item model.OfferWithEvidence) error {
-	o := item.Record
-	now := o.ChangedAt
+	o := &item.Record
 	// 社区来源可能没有绑定商家，需要对提取后确定的商家再检查一次停用开关。
 	var vendor model.Vendor
 	if o.MerchantID != "" {
 		if err := tx.Where("id = ?", o.MerchantID).Limit(1).Find(&vendor).Error; err != nil {
 			return err
 		}
-		if vendor.Disabled || item.Host != "" && vendor.ID != "" && strings.TrimPrefix(vendor.Host, "www.") != strings.TrimPrefix(item.Host, "www.") {
+		if vendor.Disabled || item.Host != "" && vendor.ID != "" && model.SiteRoot(vendor.Host) != model.SiteRoot(item.Host) {
 			return nil
 		}
 		if vendor.ID != "" {
 			o.Merchant = vendor.Name
 		}
 	}
-	// 先按跨来源的活动键归并，再在该活动内匹配套餐，避免不同期次互相覆盖。
+	// 先确定活动和商家，再在活动内匹配套餐。所有写入仍由 Publish 一次提交。
+	c, err := s.offerCampaign(tx, &item)
+	if err != nil || c == nil {
+		return err
+	}
+	if err := rememberVendor(tx, vendor, c, item.Host, item.Discovered); err != nil {
+		return err
+	}
+	o.CampaignID = c.ID
+	matches, err := matchOffers(tx, *o)
+	if err != nil || len(matches) > 1 || (len(matches) == 0 && o.Key == "") {
+		return err
+	}
+	// 弱证据仍挂到已匹配的套餐，但不改变报价、活动状态或比价历史。
+	now := o.ChangedAt
+	if len(matches) == 0 || mergeOffer(o, matches[0]) {
+		if err := tx.Save(o).Error; err != nil {
+			return err
+		}
+		if err := updateCampaign(tx, c, *o, now); err != nil {
+			return err
+		}
+		if err := recordPrice(tx, *o, item.Evidence.Kind, c.Method); err != nil {
+			return err
+		}
+	}
+	// 来源记录挂到套餐 ID，而非活动 ID。同一份官网报价可同时保留引导到它的社区原帖。
+	for _, e := range append(item.Additional, item.Evidence) {
+		e.DealID = o.ID
+		if err := tx.Clauses(clause.OnConflict{UpdateAll: true}).Create(&e).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+/*
+offerCampaign
+@Description 按现用键和历史键确定活动；过期、倒序或无权恢复的报价不参与归并。
+@Create OpenCode 2026-12-14
+@Param tx *gorm.DB 发布事务
+@Param item *model.OfferWithEvidence 命中历史活动时同步沿用其套餐键
+@Return campaign *model.Campaign 可更新的活动，nil 表示忽略
+@Return err error 数据库错误
+*/
+func (s *Store) offerCampaign(tx *gorm.DB, item *model.OfferWithEvidence) (*model.Campaign, error) {
+	o := &item.Record
+	now := o.ChangedAt
 	var c model.Campaign
 	if err := tx.Where("key = ?", item.CampaignKey).Limit(1).Find(&c).Error; err != nil {
-		return err
+		return nil, err
 	}
 	for _, old := range item.Previous {
 		if c.ID != 0 {
 			break
 		}
 		if err := tx.Where("key = ? AND merchant_id = ?", old.Campaign, o.MerchantID).Limit(1).Find(&c).Error; err != nil {
-			return err
+			return nil, err
 		}
 		if c.ID != 0 {
 			o.Key, o.PlanKey = old.Offer, old.Plan
@@ -118,41 +164,60 @@ func (s *Store) saveOffer(tx *gorm.DB, item model.OfferWithEvidence) error {
 	if c.ID == 0 {
 		// 仅含商品 ID 的状态通知和已结束的活动只能更新历史记录，不能据此创建新活动。
 		if o.Key == "" || o.Availability == "expired" || (o.ExpiresAt != nil && !o.ExpiresAt.After(now)) {
-			return nil
+			return nil, nil
 		}
 		// 首次发现即启动隐藏和停追计时。是否真正核验过由 Verified 单独表示。
 		c = model.Campaign{Key: item.CampaignKey, Title: item.Title, Merchant: o.Merchant, MerchantID: o.MerchantID, FirstSeen: now, Confirmed: now, Changed: now, State: model.Active, NextCheck: now.Add(s.Recheck)}
-		if err := tx.Create(&c).Error; err != nil {
-			return err
-		}
+		return &c, tx.Create(&c).Error
 	}
 	// 旧帖重发不能复活终态，也不能用早于最近核验的消息或未经核验的补货传言覆盖复查。
-	if c.Terminal() {
-		return nil
+	older := c.Checked != nil && c.Verified != nil && o.OffersSeenAt.Before(*c.Verified)
+	unverifiedRestock := c.State == model.Stock && o.VerifiedAt == nil && !model.IsInactive(o.Availability)
+	if c.Terminal() || older || unverifiedRestock {
+		return nil, nil
 	}
-	if c.Checked != nil && c.Verified != nil && o.OffersSeenAt.Before(*c.Verified) {
-		return nil
-	}
-	if c.State == model.Stock && o.VerifiedAt == nil && !model.IsInactive(o.Availability) {
-		return nil
-	}
-	if item.Host != "" && vendor.ID == "" {
+	return &c, nil
+}
+
+/*
+rememberVendor
+@Description 记录新商家和候选域名，不授予官网权限。
+@Create OpenCode 2026-12-14
+@Param tx *gorm.DB 发布事务
+@Param vendor model.Vendor 已有档案或零值
+@Param c *model.Campaign 已匹配的活动，保留原商家名称
+@Param host string 自动登记主机
+@Param discovered string 候选附加主机
+@Return err error 数据库错误
+*/
+func rememberVendor(tx *gorm.DB, vendor model.Vendor, c *model.Campaign, host, discovered string) error {
+	if host != "" && vendor.ID == "" {
 		// 只有通过来源归属校验的未知商家才带 Host。自动登记绝不能更新已有商家的人工设置。
-		vendor = model.Vendor{ID: c.MerchantID, Name: c.Merchant, Host: item.Host}
+		vendor = model.Vendor{ID: c.MerchantID, Name: c.Merchant, Host: host}
 		if err := tx.Create(&vendor).Error; err != nil {
 			return err
 		}
 	}
 	// 观察值不写入授权域名，且限制单商家候选数。
-	if item.Discovered != "" && vendor.ID != "" && len(vendor.Discovered) < 32 && !slices.Contains(vendor.Discovered, item.Discovered) {
-		vendor.Discovered = append(vendor.Discovered, item.Discovered)
-		if err := tx.Model(&vendor).Select("Discovered").Updates(&vendor).Error; err != nil {
-			return err
-		}
+	if discovered != "" && vendor.ID != "" && len(vendor.Discovered) < 32 && !slices.Contains(vendor.Discovered, discovered) {
+		vendor.Discovered = append(vendor.Discovered, discovered)
+		return tx.Model(&vendor).Select("Discovered").Updates(&vendor).Error
 	}
-	o.CampaignID = c.ID
+	return nil
+}
+
+/*
+matchOffers
+@Description 在同一活动内查找可复用套餐，保留第二条匹配用于识别歧义。
+@Create OpenCode 2026-12-14
+@Param tx *gorm.DB 发布事务
+@Param o model.Offer 带活动 ID 的报价
+@Return matches []model.Offer 至多两条候选
+@Return err error 数据库错误
+*/
+func matchOffers(tx *gorm.DB, o model.Offer) ([]model.Offer, error) {
 	var matches []model.Offer
-	q := tx.Where("campaign_id = ?", c.ID)
+	q := tx.Where("campaign_id = ?", o.CampaignID)
 	if o.Key == "" || o.Terms.BillingMonths == nil && o.Availability == "sold_out" && o.ProductID != "" {
 		// 缺少账期的状态通知只能按商品和可选地区查找，下面要求唯一命中。
 		q = q.Where("product_id = ?", o.ProductID)
@@ -165,88 +230,91 @@ func (s *Store) saveOffer(tx *gorm.DB, item model.OfferWithEvidence) error {
 	}
 	// 只需要区分零条、唯一命中和有歧义三种情况。有歧义时不能猜测要更新哪个套餐。
 	if err := q.Limit(2).Find(&matches).Error; err != nil {
-		return err
+		return nil, err
 	}
 	// 首次只看到售罄卡片时没有账期。补货后的第一份完整报价应复用该明细，避免留下永久缺货的副本。
 	if len(matches) == 0 && o.Terms.BillingMonths != nil && o.Terms.Price != "" && !model.IsInactive(o.Availability) {
 		if err := tx.Where(`campaign_id = ? AND availability = 'sold_out' AND billing_months IS NULL
 			AND price = '' AND plan = ? AND region = ? AND (product_id = '' OR product_id = ? OR ? = '')`,
-			c.ID, o.Terms.Plan, o.Terms.Region, o.ProductID, o.ProductID).Limit(2).Find(&matches).Error; err != nil {
-			return err
+			o.CampaignID, o.Terms.Plan, o.Terms.Region, o.ProductID, o.ProductID).Limit(2).Find(&matches).Error; err != nil {
+			return nil, err
 		}
 	}
-	if len(matches) > 1 || (len(matches) == 0 && o.Key == "") {
-		return nil
-	}
-	var old model.Offer
-	if len(matches) == 1 {
-		old = matches[0]
-	}
-	// 新证据必须同时满足等级不降低、时间不倒退才可覆盖报价。其余可信来源仍在末尾挂到原套餐。
+	return matches, nil
+}
+
+/*
+mergeOffer
+@Description 绑定已有套餐 ID，只有证据不降级且不倒序时才合并报价。
+@Create OpenCode 2026-12-14
+@Param o *model.Offer 本次报价
+@Param old model.Offer 唯一匹配的历史套餐
+@Return replace bool 是否写入报价及比价历史
+*/
+func mergeOffer(o *model.Offer, old model.Offer) bool {
 	o.ID = old.ID
-	if old.ID == 0 || (o.EvidenceRank >= old.EvidenceRank && !o.OffersSeenAt.Before(old.OffersSeenAt)) {
-		if old.ID != 0 {
-			// 保留稳定键和已有商品信息；状态通知没有价格时，不用残缺条款擦掉原报价。
-			o.Key = old.Key
-			o.PlanKey = cmp.Or(o.PlanKey, old.PlanKey)
-			// 历史商品标识参与比价键。同一商品新增识别线索时保留旧标识，避免截断价格历史。
-			o.ProductID = cmp.Or(old.ProductID, o.ProductID)
-			o.Terms.PurchaseURL = cmp.Or(o.Terms.PurchaseURL, old.Terms.PurchaseURL)
-			if o.Availability == "unknown" {
-				o.Availability = old.Availability
-			}
-			if o.Terms.Price == "" && old.Terms.Price != "" {
-				o.Terms = old.Terms
-				o.PlanKey = old.PlanKey
-			}
-			// 重复核验可以刷新确认时间，但不能让内容未变的活动反复排到列表顶部。
-			if reflect.DeepEqual(o.Terms, old.Terms) && o.Availability == old.Availability {
-				o.ChangedAt = old.ChangedAt
-			}
-		}
-		if err := tx.Save(&o).Error; err != nil {
-			return err
-		}
-		if o.ChangedAt.After(c.Changed) {
-			c.Changed = o.ChangedAt
-		}
-		// 新鲜的官网证据能恢复暂时隐藏的活动。普通转载不会延长未核验活动的展示期限。
-		if o.VerifiedAt != nil && (c.Checked == nil || !o.OffersSeenAt.Before(*c.Checked)) {
-			c.Verified = o.VerifiedAt
-			c.Method = "website"
-			c.Confirmed = now
-			if c.State == model.Hidden {
-				c.State = model.Active
-			}
-		}
-		// 已核验活动的截止时间只接受核验过的更新。普通社区消息无权直接结束整场活动。
-		if o.ExpiresAt != nil && (c.Verified == nil || o.VerifiedAt != nil) {
-			c.ExpiresAt = o.ExpiresAt
-		}
-		if o.Availability == "expired" && o.EvidenceRank >= 2 {
-			c.State = model.Ended
-			c.Reason = "活动已结束"
-		}
-		// 先汇总库存再递增修订号，使使用旧套餐快照的在途复查结果失效。
-		if err := refreshStock(tx, &c); err != nil {
-			return err
-		}
-		c.Revision++
-		if err := tx.Save(&c).Error; err != nil {
-			return err
-		}
-		if err := recordPrice(tx, o, item.Evidence.Kind, c.Method); err != nil {
-			return err
+	if o.EvidenceRank < old.EvidenceRank || o.OffersSeenAt.Before(old.OffersSeenAt) {
+		return false
+	}
+	// 保留稳定键和已有商品信息；状态通知没有价格时，不用残缺条款擦掉原报价。
+	o.Key = old.Key
+	o.PlanKey = cmp.Or(o.PlanKey, old.PlanKey)
+	// 历史商品标识参与比价键。同一商品新增识别线索时保留旧标识，避免截断价格历史。
+	o.ProductID = cmp.Or(old.ProductID, o.ProductID)
+	o.Terms.PurchaseURL = cmp.Or(o.Terms.PurchaseURL, old.Terms.PurchaseURL)
+	if o.Availability == "unknown" {
+		o.Availability = old.Availability
+	}
+	if o.Terms.Price == "" && old.Terms.Price != "" {
+		o.Terms = old.Terms
+		o.PlanKey = old.PlanKey
+		o.AffiliateURL, o.AffiliateVersion = old.AffiliateURL, old.AffiliateVersion
+	}
+	// 重复核验可以刷新确认时间，但不能让内容未变的活动反复排到列表顶部。
+	if reflect.DeepEqual(o.Terms, old.Terms) && o.Availability == old.Availability {
+		o.ChangedAt = old.ChangedAt
+	}
+	return true
+}
+
+/*
+updateCampaign
+@Description 用已写入的报价更新活动有效期、库存和修订号。
+@Create OpenCode 2026-12-14
+@Param tx *gorm.DB 发布事务
+@Param c *model.Campaign 所属活动
+@Param o model.Offer 已合并的套餐
+@Param now time.Time 本次观察时间，独立于套餐的最后变化时间
+@Return err error 活动写入错误
+*/
+func updateCampaign(tx *gorm.DB, c *model.Campaign, o model.Offer, now time.Time) error {
+	if o.ChangedAt.After(c.Changed) {
+		c.Changed = o.ChangedAt
+	}
+	// 新鲜的官网证据能恢复暂时隐藏的活动。普通转载不会延长未核验活动的展示期限。
+	if o.VerifiedAt != nil && (c.Checked == nil || !o.OffersSeenAt.Before(*c.Checked)) {
+		c.Verified = o.VerifiedAt
+		c.Method = "website"
+		c.Confirmed = now
+		c.ReviewFailures = 0
+		if c.State == model.Hidden {
+			c.State = model.Active
 		}
 	}
-	// 来源记录挂到套餐 ID，而非活动 ID。同一份官网报价可同时保留引导到它的社区原帖。
-	for _, e := range append(item.Additional, item.Evidence) {
-		e.DealID = o.ID
-		if err := tx.Clauses(clause.OnConflict{UpdateAll: true}).Create(&e).Error; err != nil {
-			return err
-		}
+	// 已核验活动的截止时间只接受核验过的更新。普通社区消息无权直接结束整场活动。
+	if o.ExpiresAt != nil && (c.Verified == nil || o.VerifiedAt != nil) {
+		c.ExpiresAt = o.ExpiresAt
 	}
-	return nil
+	if o.Availability == "expired" && o.EvidenceRank >= 2 {
+		c.State = model.Ended
+		c.Reason = "活动已结束"
+	}
+	// 先汇总库存再递增修订号，使使用旧套餐快照的在途复查结果失效。
+	if err := refreshStock(tx, c); err != nil {
+		return err
+	}
+	c.Revision++
+	return tx.Save(c).Error
 }
 
 /*
@@ -356,9 +424,26 @@ func (s *Store) ListCampaigns(ctx context.Context, f request.ListDealsRequest, n
 	}
 	// 查询时再次检查截止时间和隐藏窗口，即使分钟任务还没推进状态也不展示过期活动。
 	q = db.Model(&model.Campaign{}).Where("state = ? AND (expires_at IS NULL OR expires_at > ?) AND confirmed > ? AND id IN (?)", model.Active, now.UTC(), now.UTC().Add(-s.HideAfter), q.Select("campaign_id"))
-	if f.Source != "" {
+	return campaignPage(db, q, f.Source, f.Page, f.PageSize)
+}
+
+/*
+campaignPage
+@Description 在调用方的可见范围内按来源过滤、计数并稳定分页。
+@Create OpenCode 2026-12-14
+@Param db *gorm.DB 查询连接
+@Param q *gorm.DB 已限定范围的活动查询
+@Param source string 证据类型
+@Param page int 页码
+@Param size int 每页活动数
+@Return rows []model.Campaign 活动摘要
+@Return total int64 总数
+@Return err error 查询错误
+*/
+func campaignPage(db, q *gorm.DB, source string, page, size int) ([]model.Campaign, int64, error) {
+	if source != "" {
 		// 来源筛选按活动判断：任一套餐具备该来源证据即可，展示时仍加载整场活动。
-		ids := db.Model(&model.SourceEvidence{}).Select("deal_id").Where("kind = ?", f.Source)
+		ids := db.Model(&model.SourceEvidence{}).Select("deal_id").Where("kind = ?", source)
 		q = q.Where("id IN (?)", db.Model(&model.Offer{}).Select("campaign_id").Where("id IN (?)", ids))
 	}
 	// 总数和分页共享筛选条件，变化时间相同时用 ID 保证顺序稳定。
@@ -367,7 +452,7 @@ func (s *Store) ListCampaigns(ctx context.Context, f request.ListDealsRequest, n
 		return nil, 0, err
 	}
 	var rows []model.Campaign
-	err := q.Order("changed DESC, id DESC").Offset((f.Page - 1) * f.PageSize).Limit(f.PageSize).Find(&rows).Error
+	err := q.Order("changed DESC, id DESC").Offset((page - 1) * size).Limit(size).Find(&rows).Error
 	return rows, total, err
 }
 

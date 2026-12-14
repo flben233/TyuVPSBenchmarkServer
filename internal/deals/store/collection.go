@@ -87,8 +87,43 @@ func (s *Store) GetCandidate(ctx context.Context, key string) (model.Candidate, 
 }
 
 /*
+BackfillFeedURLs
+@Description 按历史原文地址补齐 RSS 去重键，不覆盖候选内容和处理进度。
+@Create OpenCode 2026-12-15
+@Param ctx context.Context 启动上下文
+@Param ids []string 历史订阅来源
+@Param canonical func(string) string 与首次入池相同的地址规范化函数
+@Return err error 读取或写入错误
+*/
+func (s *Store) BackfillFeedURLs(ctx context.Context, ids []string, canonical func(string) string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	// 旧订阅可能有多个主题键指向相同 URL，保留最早一条作为去重依据。
+	var rows []struct {
+		Key string // 历史候选键
+		URL string // 订阅原帖地址
+	}
+	db := s.db.WithContext(ctx)
+	if err := db.Model(&model.Candidate{}).Select("key, json_extract(document, '$.url') AS url").
+		Where("source_id IN ? AND feed_url IS NULL", ids).Order("collected_at, key").Scan(&rows).Error; err != nil || len(rows) == 0 {
+		return err
+	}
+	return db.Transaction(func(tx *gorm.DB) error {
+		for _, row := range rows {
+			if link := canonical(row.URL); link != "" {
+				if err := tx.Exec("UPDATE OR IGNORE deals_candidates SET feed_url=? WHERE key=?", link, row.Key).Error; err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+}
+
+/*
 SaveCandidate
-@Description 内容变化才重置重试时间，防止摘要覆盖已读取的首帖。
+@Description 对可编辑来源仅在内容变化时重置重试时间。
 @Create ShirakawaTyu 2026-12-09 23:51:40
 @Param ctx context.Context 请求上下文和取消信号
 @Param candidate model.Candidate 当前候选及其内容版本
@@ -96,10 +131,14 @@ SaveCandidate
 @Modify description 刷新图片快照时间时保留未变内容的重试与发布状态。
 */
 func (s *Store) SaveCandidate(ctx context.Context, candidate model.Candidate) error {
+	// 同一订阅 ID 或同一规范原帖地址，多个来源并发到达也只允许首次写入。
+	if candidate.FeedURL != nil {
+		return s.db.WithContext(ctx).Clauses(clause.OnConflict{DoNothing: true}).Create(&candidate).Error
+	}
 	// 采集端只写所见版本 Hash。ProcessedHash 由发布事务推进，不能被并发采集的旧快照回写。
 	updates := clause.AssignmentColumns([]string{
 		"source_id", "item_id", "title", "author", "published_at", "document",
-		"preview_hash", "hash", "article_read_at", "article_tried_at", "images_read_at",
+		"preview_hash", "hash", "images_read_at",
 	})
 	// 同帖可能由不同订阅同时发现，最终以写入时的数据库版本决定是否重置排队时间。
 	updates = append(updates,
@@ -108,29 +147,9 @@ func (s *Store) SaveCandidate(ctx context.Context, candidate model.Candidate) er
 		clause.Assignment{Column: clause.Column{Name: "retry_after"}, Value: gorm.Expr(
 			"CASE WHEN deals_candidates.hash = excluded.hash THEN deals_candidates.retry_after ELSE excluded.retry_after END")},
 	)
-	// 已有完整首帖时，迟到的纯摘要不能覆盖它。
 	return s.db.WithContext(ctx).Clauses(clause.OnConflict{
-		Columns:   []clause.Column{{Name: "key"}},
-		DoUpdates: updates,
-		Where: clause.Where{Exprs: []clause.Expression{gorm.Expr(
-			"(deals_candidates.article_read_at = ? OR excluded.article_read_at <> ?)", time.Time{}, time.Time{},
-		)}},
+		Columns: []clause.Column{{Name: "key"}}, DoUpdates: updates,
 	}).Create(&candidate).Error
-}
-
-/*
-MarkArticleTried
-@Description 只更新尝试时间，避免读取失败时覆盖上次有效正文。
-@Create ShirakawaTyu 2026-12-09 23:51:40
-@Param ctx context.Context 请求上下文和取消信号
-@Param candidate model.Candidate 当前候选及其内容版本
-@Param at time.Time 正文尝试时间
-@Return err error 失败原因，成功为 nil
-*/
-func (s *Store) MarkArticleTried(ctx context.Context, candidate model.Candidate, at time.Time) error {
-	return s.db.WithContext(ctx).Model(&model.Candidate{}).
-		Where("key = ? AND hash = ?", candidate.Key, candidate.Hash).
-		Update("article_tried_at", at).Error
 }
 
 /*
@@ -146,10 +165,14 @@ ListPendingCandidates
 @Modify description 查询前排除在途正式任务已占用的候选。
 */
 func (s *Store) ListPendingCandidates(ctx context.Context, cutoff, now time.Time, limit int) ([]model.Candidate, error) {
-	// cutoff 限定本批收录范围，now 判断退避是否结束。先排除占用再 LIMIT，避免慢任务挤满名额。
+	// 先排除停用来源、停用商家的绑定来源和已占用候选，再分页；重新启用无需等候退避。
 	var candidates []model.Candidate
 	err := s.db.WithContext(ctx).
 		Where("processed_hash <> hash AND collected_at <= ? AND retry_after <= ?", cutoff, now.UTC()).
+		Where(`source_id NOT IN (
+			SELECT source_id FROM deals_source_progress WHERE disabled
+			UNION ALL SELECT binding.value FROM deals_vendors v, json_each(v.sources) binding WHERE v.disabled
+		)`).
 		Where("key NOT IN (?)", s.db.Model(&model.TaskClaim{}).Select("key")).
 		Order("collected_at, published_at DESC, key").Limit(limit).Find(&candidates).Error
 	return candidates, err

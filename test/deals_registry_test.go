@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -131,7 +132,6 @@ func TestDealsRegistryUpload(t *testing.T) {
 		`{}`, initial + empty,
 		strings.Replace(initial, ".card", "[", 1),
 		strings.Replace(initial, "item_selector", "itemselector", 1),
-		strings.Replace(initial, `"browser":true`, `"cart":true`, 1),
 		strings.Replace(initial, `"merchant":"shop"`, `"cart":true,"forum":"shared"`, 1),
 		strings.Replace(initial, `"hosts":`, `"public_params":["session_id"],"hosts":`, 1),
 		strings.Replace(initial, `["shop.test"]`, `["shop.test","other.test"]`, 1),
@@ -215,7 +215,7 @@ func TestDealsRegistryUpload(t *testing.T) {
 	if err := db.First(&campaign).Error; err != nil {
 		t.Fatal(err)
 	}
-	rule := &model.AffiliateRule{ProductParam: "pid", Parameter: "aff", Value: "ours", ExampleProduct: "https://shop.test/p?pid=2", ExampleResult: "https://shop.test/p?pid=2&aff=ours"}
+	rule := &model.AffiliateRule{URL: "https://shop.test/p?pid=2&aff=ours", Rule: "保留商品编号替换 aff"}
 	manage(request.Manage{Action: "profile", Key: "shop", Merchant: "Renamed", Affiliate: rule, Hosts: []string{"cart.shop.test"}, Aliases: []string{"Store"}, ForumAccounts: map[string][]string{"let": {"shop"}}})
 	if err := service.Manage(ctx, 22, request.Manage{Action: "profile", Key: "ai", Merchant: "Other", Hosts: []string{"cart.shop.test"}}); err == nil {
 		t.Fatal("accepted conflicting host")
@@ -235,6 +235,43 @@ func TestDealsRegistryUpload(t *testing.T) {
 	}
 	if err := db.First(&campaign, campaign.ID).Error; err != nil || campaign.MerchantID != "shop" || campaign.Merchant != "Renamed" {
 		t.Fatalf("lost original campaign: %+v %v", campaign, err)
+	}
+	// 分页只返回摘要；商家计数不随筛选变化，管理员可按需展开隐藏和终态活动。
+	manage(request.Manage{Action: "create", Key: "shop", Title: "Sale 100%", Conditions: "annual", URL: "https://shop.test/sale"})
+	manage(request.Manage{Action: "create", Key: "shop", Title: "Sale 1000"})
+	const list = "/api/admin/deals/campaigns"
+	get := func(path string) *http.Request { return httptest.NewRequest("GET", path, nil) }
+	serve(11, get(list), 403)
+	serve(11, get(list+"/1"), 403)
+	serve(22, get(list+"?page_size=200"), 400)
+	serve(22, get(list+"/99999"), 404)
+	var page common.PaginatedResponse[[]model.Campaign]
+	raw := serve(22, get(list+"?source=manual&state=active&page=2&page_size=1"), 200)
+	if err = json.Unmarshal([]byte(raw), &page); err != nil || page.Total != 3 || len(page.Data) != 1 || page.Data[0].Title != "Sale 100%" || strings.Contains(raw, "annual") {
+		t.Fatalf("unexpected page: %s", raw)
+	}
+	id := page.Data[0].ID
+	manage(request.Manage{Action: "remove", ID: id})
+	raw = serve(22, get(list+"?q=100%25&state=removed"), 200)
+	if err = json.Unmarshal([]byte(raw), &page); err != nil || page.Total != 1 || len(page.Data) != 1 || page.Data[0].ID != id {
+		t.Fatalf("unexpected filtered page: %s", raw)
+	}
+	if detail := serve(22, get(list+"/"+strconv.Itoa(int(id))), 200); !strings.Contains(detail, "annual") || !strings.Contains(detail, "shop.test/sale") {
+		t.Fatalf("missing evidence: %s", detail)
+	}
+	overview, err = service.AdminOverview(ctx)
+	if err != nil || overview.Merchants[0].Tracking != 2 {
+		t.Fatalf("unexpected merchant totals: %+v %v", overview, err)
+	}
+	// 注册、确认统一通过商家维护入口生效。
+	manage(request.Manage{Action: "register", Merchant: "Sample", Host: "sample.test"})
+	if err := db.Create(&model.Vendor{ID: "auto:promote.test", Host: "promote.test", Name: "Promote"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	manage(request.Manage{Action: "promote", Key: "auto:promote.test"})
+	var promoted model.Vendor
+	if err := db.Where("host = ?", "promote.test").First(&promoted).Error; err != nil || !promoted.Managed || !promoted.Manual {
+		t.Fatalf("promotion failed: %+v %v", promoted, err)
 	}
 }
 
@@ -284,6 +321,57 @@ func TestDealsLegacyMerchantLinks(t *testing.T) {
 }
 
 /*
+TestDealsRegistrableMerchantMigration
+@Description 子域自动档案归并后保留活动、价格键、旧推广样例和禁用状态，重启不重复迁移。
+@Create OpenCode 2026-12-15
+@Param t *testing.T 测试上下文
+*/
+func TestDealsRegistrableMerchantMigration(t *testing.T) {
+	db := openDealsTestDB(t)
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	const oldID, rootID = "auto:billing.vendor.co.uk", "auto:vendor.co.uk"
+	_, err := service.Open(db, service.Settings{}, "", "", nil)
+	must(err)
+	must(db.Create(&model.Vendor{ID: rootID, Name: "Vendor", Host: "vendor.co.uk", Manual: true}).Error)
+	must(db.Create(&model.Vendor{ID: oldID, Name: "Billing", Host: "billing.vendor.co.uk", Disabled: true}).Error)
+	must(db.Exec(`UPDATE deals_vendors SET affiliate=? WHERE id=?`, `{"example_product":"https://vendor.co.uk/p","example_result":"https://vendor.co.uk/p?aff=1"}`, oldID).Error)
+	c := model.Campaign{MerchantID: oldID, Key: "original", State: model.Active}
+	must(db.Create(&c).Error)
+	o := model.Offer{MerchantID: oldID, Key: "option", CampaignID: c.ID}
+	must(db.Create(&o).Error)
+	must(db.Create(&model.PricePoint{OfferID: o.ID, CampaignID: c.ID, Comparison: `["auto:billing.vendor.co.uk","sku"]`, Price: "8"}).Error)
+	settings := service.Settings{Sources: []service.Source{
+		{ID: "shop", Name: "Shop", Kind: "page", URL: "https://shop.vendor.co.uk/sale"},
+		{ID: "news", Name: "News", Kind: "email", Senders: []string{"news@mail.vendor.co.uk"}},
+	}}
+	for range 2 {
+		_, err = service.Open(db, settings, "", "", nil)
+		must(err)
+		var vendors []model.Vendor
+		must(db.Find(&vendors).Error)
+		if len(vendors) != 1 {
+			t.Fatalf("duplicate vendors: %+v", vendors)
+		}
+		v := vendors[0]
+		if v.ID != rootID || !v.Manual || !v.Disabled || len(v.Sources) != 2 || len(v.PreviousIDs) != 1 || v.PreviousIDs[0] != oldID || v.Affiliate == nil || v.Affiliate.URL != "https://vendor.co.uk/p?aff=1" || v.Affiliate.Rule == "" {
+			t.Fatalf("bad profile: %+v", v)
+		}
+		var price model.PricePoint
+		must(db.First(&price).Error)
+		must(db.First(&c, c.ID).Error)
+		must(db.First(&o, o.ID).Error)
+		if c.MerchantID != rootID || o.MerchantID != rootID || c.Key != "original" || c.Revision != 1 || o.Key != "option" || price.OfferID != o.ID || price.Comparison != `["auto:vendor.co.uk","sku"]` {
+			t.Fatalf("lost historical association: %+v %+v %+v", c, o, price)
+		}
+	}
+}
+
+/*
 TestDealsLegacyRegistryMigration
 @Description 从旧库恢复时一次性迁移完整商家资料、保留禁用状态、候选和接收游标。
 @Create OpenCode 2026-12-13
@@ -309,7 +397,7 @@ func TestDealsLegacyRegistryMigration(t *testing.T) {
 		must(err)
 		var row model.SourceRegistry
 		must(db.First(&row).Error)
-		if row.ReasoningEffort != "high" || strings.Contains(row.Content, `"merchant`) || !strings.Contains(row.Content, `"official_host":"shop.test"`) {
+		if !row.VendorsMigrated || row.ReasoningEffort != "high" || strings.Contains(row.Content, `"merchant`) || !strings.Contains(row.Content, `"official_host":"shop.test"`) {
 			t.Fatalf("bad migration: %+v", row)
 		}
 		var v model.Vendor

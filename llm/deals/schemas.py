@@ -27,7 +27,7 @@ class Offer(BaseModel):
     campaign: ShortText = ""
     edition: ShortText = ""
     official_url: URL = ""
-    public_promotion: bool = False
+    affiliate_url: URL = ""
     image: int = Field(default=0, ge=0, le=3)
     merchant: ShortText
     plan: ShortText
@@ -47,18 +47,14 @@ class Offer(BaseModel):
     availability: Literal["unknown", "available", "sold_out", "expired"] = "unknown"
     purchase_url: URL = ""
     evidence_url: URL
-    quote: str = Field(
-        min_length=1, max_length=1000,
-        description="Exact original price text from ONE snapshot node, or the coupon/status sentence. "
-                    "Do not join nodes, reformat or translate.",
-    )
+    quote: str = Field(default="", max_length=1000, description="Concise source excerpt without personal information.")
 
 
 class OptionReview(BaseModel):
     id: int
     availability: Literal["unknown", "available", "sold_out"] = "unknown"
     price: Price | None = None
-    quote: str = Field(max_length=1000)
+    quote: str = Field(default="", max_length=1000)
 
 
 class CouponVerification(BaseModel):
@@ -68,46 +64,25 @@ class CouponVerification(BaseModel):
     coupon: ShortText
     currency: Currency | None = None
     billing_months: Months | None = None
-    region: ShortText = ""
     price_before: Price | None = None
     price_after: Price | None = None
-    discount: Price | None = None
-    before_evidence_id: ShortText = ""
-    after_evidence_id: ShortText = ""
-    before_quote: str = Field(default="", max_length=1000)
-    after_quote: str = Field(default="", max_length=1000)
 
 
 class Review(BaseModel):
     evidence_id: ShortText = ""
     coupons: list[CouponVerification] = Field(default_factory=list, max_length=100)
     image: int = Field(default=0, ge=0, le=3)
-    verdict: Literal["valid", "invalid", "sold_out", "unknown"]
+    verdict: Literal["valid", "invalid", "sold_out", "inventory", "unknown"]
     reason: str = Field(max_length=400)
     url: URL = ""
     quote: str = Field(default="", max_length=1000)
     options: list[OptionReview] = Field(default_factory=list, max_length=100)
 
 
-class AffiliateExample(BaseModel):
-    example_product: URL
-    example_result: URL
-
-
-class AffiliateFormat(BaseModel):
-    parameter: ShortText
-    value: ShortText
-    product_param: ShortText = ""
-    product_path: ShortText = ""
-    target_path: ShortText = ""
-    wrapper_url: URL = ""
-    target_parameter: ShortText = ""
-    example_product: URL
-    example_result: URL
-
-
-class AffiliateSuggestion(BaseModel):
-    rule: AffiliateFormat | None = None
+class AffiliateInstruction(BaseModel):
+    """Merchant-provided link and natural language mapping for this batch."""
+    url: URL
+    rule: str
 
 
 class WorkItem(BaseModel):
@@ -130,6 +105,7 @@ class Batch(BaseModel):
     selector: str = Field(default="", max_length=2000)
     hosts: list[ShortText]
     merchant: ShortText = ""
+    affiliates: dict[str, AffiliateInstruction] = Field(default_factory=dict)
     browser: bool = False
     cart: bool = False
     email: bool = False

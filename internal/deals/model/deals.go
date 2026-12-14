@@ -17,33 +17,27 @@ type Document struct {
 	TaskID      string            `json:"task_id,omitempty"`      // 快照所属任务，不能跨任务引用
 	Tool        string            `json:"tool,omitempty"`         // 实际产生快照的原生工具
 	CapturedAt  *time.Time        `json:"captured_at,omitempty"`  // 实际读取时间
-	SessionID   string            `json:"session_id,omitempty"`   // 隔离浏览器上下文的内部标识
-	ParentID    string            `json:"parent_id,omitempty"`    // 同会话上一份快照
-	OptionID    uint              `json:"option_id,omitempty"`    // 试券目标套餐，非模型指定
-	ProductURL  string            `json:"product_url,omitempty"`  // 本次隔离上下文的原始商品入口
-	Phase       string            `json:"phase,omitempty"`        // 试券前、输入后或应用后
-	BeforeID    string            `json:"before_id,omitempty"`    // 实际输入券码前的快照
+
 }
 
 // Candidate 一个来源条目的当前版本、处理进度和重试状态。
 // Key 在正文变化后保持不变。Hash != ProcessedHash 表示仍有工作，能否入队还取决于
 // 上新截止时间、RetryAfter 和 TaskClaim。官网发现只保存入口，按轮询生成新版本。
 type Candidate struct {
-	Key            string    `gorm:"primaryKey"` // 业务去重键
-	SourceID       string    `gorm:"index"`      // 所属采集源 ID
-	ItemID         string    // 来源内稳定条目标识
-	Title          string    // 活动或条目标题
-	Author         string    // 原文发布账号
-	PublishedAt    time.Time // 原文发布时间
-	Document       Document  `gorm:"serializer:json;type:text"` // 本次采集的原文快照
-	PreviewHash    string    // 下钻和下载图片前的摘要指纹
-	Hash           string    // 当前交给模型的内容版本
-	ProcessedHash  string    // 已完成处理的内容版本
-	CollectedAt    time.Time `gorm:"index"` // 内容发生实质变化的时间
-	ImagesReadAt   time.Time // 最近一次成功获取快照，与内容发生变化的时间分开
-	ArticleReadAt  time.Time // 最近成功读取正文的时间
-	ArticleTriedAt time.Time // 最近一次尝试读取正文的时间
-	RetryAfter     time.Time // 最早重试时间
+	Key           string    `gorm:"primaryKey"` // 业务去重键
+	SourceID      string    `gorm:"index"`      // 所属采集源 ID
+	ItemID        string    // 来源内稳定条目标识
+	FeedURL       *string   `gorm:"uniqueIndex"` // RSS 规范原帖地址；其他来源为空
+	Title         string    // 活动或条目标题
+	Author        string    // 原文发布账号
+	PublishedAt   time.Time // 原文发布时间
+	Document      Document  `gorm:"serializer:json;type:text"` // 本次采集的原文快照
+	PreviewHash   string    // 下钻和下载图片前的摘要指纹
+	Hash          string    // 当前交给模型的内容版本
+	ProcessedHash string    // 已完成处理的内容版本
+	CollectedAt   time.Time `gorm:"index"` // 内容发生实质变化的时间
+	ImagesReadAt  time.Time // 最近一次成功获取快照，与内容发生变化的时间分开
+	RetryAfter    time.Time // 最早重试时间
 }
 
 /*
@@ -103,20 +97,22 @@ type OfferTerms struct {
 // Offer 归属于单个活动的报价明细。
 // 商品参数、SKU 或独立商品地址用于识别商品；地区、周期等结算条件区分套餐。实际价格变化由 PricePoint 记录。
 type Offer struct {
-	ID           uint       // 记录标识
-	CampaignID   uint       `gorm:"index"`       // 所属活动 ID
-	Key          string     `gorm:"uniqueIndex"` // 业务去重键
-	PlanKey      string     `gorm:"index"`       // 活动内同款套餐的匹配键
-	ProductID    string     // 购买链接中的商品标识
-	MerchantID   string     // 商家注册标识
-	Merchant     string     // 商家名称
-	Terms        OfferTerms `gorm:"embedded"` // 价格与结算条款
-	ExpiresAt    *time.Time // 明确的截止时间
-	Availability string     // 当前库存或失效状态
-	VerifiedAt   *time.Time // 最近核验时间
-	EvidenceRank int        // 覆盖优先级：社区 1、官方账号或邮件 2、官网 3、人工 4
-	OffersSeenAt time.Time  // 当前条款的证据时间
-	ChangedAt    time.Time  `gorm:"index"` // 最近一次明细变更时间
+	ID               uint       // 记录标识
+	CampaignID       uint       `gorm:"index"`       // 所属活动 ID
+	Key              string     `gorm:"uniqueIndex"` // 业务去重键
+	PlanKey          string     `gorm:"index"`       // 活动内同款套餐的匹配键
+	ProductID        string     // 购买链接中的商品标识
+	MerchantID       string     // 商家注册标识
+	Merchant         string     // 商家名称
+	Terms            OfferTerms `gorm:"embedded"` // 价格与结算条款
+	AffiliateURL     string     // 上新时模型生成的推广地址，原链接保留在 Terms
+	AffiliateVersion string     // 生成时的商家规则摘要，配置变化即回退直链
+	ExpiresAt        *time.Time // 明确的截止时间
+	Availability     string     // 当前库存或失效状态
+	VerifiedAt       *time.Time // 最近核验时间
+	EvidenceRank     int        // 覆盖优先级：社区 1、官方账号或邮件 2、官网 3、人工 4
+	OffersSeenAt     time.Time  // 当前条款的证据时间
+	ChangedAt        time.Time  `gorm:"index"` // 最近一次明细变更时间
 }
 
 /*

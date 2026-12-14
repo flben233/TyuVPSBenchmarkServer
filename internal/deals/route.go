@@ -32,6 +32,8 @@ func RegisterRoute(base string, r *gin.Engine) {
 	r.Group(base).GET("/deals", handler.ListDeals)
 	admin := r.Group(base+"/admin/deals", auth.GetJWTMiddleware(), auth.GetAdminMiddleware())
 	admin.GET("", handler.Overview)
+	admin.GET("/campaigns", handler.AdminCampaigns)
+	admin.GET("/campaigns/:id", handler.AdminDetail)
 	admin.GET("/tasks", handler.Tasks)
 	admin.GET("/mcp-health", handler.MCPHealth)
 	admin.POST("", handler.Manage)

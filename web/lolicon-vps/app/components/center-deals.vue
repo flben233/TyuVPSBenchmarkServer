@@ -5,7 +5,11 @@ import { fetchWithAuth, requestWithAuth } from "~/composables/useAuth.js";
 const data = ref({});
 const busy = ref(false);
 const page = ref(1);
-const filter = reactive({ text: "", state: "", source: "" });
+const filter = reactive({ q: "", state: "", source: "" });
+const campaigns = ref([]);
+const total = ref(0);
+const loading = ref(false);
+const campaignsURL = "/admin/deals/campaigns";
 const form = ref(null);
 const sourceFile = ref(null);
 const sourcesURL = "/admin/deals/sources";
@@ -59,18 +63,59 @@ const states = {
   stopped: "停止追踪", removed: "人工下架",
 };
 const date = value => value ? new Date(value).toLocaleString("zh-CN") : "—";
-const campaigns = computed(() => (data.value.campaigns || []).map((c, i) => ({
-  ...c, detail: data.value.details[i], tracking: ["active", "stock", "hidden"].includes(c.State),
-})));
-const filtered = computed(() => campaigns.value.filter(c =>
-  (!filter.state || c.State === filter.state) &&
-  (!filter.source || c.detail.sources?.some(s => s.kind === filter.source)) &&
-  `${c.Merchant} ${c.Title}`.toLowerCase().includes(filter.text.trim().toLowerCase())));
-watch(filter, () => page.value = 1);
+// 快速切换筛选条件时，只允许最近一次请求更新表格。
+let sequence = 0;
+async function loadCampaigns() {
+  const id = ++sequence;
+  loading.value = true;
+  try {
+    const res = await requestWithAuth(campaignsURL, "GET", { query: { ...filter, page: page.value } });
+    if (id !== sequence) return;
+    if (res?.code !== 0) throw new Error();
+    total.value = res.total;
+    const last = Math.max(1, Math.ceil(res.total / res.page_size));
+    if (page.value > last) {
+      page.value = last;
+      return;
+    }
+    campaigns.value = res.data.map(c => ({ ...c, tracking: ["active", "stock", "hidden"].includes(c.State) }));
+  } catch {
+    if (id !== sequence) return;
+    campaigns.value = [];
+    total.value = 0;
+    ElMessage.error("活动列表加载失败");
+  } finally {
+    if (id === sequence) loading.value = false;
+  }
+}
+watch(page, loadCampaigns);
+watch(filter, (_, __, cleanup) => {
+  // 防抖窗口内也不接受旧筛选结果。
+  sequence++;
+  loading.value = true;
+  const timer = setTimeout(() => {
+    if (page.value === 1) loadCampaigns();
+    else page.value = 1;
+  }, 250);
+  cleanup(() => clearTimeout(timer));
+});
+async function expand(row, expanded) {
+  if (!expanded.some(c => c.ID === row.ID) || row.detail || row.loading) return;
+  row.loading = true;
+  try {
+    const res = await requestWithAuth(`${campaignsURL}/${row.ID}`, "GET");
+    if (res?.code !== 0) throw new Error();
+    row.detail = res.data;
+  } catch {
+    if (campaigns.value.includes(row)) ElMessage.error("活动详情加载失败，请重新展开");
+  } finally {
+    row.loading = false;
+  }
+}
 async function load() {
   busy.value = true;
   try {
-    const res = await requestWithAuth("/admin/deals", "GET");
+    const [res] = await Promise.all([requestWithAuth("/admin/deals", "GET"), loadCampaigns()]);
     if (res?.code !== 0) throw new Error();
     data.value = res.data;
     effort.value = res.data.reasoning_effort || "default";
@@ -80,12 +125,7 @@ async function load() {
     busy.value = false;
   }
 }
-const profileLists = { hosts: "已确认的附加域名", aliases: "别名", product_params: "商品参数（按优先级）", public_params: "邮件公开结算参数" };
-const affiliateFields = {
-  parameter: "推广参数名", value: "推广标识", product_param: "商品参数", product_path: "商品路径",
-  target_path: "目标路径", wrapper_url: "推广入口", target_parameter: "目标参数名",
-  example_product: "已确认的原商品链接", example_result: "对应的推广链接",
-};
+const profileLists = { hosts: "已确认的附加域名", aliases: "别名", product_params: "商品参数（按优先级）" };
 function editVendor(row) {
   form.value = {
     action: "profile", key: row.ID, merchant: row.Name, host: row.Host,
@@ -127,7 +167,7 @@ onMounted(load);
 <template>
   <div v-loading="busy">
     <el-form inline @submit.prevent>
-      <el-form-item><el-input v-model="filter.text" clearable placeholder="商家或活动" /></el-form-item>
+      <el-form-item><el-input v-model="filter.q" maxlength="120" clearable placeholder="商家或活动" /></el-form-item>
       <el-form-item>
         <el-select v-model="filter.state" clearable placeholder="状态" style="width:140px">
           <el-option v-for="(name, id) in states" :key="id" :label="name" :value="id" />
@@ -141,13 +181,14 @@ onMounted(load);
       <el-button type="primary" @click="form = {action:'create'}">新增活动</el-button>
       <el-button @click="load">刷新</el-button>
     </el-form>
-    <el-table :data="filtered.slice((page-1)*10, page*10)" row-key="ID">
+    <el-table v-loading="loading" :data="campaigns" @expand-change="expand">
       <el-table-column type="expand">
         <template #default="{row}">
           <p>{{ row.Reason || '暂无复查结论' }} · 上次检查 {{ date(row.Checked) }} · 下次 {{ row.tracking ? date(row.NextCheck) : '—' }}</p>
-          <p v-for="(s, i) in row.detail.sources" :key="i">{{ s.name }} · {{ s.url }} · {{ s.quote }}</p>
-          <p v-for="(path, i) in data.paths?.[row.ID]" :key="`path-${i}`">访问路径：{{ path.join(" → ") }}</p>
-          <p v-for="o in row.detail.options" :key="o.id">{{ o.plan }} {{ o.region }} · {{ o.conditions }}
+          <p v-if="row.loading">正在加载证据和价格历史…</p>
+          <p v-for="(s, i) in row.detail?.sources" :key="i">{{ s.name }} · {{ s.url }} · {{ s.quote }}</p>
+          <p v-for="(path, i) in row.detail?.paths" :key="`path-${i}`">访问路径：{{ path.join(" → ") }}</p>
+          <p v-for="o in row.detail?.options" :key="o.id">{{ o.plan }} {{ o.region }} · {{ o.conditions }}
             <span v-for="h in o.history" :key="h.at"> · {{ date(h.at) }} {{ h.price }} {{ o.currency }}</span>
           </p>
         </template>
@@ -163,7 +204,7 @@ onMounted(load);
         </template>
       </el-table-column>
     </el-table>
-    <el-pagination v-model:current-page="page" :total="filtered.length" layout="prev,pager,next" />
+    <el-pagination v-model:current-page="page" :total="total" layout="prev,pager,next" />
     <el-collapse>
       <el-collapse-item title="Agent 任务与执行时间线">
         <el-form inline @submit.prevent="submit({ action: 'reasoning', key: effort })">
@@ -187,8 +228,7 @@ onMounted(load);
             {{ row.Host }}<br>{{ row.Sources?.join("、") || (row.Manual ? "人工确认" : "自动发现，未确认") }}
           </template></el-table-column>
           <el-table-column label="活动 / 库存追踪"><template #default="{row}">
-            {{ campaigns.filter(c=>c.MerchantID===row.ID && c.tracking).length }} /
-            {{ campaigns.filter(c=>c.MerchantID===row.ID && c.TrackStock).length }}
+            {{ row.Tracking }} / {{ row.Stock }}
           </template></el-table-column>
           <el-table-column label="管理" width="260"><template #default="{row}">
             <span v-if="row.Manual">人工</span>
@@ -247,8 +287,12 @@ onMounted(load);
           </el-form-item>
           <el-form-item label="启用 AFF"><el-switch :model-value="!!form.affiliate" @change="enabled=>form.affiliate=enabled?{}:null" /></el-form-item>
           <template v-if="form.affiliate">
-            <el-form-item v-for="(label, key) in affiliateFields" :key="key" :label="label">
-              <el-input v-model="form.affiliate[key]" />
+            <el-form-item label="原始 AFF 链接">
+              <el-input v-model="form.affiliate.url" placeholder="https://…" />
+            </el-form-item>
+            <el-form-item label="替换规则">
+              <el-input v-model="form.affiliate.rule" type="textarea" :rows="3" maxlength="4000" placeholder="例如：把推广链接中的 aff 参数加入商品链接，保留原套餐、地区和账期。" />
+              <small>AI 在下次上新时生成推广链接。修改规则后，旧链接先回退到商品直链。</small>
             </el-form-item>
           </template>
         </template>

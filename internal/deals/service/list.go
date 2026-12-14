@@ -68,20 +68,8 @@ func (p *Pipeline) details(ctx context.Context, rows []model.Campaign) ([]respon
 	if len(rows) == 0 {
 		return result, nil
 	}
-	// 先按分页顺序建立活动索引。公开核验标记取 Verified，不能把首次发现时的 Confirmed 当核验。
-	var ids []uint
-	index := map[uint]*response.Deal{}
-	for i, c := range rows {
-		ids = append(ids, c.ID)
-		status := "unverified"
-		if c.Verified != nil {
-			status = "verified"
-		}
-		result[i] = response.Deal{ID: c.ID, Title: c.Title, Merchant: c.Merchant, ExpiresAt: c.ExpiresAt, UpdatedAt: c.Changed, FirstSeen: c.FirstSeen, VerifiedAt: c.Verified, Method: c.Method, Verification: status}
-		index[c.ID] = &result[i]
-	}
-	// 按整页批量查询所有套餐和价格历史，避免对每个活动分别查询。
-	options, err := p.store.Options(ctx, ids)
+	// 与复查共用套餐和证据，价格历史仅在展示时读取。
+	inputs, options, err := p.store.CampaignData(ctx, rows)
 	if err != nil {
 		return nil, err
 	}
@@ -89,44 +77,44 @@ func (p *Pipeline) details(ctx context.Context, rows []model.Campaign) ([]respon
 	if err != nil {
 		return nil, err
 	}
-	// 接下来证据查询用的是套餐 ID，通过反向索引归并到所属活动。
-	ids = nil
-	byOption := map[uint]*response.Deal{}
-	for _, o := range options {
-		d := index[o.CampaignID]
-		ids = append(ids, o.ID)
-		byOption[o.ID] = d
-		// AFF 只在响应副本上生成，数据库保留原始地址用于复查和规则变更。
-		link, aff := p.merchantByID[o.MerchantID].PurchaseLink(o.Terms.PurchaseURL)
-		o.Terms.PurchaseURL = link
-		if len(d.Options) == 0 {
-			// 首个套餐兼作活动摘要，完整明细始终保留在 Options。
-			d.OfferTerms = o.Terms
-			d.Affiliate = aff
+	for i, c := range rows {
+		// 公开核验标记取 Verified，不能把首次发现时的 Confirmed 当核验。
+		status := "unverified"
+		if c.Verified != nil {
+			status = "verified"
 		}
-		d.Options = append(d.Options, response.Option{OfferTerms: o.Terms, ID: o.ID, Availability: o.Availability, Affiliate: aff, History: history[o.ID]})
-	}
-	evidence, err := p.store.ListEvidence(ctx, ids)
-	if err != nil {
-		return nil, err
-	}
-	// 同一活动下多个套餐可能引用同一页面，按活动和证据键去重，优先保留最近记录。
-	seen := map[uint]map[string]bool{}
-	for _, e := range evidence {
-		d := byOption[e.DealID]
-		if seen[d.ID] == nil {
-			seen[d.ID] = map[string]bool{}
+		result[i] = response.Deal{ID: c.ID, Title: c.Title, Merchant: c.Merchant, ExpiresAt: c.ExpiresAt, UpdatedAt: c.Changed, FirstSeen: c.FirstSeen, VerifiedAt: c.Verified, Method: c.Method, Verification: status}
+		d := &result[i]
+		for _, o := range inputs[c.ID].Options {
+			// 展示已生成的推广链接，关闭或修改配置后立即回退原地址。
+			aff := false
+			if m := p.merchantByID[o.MerchantID]; m.Affiliate != nil && o.AffiliateURL != "" {
+				rule := m.Affiliate
+				if o.AffiliateVersion == hashText(rule.URL, rule.Rule) {
+					o.Terms.PurchaseURL, aff = o.AffiliateURL, true
+				}
+			}
+			if len(d.Options) == 0 {
+				// 首个套餐兼作活动摘要，完整明细始终保留在 Options。
+				d.OfferTerms = o.Terms
+				d.Affiliate = aff
+			}
+			d.Options = append(d.Options, response.Option{OfferTerms: o.Terms, ID: o.ID, Availability: o.Availability, Affiliate: aff, History: history[o.ID]})
 		}
-		if seen[d.ID][e.Key] {
-			continue
+		// 同一活动下多个套餐可能引用同一页面，按活动和证据键去重，优先保留最近记录。
+		seen := map[string]bool{}
+		for _, e := range inputs[c.ID].Evidence {
+			if seen[e.Key] {
+				continue
+			}
+			seen[e.Key] = true
+			if e.Kind == "email" {
+				// 内部邮件定位符和作者只供核验，不出现在公开来源列表。
+				e.URL = ""
+				e.Author = ""
+			}
+			d.Sources = append(d.Sources, e)
 		}
-		seen[d.ID][e.Key] = true
-		if e.Kind == "email" {
-			// 内部邮件定位符和作者只供核验，不出现在公开来源列表。
-			e.URL = ""
-			e.Author = ""
-		}
-		d.Sources = append(d.Sources, e)
 	}
 	return result, nil
 }

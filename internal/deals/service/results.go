@@ -3,9 +3,9 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strconv"
-	"strings"
 	"time"
 
 	"VPSBenchmarkBackend/internal/deals/model"
@@ -20,103 +20,93 @@ itemEvidence
 @Param item agentItem 当前输入
 @Param pages []model.Document 程序记录的实际访问
 @Return docs []model.Document 经核验的证据
-@Return carts map[string]model.Document 当前活动的独立试券快照
 */
-func (p *Pipeline) itemEvidence(batch agentBatch, item agentItem, pages []model.Document) ([]model.Document, map[string]model.Document) {
-	// pages 是整批共享的访问记录。每个条目单独建立可达集合，不能直接信任模型或远端给出的 Parent。
+func (p *Pipeline) itemEvidence(batch agentBatch, item agentItem, pages []model.Document) []model.Document {
 	var docs []model.Document
-	carts := map[string]model.Document{}
-	counts := map[string]int{}
-	sessions := map[string]uint{}
-	for _, d := range pages {
-		counts[d.ID]++
-		// 同一隔离会话不能为两个套餐（即使分属不同活动）提供试券证据。
-		if d.SessionID != "" {
-			if owner, used := sessions[d.SessionID]; used && owner != d.OptionID {
-				sessions[d.SessionID] = 0
-			} else {
-				sessions[d.SessionID] = d.OptionID
+	// 每个候选独立扩展可引用的注册域。同站各路径和子域共用入口，跨站从实际链接发现。
+	roots := map[string]string{}
+	observe := func(raw, parent string) {
+		if u, ok := publicURL(raw); ok {
+			root := model.SiteRoot(u.Hostname())
+			if _, seen := roots[root]; !seen {
+				roots[root] = parent
 			}
 		}
 	}
-	parents := map[string]string{}
-	depth := map[string]int{}
-	for _, url := range item.URLs {
-		parents[url] = ""
-		depth[url] = 0
+	for _, raw := range item.URLs {
+		observe(raw, "")
 	}
-	// 独立重建四跳以内的最短已知路径，不接受模型自报的父链或域名授权。
-	observe := func(d model.Document) {
-		n := depth[d.URL] + 1
-		if n > 4 {
-			return
-		}
-		for _, link := range d.Links {
-			if old, ok := depth[link]; !ok || n < old {
-				parents[link], depth[link] = d.URL, n
-			}
-		}
+	for _, host := range batch.Hosts {
+		roots[model.SiteRoot(host)] = ""
 	}
 	if item.Document != nil {
-		// 脱敏邮件本身可以作为证据，但其中的收件人专属链接不能成为继续访问的起点。
 		d := *item.Document
 		docs = append(docs, d)
-		if !batch.Email {
-			parents[d.URL], depth[d.URL] = "", 0
-			observe(d)
+		if batch.Email {
+			return docs
+		}
+		observe(d.URL, "")
+		for _, link := range d.Links {
+			observe(link, d.URL)
 		}
 	}
-	// 按实际访问次序扩展可达集合：只有先被采信的页面才能为后续页面提供入口。
 	for _, d := range pages {
-		// 旧版公开网页仍可用 URL 和引文核验；带 ID 的快照必须唯一且属于当前任务。
-		if d.ID != "" && (counts[d.ID] != 1 || d.TaskID != batch.ID) {
-			continue
-		}
 		u, ok := publicURL(d.URL)
-		if !ok || batch.Email && batch.Kind != "review" {
+		if !ok || d.TaskID != "" && d.TaskID != batch.ID {
 			continue
 		}
-		if d.View == "cart" || d.OptionID != 0 || d.Phase != "" {
-			// 商品入口固定，后续页面可以在授权站点内跳转或原地变化。购物车永远不能冒充普通官网证据。
-			if d.View != "cart" || !batch.Cart || !batch.Browser || batch.Kind != "review" || !slices.Contains(batch.Hosts, u.Hostname()) ||
-				d.ID == "" || d.OptionID == 0 || sessions[d.SessionID] != d.OptionID ||
-				d.CapturedAt == nil || d.Tool != "browser_snapshot" {
-				continue
-			}
-			if !slices.ContainsFunc(item.Options, func(o reviewOption) bool {
-				target, valid := publicURL(o.PurchaseURL)
-				return valid && slices.Contains(batch.Hosts, target.Hostname()) && o.ID == d.OptionID &&
-					o.Coupon != "" && o.PurchaseURL == d.ProductURL
-			}) {
-				continue
-			}
-			// 父链只允许指向同一隔离会话更早的记录。重启后新建的会话不能沿用旧页面。
-			if d.ParentID != "" {
-				parent, ok := carts[d.ParentID]
-				if !ok || parent.SessionID != d.SessionID || parent.OptionID != d.OptionID || d.CapturedAt.Before(*parent.CapturedAt) {
-					continue
-				}
-			}
-			carts[d.ID] = d
-			continue
-		}
-		// 公开页面可以跨站下钻；第三方页面不能刷新本商家的活动有效期。
-		parent, seen := parents[d.URL]
-		if !seen || !verificationPage(u) {
+		root := model.SiteRoot(u.Hostname())
+		parent, seen := roots[root]
+		if !seen {
 			continue
 		}
 		d.Parent = parent
-		observe(d)
-		if batch.Kind == "review" && !slices.Contains(batch.Hosts, u.Hostname()) {
-			continue
+		if d.URL != parent {
+			roots[root] = d.URL
 		}
-		// 官网身份由 Go 当前清单授予，模型和工具响应都无权直接声明。
-		owner := p.merchantHost[u.Hostname()].ID
+		for _, link := range d.Links {
+			observe(link, d.URL)
+		}
+		owner := p.byRoot[root].ID
 		bound := p.sourceByID[batch.Source].Merchant
-		d.Official = owner != "" && (bound == "" || bound == owner)
+		d.Official = owner != "" && (bound == "" || owner == bound)
 		docs = append(docs, d)
 	}
-	return docs, carts
+	return docs
+}
+
+/*
+currentCampaign
+@Description 人工重试和结果落库共用商家、终态及修订号检查。
+@Create OpenCode 2026-12-14
+@Param c model.Campaign 最新活动
+@Param merchant string 任务商家
+@Return ok bool 任务是否仍有效
+*/
+func (item agentItem) currentCampaign(c model.Campaign, merchant string) bool {
+	return c.ID != 0 && !c.Terminal() && c.MerchantID == merchant && strconv.Itoa(int(c.Revision)) == item.Version
+}
+
+/*
+currentCandidate
+@Description 只允许处理仍属本来源、版本相同且尚未消费的候选。
+@Create OpenCode 2026-12-14
+@Param c model.Candidate 当前候选
+@Param source string 任务来源
+@Return ok bool 是否仍可处理
+*/
+func (item agentItem) currentCandidate(c model.Candidate, source string) bool {
+	return c.SourceID == source && c.Hash == item.Version && c.ProcessedHash != c.Hash
+}
+
+// batchApplication 只在一次终态事务内使用，复查和上新共享同一批证据与写入连接。
+type batchApplication struct {
+	db         *store.Store     // SyncTask 的事务连接
+	task       *model.AgentTask // 待提交的本地任务及逐项摘要
+	batch      agentBatch       // 原始授权和输入顺序
+	pages      []model.Document // 通过任务级校验的证据
+	failedTool bool             // 读取失败时不能将漏读视为无优惠
+	now        time.Time        // 本轮提交时间
 }
 
 /*
@@ -137,115 +127,35 @@ func (p *Pipeline) applyBatch(ctx context.Context, db *store.Store, task *model.
 	if err := json.Unmarshal(task.Payload, &batch); err != nil {
 		return err
 	}
+	if len(task.Items) != len(batch.Items) || batch.ID != task.ID || batch.Source != task.Source || batch.Kind != task.Kind {
+		return errors.New("mismatched batch")
+	}
+	a := batchApplication{
+		db: db, task: task, batch: batch, now: now, pages: out.Documents,
+		failedTool: slices.ContainsFunc(task.Events, func(e model.AgentEvent) bool { return e.Step == "tool_failed" }),
+	}
+	// 每个输入必须恰好匹配一条回答，重复 ID 和漏答均不采信。
+	answers := make(map[string]decision, len(out.Results))
+	for _, d := range out.Results {
+		if _, seen := answers[d.ID]; seen {
+			answers[d.ID] = decision{}
+		} else {
+			answers[d.ID] = d
+		}
+	}
 	var retry []agentItem
 	for n, item := range batch.Items {
 		// 默认保留待重试，只有明确通过校验、确认跳过或版本过期时才改写。
 		info := &task.Items[n]
 		info.Status = "retry"
-		// 管理端只展示已通过校验的证据域名，不展示购物车参数、邮件地址或正文。
-		recordEvidence := func(raw string) {
-			host := "email"
-			if u, ok := publicURL(raw); ok {
-				host = u.Hostname()
-			} else if !batch.Email {
-				return
-			}
-			if !slices.Contains(info.Evidence, host) {
-				info.Evidence = append(info.Evidence, host)
-			}
-		}
-		// 每个输入必须恰好匹配一条回答。重复 ID 与漏答一样处理，不随意挑选其中一条。
-		var d decision
-		for _, result := range out.Results {
-			if result.ID != item.ID {
-				continue
-			}
-			if d.ID != "" {
-				d = decision{}
-				break
-			}
-			d = result
-		}
-		docs, carts := p.itemEvidence(batch, item, out.Documents)
+		var err error
 		if batch.Kind == "review" {
-			// 在任务执行期间，上新、人工操作或定时到期都可能推进修订号。旧结论不能覆盖新状态。
-			c, err := db.Campaign(ctx, item.ID)
-			if err != nil {
-				return err
-			}
-			if c.ID == 0 || c.MerchantID != task.Merchant || c.Terminal() || strconv.Itoa(int(c.Revision)) != item.Version {
-				info.Status = "stale"
-				continue
-			}
-			opts, err := db.Options(ctx, []uint{c.ID})
-			if err != nil {
-				return err
-			}
-			// 试券结论只由程序校验过的快照生成，不接受模型自行填写的核验方式和套餐变更。
-			var r store.Review
-			if len(d.Review.Coupons) > 0 && batch.Cart {
-				r, info.Coupons = validateCoupons(c, opts, carts, d.Review.Coupons)
-			} else {
-				r = validateReview(c, opts, docs, d.Review)
-			}
-			if d.Status == "accepted" {
-				// 共享页面可能含多个活动，不能仅凭页面中出现过标题就采信另一活动的引文。
-				if r.Method == "website" && (len(opts) == 0 || opts[0].Terms.Coupon == "") &&
-					!strings.Contains(labelKey(r.Quote), labelKey(c.Title)) {
-					r.Verdict = "unknown"
-				}
-				info.Summary = r.Verdict
-				if r.Verdict != "unknown" {
-					recordEvidence(r.URL)
-					if err = db.Reviewed(ctx, c, r, now); err != nil {
-						return err
-					}
-					info.Status = "applied"
-				}
-			}
-			if info.Status == "retry" {
-				// 无法核实只改下次检查时间，不能延长隐藏或停追的期限。
-				if err = db.DelayReview(ctx, c, now.Add(15*time.Minute)); err != nil {
-					return err
-				}
-			}
+			err = p.applyReview(ctx, &a, n, answers[item.ID])
 		} else {
-			// 同一论坛候选可能换了来源或正文。旧结果失效时也不能消费新版本。
-			c, err := db.GetCandidate(ctx, item.ID)
-			if err != nil {
-				return err
-			}
-			if c.Hash != item.Version || c.SourceID != batch.Source || c.ProcessedHash == c.Hash {
-				info.Status = "stale"
-				continue
-			}
-			var offers []model.OfferWithEvidence
-			switch d.Status {
-			case "skipped":
-				// 没有读到证据或本批出现工具故障时，不能把“读不到”当作“没有优惠”。
-				if len(docs) > 0 && !slices.ContainsFunc(task.Events, func(e model.AgentEvent) bool { return e.Step == "tool_failed" }) {
-					info.Status = "skipped"
-				}
-			case "accepted":
-				// 模型接受不等于已发布。至少一份报价通过独立校验，才可消费这个候选版本。
-				offers = p.batchOffers(p.sourceByID[batch.Source], c, docs, d.Offers, batch.AsOf)
-				info.Count = len(offers)
-				if info.Count > 0 {
-					info.Status = "applied"
-					info.Summary = offers[0].Title
-					for _, offer := range offers {
-						recordEvidence(offer.Evidence.URL)
-					}
-				}
-			}
-			// 合法跳过也调用 Publish，以空报价列表推进 ProcessedHash；待重试则仅写退避时间。
-			if info.Status == "retry" {
-				if err = db.ScheduleRetry(ctx, c, now.Add(15*time.Minute)); err != nil {
-					return err
-				}
-			} else if err = db.Publish(ctx, c, offers); err != nil {
-				return err
-			}
+			err = p.applyCandidate(ctx, &a, n, answers[item.ID])
+		}
+		if err != nil {
+			return err
 		}
 		// 即使执行器返回 succeeded，Go 仍可能因证据不完整将本地状态降为 partial。
 		if info.Status == "retry" {
@@ -269,6 +179,108 @@ func (p *Pipeline) applyBatch(ctx context.Context, db *store.Store, task *model.
 }
 
 /*
+applyReview
+@Description 按修订号校验复查结果；核验不足只安排退避，不能延长活动寿命。
+@Create OpenCode 2026-12-14
+@Param ctx context.Context 对账上下文
+@Param a *batchApplication 本次事务和批次
+@Param n int 原始输入序号
+@Param d decision 唯一回答，缺项或重复时为零值
+@Return err error 数据库错误
+*/
+func (p *Pipeline) applyReview(ctx context.Context, a *batchApplication, n int, d decision) error {
+	item, info := a.batch.Items[n], &a.task.Items[n]
+	c, err := a.db.Campaign(ctx, item.ID)
+	if err != nil {
+		return err
+	}
+	if !item.currentCampaign(c, a.task.Merchant) {
+		info.Status = "stale"
+		return nil
+	}
+	// 活动修订未变，直接应用 AI 的结构化结论，不再用页面语言或关键词二次判定。
+	if d.Status == "accepted" {
+		r, summaries := reviewResult(item, d.Review)
+		info.Coupons = summaries
+		if r.Verdict != "unknown" {
+			info.Status, info.Summary = "applied", r.Verdict
+			a.recordEvidence(info, r.URL)
+			return a.db.Reviewed(ctx, c, r, a.now)
+		}
+	}
+	switch {
+	case a.task.Error == "BudgetExceeded":
+		info.Summary = "budget"
+	case a.task.State == "timed_out" || a.task.State == "failed" || (a.failedTool && d.Status != "accepted"):
+		info.Summary = "transient"
+	default:
+		info.Summary = "unknown"
+	}
+	return a.db.DelayReview(ctx, c, a.now, info.Summary)
+}
+
+/*
+applyCandidate
+@Description 只消费仍属当前来源和版本、且有可信报价或可确认跳过的候选。
+@Create OpenCode 2026-12-14
+@Param ctx context.Context 对账上下文
+@Param a *batchApplication 本次事务和批次
+@Param n int 原始输入序号
+@Param d decision 唯一回答，缺项或重复时为零值
+@Return err error 数据库错误
+*/
+func (p *Pipeline) applyCandidate(ctx context.Context, a *batchApplication, n int, d decision) error {
+	item, info := a.batch.Items[n], &a.task.Items[n]
+	c, err := a.db.GetCandidate(ctx, item.ID)
+	if err != nil {
+		return err
+	}
+	if !item.currentCandidate(c, a.batch.Source) {
+		info.Status = "stale"
+		return nil
+	}
+	// 没读到证据或工具故障时，不能把“读不到”当作“没有优惠”。
+	switch d.Status {
+	case "skipped":
+		docs := p.itemEvidence(a.batch, item, a.pages)
+		if len(docs) > 0 && !a.failedTool {
+			info.Status = "skipped"
+			return a.db.Publish(ctx, c, nil)
+		}
+	case "accepted":
+		docs := p.itemEvidence(a.batch, item, a.pages)
+		offers := p.batchOffers(p.sourceByID[a.batch.Source], c, docs, d.Offers, a.batch.AsOf)
+		if len(offers) > 0 {
+			info.Status, info.Count, info.Summary = "applied", len(offers), offers[0].Title
+			for _, offer := range offers {
+				a.recordEvidence(info, offer.Evidence.URL)
+			}
+			return a.db.Publish(ctx, c, offers)
+		}
+	}
+	return a.db.ScheduleRetry(ctx, c, a.now.Add(15*time.Minute))
+}
+
+/*
+recordEvidence
+@Description 管理摘要只记录核验过的域名或邮件标志，不展示购物车参数、邮件地址或正文。
+@Create OpenCode 2026-12-14
+@Param info *model.TaskItem 条目摘要
+@Param raw string 证据定位符
+*/
+func (a *batchApplication) recordEvidence(info *model.TaskItem, raw string) {
+	host := "email"
+	if u, ok := publicURL(raw); ok {
+		host = u.Hostname()
+	} else if !a.batch.Email {
+		return
+	}
+	if !slices.Contains(info.Evidence, host) {
+		info.Evidence = append(info.Evidence, host)
+	}
+}
+
+/*
 batchOffers
 @Description 对同一 URL 的多个分段或截图分别验证，并重建下钻路径。
 @Create OpenCode 2026-12-12
@@ -284,7 +296,7 @@ func (p *Pipeline) batchOffers(s Source, c model.Candidate, docs []model.Documen
 	var offers []model.OfferWithEvidence
 	for _, draft := range drafts {
 		for i, d := range docs {
-			if !sameEvidenceURL(d.URL, draft.EvidenceURL) || draft.EvidenceID != "" && draft.EvidenceID != d.ID {
+			if s.Kind != "email" && (!sameEvidenceURL(d.URL, draft.EvidenceURL) || draft.EvidenceID != "" && draft.EvidenceID != d.ID) {
 				continue
 			}
 			// 沿访问记录向前追溯父页面，再翻转为从入口到证据的展示顺序。

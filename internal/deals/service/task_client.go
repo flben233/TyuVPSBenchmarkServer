@@ -13,17 +13,17 @@ var errModelUnavailable = errors.New("Deals agent unavailable")
 // extractedOffer 模型提出的待校验报价，不能直接写入活动表。
 type extractedOffer struct {
 	model.OfferTerms        // 套餐及结算条款
-	Campaign         string `json:"campaign"`         // 模型识别的活动名
-	Edition          string `json:"edition"`          // 活动期次
-	OfficialURL      string `json:"official_url"`     // 原文中出现的商家官网地址
-	PublicPromotion  bool   `json:"public_promotion"` // 是否有证据表明活动面向公众
-	Image            int    `json:"image"`            // 支撑结论的图片编号
-	Merchant         string `json:"merchant"`         // 商家名称
-	ExpiresAt        string `json:"expires_at"`       // 明确的截止时间
-	Availability     string `json:"availability"`     // 当前库存或失效状态
-	EvidenceURL      string `json:"evidence_url"`     // 引用的证据地址
-	EvidenceID       string `json:"evidence_id"`      // 同一地址下精确引用的快照
-	Quote            string `json:"quote"`            // 支撑结论的原文摘录
+	Campaign         string `json:"campaign"`      // 模型识别的活动名
+	Edition          string `json:"edition"`       // 活动期次
+	OfficialURL      string `json:"official_url"`  // 原文中出现的商家官网地址
+	AffiliateURL     string `json:"affiliate_url"` // 模型根据商家规则生成的推广地址
+	Image            int    `json:"image"`         // 支撑结论的图片编号
+	Merchant         string `json:"merchant"`      // 商家名称
+	ExpiresAt        string `json:"expires_at"`    // 明确的截止时间
+	Availability     string `json:"availability"`  // 当前库存或失效状态
+	EvidenceURL      string `json:"evidence_url"`  // 引用的证据地址
+	EvidenceID       string `json:"evidence_id"`   // 同一地址下精确引用的快照
+	Quote            string `json:"quote"`         // 支撑结论的原文摘录
 }
 
 // taskClient 只访问指定内网服务的客户端。

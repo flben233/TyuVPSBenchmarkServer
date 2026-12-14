@@ -98,7 +98,8 @@ func (s *Store) ReplaceRegistry(ctx context.Context, actor int64, update Registr
 		}
 		// 旧规则采集的候选不能交给新工作流；在途任务由 syncOne 复核版本并释放占用。
 		if len(update.Reset) > 0 {
-			if err := tx.Where("source_id IN ?", update.Reset).Delete(&model.Candidate{}).Error; err != nil {
+			// 已处理的 RSS 记录兼作跨订阅去重依据，重新导入不能使其再次发布。
+			if err := tx.Where("source_id IN ? AND (feed_url IS NULL OR processed_hash <> hash)", update.Reset).Delete(&model.Candidate{}).Error; err != nil {
 				return err
 			}
 			// 保留停用开关和累计用量，重新发现变更来源的条目。
@@ -119,6 +120,17 @@ func (s *Store) ReplaceRegistry(ctx context.Context, actor int64, update Registr
 		}
 		return tx.Create(&model.Audit{Actor: actor, Action: "import", Target: "sources.json", Detail: fmt.Sprintf("%d 个商家，%d 个来源", len(update.Vendors), update.SourceCount)}).Error
 	})
+}
+
+/*
+MarkVendorsMigrated
+@Description 所有历史关联提交成功后才设置标志，中断时仍可幂等重跑。
+@Create OpenCode 2026-12-14
+@Param ctx context.Context 启动上下文
+@Return err error 标记失败原因
+*/
+func (s *Store) MarkVendorsMigrated(ctx context.Context) error {
+	return s.db.WithContext(ctx).Model(&model.SourceRegistry{}).Where("id = ?", 1).UpdateColumn("vendors_migrated", true).Error
 }
 
 /*

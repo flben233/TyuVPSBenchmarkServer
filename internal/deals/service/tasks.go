@@ -173,6 +173,15 @@ func (p *Pipeline) SyncTasks(ctx context.Context) error {
 		return err
 	}
 	// 最多四个任务并发访问执行器。结果通道能容纳整轮错误，单个任务失败不阻塞其他任务。
+	now := time.Now()
+	// 已排队超过半分钟的任务每十秒查询一次；投递、取消和运行中任务仍每轮处理。
+	if now.Before(p.nextQueuePoll) {
+		tasks = slices.DeleteFunc(tasks, func(t model.AgentTask) bool {
+			return t.State == "queued" && !t.LegacyShadow && now.Sub(t.CreatedAt) > 30*time.Second
+		})
+	} else {
+		p.nextQueuePoll = now.Add(10 * time.Second)
+	}
 	errs := make(chan error, len(tasks))
 	limit := make(chan struct{}, 4)
 	for _, t := range tasks {
@@ -200,15 +209,14 @@ taskAllowed
 @Param db *store.Store 当前事务或连接
 @Param t model.AgentTask 任务快照
 @Return allowed bool 是否允许使用任务结果
+@Return err error 读取开关失败时保留任务，下轮再查
 */
-func (p *Pipeline) taskAllowed(ctx context.Context, db *store.Store, t model.AgentTask) bool {
-	s := p.sourceByID[t.Source]
+func (p *Pipeline) taskAllowed(ctx context.Context, db *store.Store, t model.AgentTask) (bool, error) {
 	// 升级前未完成的对照任务只能取消，绝不能取得发布权。
-	if t.LegacyShadow || s.ID == "" || p.taskVersion(s) != t.Version {
-		return false
+	if t.LegacyShadow || t.Version == "" || p.versions[t.Source] != t.Version {
+		return false, nil
 	}
-	state, err := db.GetSourceProgress(ctx, s.ID)
-	return err == nil && !state.Disabled && !db.Disabled(ctx, t.Merchant)
+	return db.TaskEnabled(ctx, t.Source, t.Merchant)
 }
 
 /*
@@ -232,14 +240,76 @@ func (p *Pipeline) syncOne(ctx context.Context, old model.AgentTask) error {
 	}
 	// 网络调用前只短暂读取当前授权；拿到结果后还要在业务事务中复查一次。
 	p.configMu.RLock()
-	allowed := p.taskAllowed(ctx, p.store, old)
+	allowed, err := p.taskAllowed(ctx, p.store, old)
 	p.configMu.RUnlock()
+	if err != nil {
+		return err
+	}
 	t := old
-	now := time.Now().UTC()
-	var out batchOutput
-	if !allowed || old.State == "cancelling" {
-		// 取消优先于首次投递。远端不存在时可直接完成；存在时仍需轮询到终态并结算用量。
+	if !allowed {
 		t.State = "cancelling"
+	}
+	// 仅在首次投递或幂等重投时加载完整任务，排队和运行时不读取图片。
+	if t.State == "pending" {
+		full, err := p.store.Task(ctx, t.ID)
+		if err != nil || full.State != old.State {
+			return err
+		}
+		t.Payload = full.Payload
+	}
+	var out batchOutput
+	if err := e.advance(ctx, &t, &out); err != nil {
+		return err
+	}
+	if t.Finished == nil {
+		// 中间态只提交新增事件和用量，未变化时跳过空写。
+		if t.State == old.State && len(t.Events) == len(old.Events) && t.Usage == old.Usage &&
+			(t.Heartbeat == old.Heartbeat || t.Heartbeat != nil && old.Heartbeat != nil && t.Heartbeat.Equal(*old.Heartbeat)) {
+			return nil
+		}
+		return p.store.SyncTask(ctx, old, &t, nil)
+	}
+	// 先取配置读锁再开 SQLite 事务，和热导入保持一致的加锁顺序。
+	p.configMu.RLock()
+	defer p.configMu.RUnlock()
+	return p.store.SyncTask(ctx, old, &t, func(db *store.Store) error {
+		allowed, err := p.taskAllowed(ctx, db, t)
+		if err != nil {
+			return err
+		}
+		if !allowed {
+			// 配置变更或来源停用后，旧请求既不能发布，也不能作为人工重试的输入。
+			t.State = "cancelled"
+			for i := range t.Items {
+				t.Items[i].Status = "stale"
+			}
+			t.Payload = nil
+			return nil
+		}
+		if t.Payload == nil {
+			full, err := db.Task(ctx, t.ID)
+			if err != nil {
+				return err
+			}
+			t.Payload = full.Payload
+		}
+		return p.applyBatch(ctx, db, &t, out, *t.Finished)
+	})
+}
+
+/*
+advance
+@Description 完成一次远端协议交互，事件收齐且结果可读取后才标记终态。
+@Create OpenCode 2026-12-14
+@Param ctx context.Context 对账上下文
+@Param t *model.AgentTask 可丢弃的本轮快照
+@Param out *batchOutput 执行结果
+@Return err error 可在下一轮重试的传输或协议错误
+*/
+func (e taskClient) advance(ctx context.Context, t *model.AgentTask, out *batchOutput) error {
+	path := "/" + t.ID
+	if t.State == "cancelling" {
+		// 取消优先于首次投递。远端不存在时可直接完成；存在时仍需轮询到终态并结算用量。
 		code, err := e.taskRequest(ctx, "POST", path+"/cancel", nil, nil)
 		if code == 404 {
 			t.State = "cancelled"
@@ -247,7 +317,7 @@ func (p *Pipeline) syncOne(ctx context.Context, old model.AgentTask) error {
 		} else if err != nil {
 			return err
 		}
-	} else if old.State == "pending" {
+	} else if t.State == "pending" {
 		// POST 超时不代表远端没收到。瞬时错误保持 pending，下轮原样重投，由 Python 按 ID 去重。
 		code, err := e.taskRequest(ctx, "POST", "", t.Payload, nil)
 		// 请求格式、大小或幂等冲突无法靠相同请求修复，不再等待远端结果。
@@ -277,12 +347,16 @@ func (p *Pipeline) syncOne(ctx context.Context, old model.AgentTask) error {
 		} else if err != nil {
 			return err
 		} else {
-			if status.ID != old.ID {
+			if status.ID != t.ID {
 				return errors.New("mismatched task")
 			}
 			t.Started, t.Heartbeat, t.Progress = status.Started, status.Heartbeat, status.Progress
 			t.Usage, t.Error = status.Usage, status.Error
 			t.Events = append(t.Events, status.Events...)
+			// 满页时保留当前非终态，避免重复投递或遗漏尾部事件。
+			if len(status.Events) == 128 {
+				return nil
+			}
 			if t.State == "cancelling" {
 				// 即使远端恰好成功，本地取消也不能转回 succeeded 并获得发布权。
 				if !slices.Contains([]string{"running", "queued", "cancelling"}, status.State) {
@@ -291,43 +365,22 @@ func (p *Pipeline) syncOne(ctx context.Context, old model.AgentTask) error {
 			} else {
 				t.State = status.State
 			}
-			// 执行器每页最多返回 128 条。满页时保留旧状态继续翻页，防止遗漏尾部工具失败事件。
-			if len(status.Events) == 128 {
-				t.State = old.State
-			}
 		}
 	}
 	switch t.State {
 	case "succeeded", "partial":
 		// 结果可重复读取。取结果失败时不提交终态、不释放占用，下轮仍能从原快照继续。
-		if _, err := e.taskRequest(ctx, "GET", path+"/result", nil, &out); err != nil {
+		if _, err := e.taskRequest(ctx, "GET", path+"/result", nil, out); err != nil {
 			return err
 		}
 	case "failed", "timed_out", "cancelled":
 		// 没有可采信的模型输出，仍走下方终态事务安排重试或标记失效。
 	case "running", "queued", "cancelling", "pending":
-		// 没有状态、事件或心跳变化时跳过空写。中间态不运行 applyBatch。
-		if t.State == old.State && len(t.Events) == len(old.Events) && (t.Heartbeat == old.Heartbeat || t.Heartbeat != nil && old.Heartbeat != nil && t.Heartbeat.Equal(*old.Heartbeat)) {
-			return nil
-		}
-		return p.store.SyncTask(ctx, old, &t, nil)
+		return nil
 	default:
 		return errors.New("unrecognized task state")
 	}
-	// 至此网络阶段结束。先取配置读锁再开 SQLite 事务，和热导入保持一致的加锁顺序。
+	now := time.Now().UTC()
 	t.Finished = &now
-	p.configMu.RLock()
-	defer p.configMu.RUnlock()
-	return p.store.SyncTask(ctx, old, &t, func(db *store.Store) error {
-		if !p.taskAllowed(ctx, db, t) {
-			// 配置变更或来源停用后，旧请求既不能发布，也不能作为人工重试的输入。
-			t.State = "cancelled"
-			for i := range t.Items {
-				t.Items[i].Status = "stale"
-			}
-			t.Payload = nil
-			return nil
-		}
-		return p.applyBatch(ctx, db, &t, out, now)
-	})
+	return nil
 }

@@ -22,6 +22,7 @@ import (
 type testBatch struct {
 	ID             string `json:"task_id"`
 	Type, Selector string
+	Affiliates     map[string]model.AffiliateRule // 任务内的商家推广配置
 	Cart           bool
 	Hosts          []string  // 复查与试券域名
 	AsOf           time.Time `json:"as_of"`
@@ -30,6 +31,7 @@ type testBatch struct {
 
 type testItem struct {
 	ID       string
+	Title    string
 	Document model.Document
 	URLs     []string
 	Options  []struct {
@@ -107,7 +109,7 @@ func syncTasks(t *testing.T, p *service.Pipeline) {
 
 /*
 TestDealsSnapshotQuotesAndStock
-@Description 快照报价必须逐字命中；根地址拼写等价，不能放宽查询参数或把非零库存当作售罄。
+@Description 允许模型用不同语言概括库存；仍关联实际访问的页面并追踪补货。
 @Create OpenCode 2026-12-14
 @Param t *testing.T 测试上下文
 */
@@ -127,11 +129,8 @@ func TestDealsSnapshotQuotesAndStock(t *testing.T) {
 		}
 		return json.RawMessage(`[
 			{"merchant":"Shop","campaign":"Specials","plan":"KVM","price":"21.99","currency":"USD","billing_months":12,"quote":"$21.99/yr","evidence_url":"https://shop.test/"},
-			{"merchant":"Shop","campaign":"Spliced","plan":"KVM","price":"21.99","currency":"USD","billing_months":12,"quote":"KVM $21.99/yr","evidence_url":"https://shop.test"},
 			{"merchant":"Shop","campaign":"Wrong","plan":"KVM","price":"21.99","currency":"USD","billing_months":12,"quote":"$21.99/yr","evidence_url":"https://shop.test/?other"},
-			{"merchant":"Shop","campaign":"Budget","plan":"Tokyo","sku":"Tokyo","availability":"sold_out","quote":"Tokyo 0 Available","evidence_url":"https://shop.test"},
-			{"merchant":"Shop","campaign":"Budget","plan":"London","availability":"sold_out","quote":"0 Available","evidence_url":"https://shop.test"},
-			{"merchant":"Shop","campaign":"Budget","plan":"Paris","availability":"sold_out","quote":"Paris 10 Available","evidence_url":"https://shop.test"}
+			{"merchant":"Shop","campaign":"Budget","plan":"Tokyo","sku":"Tokyo","availability":"sold_out","quote":"在庫なし","evidence_url":"https://shop.test"}
 		]`), []model.Document{doc}
 	})
 	defer api.Close()
@@ -207,7 +206,7 @@ func TestDealsAgentCrossSource(t *testing.T) {
 				t.Error(err)
 				return
 			}
-			edition := map[string]string{"site": "", "forum": "Ongoing", "channel": strconv.Itoa(now.Year())}[task.Source]
+			edition := map[string]string{"site": "", "forum": "", "channel": strconv.Itoa(now.Year())}[task.Source]
 			fmt.Fprintf(w, `{"documents":[{"url":"https://shop.test/sale","text":"VPS $10 USD per year. Edition B VPS $12 USD per year."}],
 			  "results":[{"item_id":%q,"status":"accepted","offers":[
 			    {"campaign":%q,"edition":%q,"merchant":"Shop","plan":"VPS","price":"10","currency":"USD","billing_months":12,"evidence_url":"https://shop.test/sale","quote":"VPS $10 USD per year"},
@@ -254,7 +253,7 @@ func TestDealsAgentCrossSource(t *testing.T) {
 
 /*
 TestDealsUnlistedLinks
-@Description 无商家配置的社区批次可以跨站发现商品；拒绝借用另一帖、超深或伪造的证据。
+@Description 社区可从实际链接发现商家并访问其子域和任意路径，同批其他帖子不能借用无关站点。
 @Create OpenCode 2026-12-13
 @Param t *testing.T 测试上下文
 */
@@ -303,7 +302,7 @@ func TestDealsUnlistedLinks(t *testing.T) {
 		t.Fatalf("bad provisional vendor: %+v %v", vendors, err)
 	}
 	var offers []model.Offer
-	if err = db.Find(&offers).Error; err != nil || len(offers) != 1 || offers[0].VerifiedAt != nil || offers[0].Terms.PurchaseURL != product || offers[0].EvidenceRank != 1 {
+	if err = db.Find(&offers).Error; err != nil || len(offers) != 3 || offers[0].VerifiedAt != nil || offers[0].Terms.PurchaseURL != product || offers[0].EvidenceRank != 1 {
 		t.Fatalf("unexpected evidence or privilege: %+v %v", offers, err)
 	}
 	// 停用后即使下架最后一条活动，仍保留禁用记录。
@@ -324,7 +323,7 @@ func TestDealsUnlistedLinks(t *testing.T) {
 
 /*
 TestDealsAgentBatch
-@Description 验证批内证据隔离、漏答、重启对账、增量记账与重复投递保护。
+@Description 验证同站证据共享、漏答、重启对账、增量记账与重复投递保护。
 @Create OpenCode 2026-12-12
 @Param t *testing.T 测试上下文
 */
@@ -353,13 +352,25 @@ func TestDealsAgentBatch(t *testing.T) {
 			fmt.Fprint(w, `{}`)
 		default:
 			id := strings.TrimPrefix(r.URL.Path, "/internal/deals/tasks/")
-			if reads.Add(1) == 1 {
+			switch reads.Add(1) {
+			case 1:
 				fmt.Fprintf(w, `{"id":%q,"state":"running","events":[{"seq":1,"step":"model_started"}],"usage":{"model_calls":1,"input_tokens":123}}`, id)
-			} else {
+			case 2:
+				// 远端已完成但事件恰好满页，本地必须等到下一页才取结果。
 				if r.URL.Query().Get("after_seq") != "1" {
 					t.Error("lost event cursor")
 				}
-				fmt.Fprintf(w, `{"id":%q,"state":"succeeded","events":[{"seq":2,"step":"succeeded"}],"usage":{"model_calls":2,"input_tokens":180,"output_tokens":20}}`, id)
+				events := make([]model.AgentEvent, 128)
+				for i := range events {
+					events[i].Seq = i + 2
+				}
+				data, _ := json.Marshal(events)
+				fmt.Fprintf(w, `{"id":%q,"state":"succeeded","events":%s,"usage":{"model_calls":2,"input_tokens":180,"output_tokens":20}}`, id, data)
+			default:
+				if r.URL.Query().Get("after_seq") != "129" {
+					t.Error("lost full event page")
+				}
+				fmt.Fprintf(w, `{"id":%q,"state":"succeeded","events":[{"seq":130,"step":"succeeded"}],"usage":{"model_calls":2,"input_tokens":180,"output_tokens":20}}`, id)
 			}
 		}
 	}))
@@ -399,17 +410,26 @@ func TestDealsAgentBatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// 轮询摘要不能携带原文；重启后终态仍需完整请求来验证逐项证据。
+	s, err := store.Open(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending, err := s.Tasks(ctx, true)
+	if err != nil || len(pending) != 1 || pending[0].Payload != nil {
+		t.Fatalf("unexpected polling payload: count=%d err=%v", len(pending), err)
+	}
 	for range 3 {
 		if err = p.SyncTasks(ctx); err != nil {
 			t.Fatal(err)
 		}
 	}
 	var task model.AgentTask
-	if err = db.First(&task).Error; err != nil || task.State != "partial" || !task.Ack || len(task.Events) != 2 || submits.Load() != 1 {
+	if err = db.First(&task).Error; err != nil || task.State != "partial" || !task.Ack || len(task.Events) != 130 || submits.Load() != 1 {
 		t.Fatalf("task=%+v err=%v", task, err)
 	}
 	for _, item := range task.Items {
-		if item.ID == "first" {
+		if item.ID == "first" || item.ID == "other" {
 			if len(item.Evidence) != 1 || item.Evidence[0] != "shop.test" {
 				t.Fatalf("unexpected evidence: %+v", item)
 			}
@@ -426,7 +446,7 @@ func TestDealsAgentBatch(t *testing.T) {
 		t.Fatalf("campaigns=%v %v", rows, err)
 	}
 	var retries []model.Candidate
-	if err = db.Where("retry_after > ?", now).Find(&retries).Error; err != nil || len(retries) != 2 {
+	if err = db.Where("retry_after > ?", now).Find(&retries).Error; err != nil || len(retries) != 1 || retries[0].Key != "missing" {
 		t.Fatalf("retries=%v %v", retries, err)
 	}
 }
@@ -499,7 +519,7 @@ func TestDealsAgentCancellation(t *testing.T) {
 
 /*
 TestDealsAgentReview
-@Description 同一页面多活动共享一次复查，拒绝错引与人工下架后的晚到结果。
+@Description 同一页面的多场活动共享一次复查，分别应用有效、失效和无法确认的结论。
 @Create OpenCode 2026-12-12
 @Param t *testing.T 测试上下文
 */
@@ -519,7 +539,7 @@ func TestDealsAgentReview(t *testing.T) {
 			fmt.Fprint(w, `{"documents":[{"url":"https://shop.test/","text":"Winter Sale expired. Summer Sale available. Autumn Sale."}],
 			"results":[{"item_id":"1","status":"accepted","review":{"verdict":"invalid","quote":"Winter Sale expired","url":"https://shop.test/"}},
 			{"item_id":"2","status":"accepted","review":{"verdict":"valid","quote":"Summer Sale available","url":"https://shop.test/"}},
-			{"item_id":"3","status":"accepted","review":{"verdict":"valid","quote":"Summer Sale available","url":"https://shop.test/"}}]}`)
+			{"item_id":"3","status":"accepted","review":{"verdict":"unknown","quote":"Summer Sale available","url":"https://shop.test/"}}]}`)
 		default:
 			fmt.Fprintf(w, `{"state":"succeeded","id":%q}`, strings.TrimPrefix(r.URL.Path, "/internal/deals/tasks/"))
 		}
@@ -553,5 +573,90 @@ func TestDealsAgentReview(t *testing.T) {
 	var campaigns []model.Campaign
 	if err = db.Order("id").Find(&campaigns).Error; err != nil || len(campaigns) != 3 || campaigns[0].State != model.Ended || campaigns[1].State != model.Removed || campaigns[1].Checked != nil || campaigns[2].Verified != nil || !campaigns[2].NextCheck.After(now) {
 		t.Fatalf("unexpected result %+v %v", campaigns, err)
+	}
+}
+
+/*
+TestDealsReviewScheduling
+@Description 混合入口组批只投递可核验活动；缺少证据按周期退避，超预算和工具故障区别处理。
+@Create OpenCode 2026-12-14
+@Param t *testing.T 测试上下文
+*/
+func TestDealsReviewScheduling(t *testing.T) {
+	ctx, db := context.Background(), openDealsTestDB(t)
+	now := time.Now().UTC()
+	t.Setenv("DEALS_RECHECK_INTERVAL", "6h")
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	api := taskServer(t, func(b testBatch, i testItem) (any, []model.Document) {
+		expected := map[string]string{
+			"1": "https://shop.test/", "2": "https://shop.test/cart", "3": "https://shop.test/item",
+			"4": "https://unknown.test/item", "6": "https://promo.test/cart",
+		}
+		if len(i.Options) != 1 || len(i.URLs) != 1 || i.URLs[0] != expected[i.ID] {
+			t.Errorf("unexpected review batch: %+v", b)
+		}
+		return store.Review{Verdict: "unknown"}, nil
+	})
+	defer api.Close()
+	p, err := service.Open(db, service.Settings{Sources: []service.Source{
+		{ID: "news", Kind: "rss", Name: "Forum", URL: "https://forum.test/feed"},
+		{ID: "paused", Kind: "rss", Name: "Paused", URL: "https://paused.test/feed"},
+		{ID: "coupon", Kind: "rss", Name: "Cart", URL: "https://promo.test/feed", OfficialHost: "promo.test", Browser: true, Cart: true},
+	}}, api.URL, "internal", nil)
+	must(err)
+	must(db.Create(&model.SourceProgress{SourceID: "paused", Disabled: true}).Error)
+	must(db.Create(&model.Vendor{ID: "auto:shop.test", Host: "shop.test", Name: "Shop"}).Error)
+	for n, url := range []string{"", "https://shop.test/cart", "https://shop.test/item", "https://unknown.test/item", "https://shop.test/paused", "https://promo.test/cart"} {
+		c := model.Campaign{Key: strconv.Itoa(n), MerchantID: "auto:shop.test", State: model.Active, Confirmed: now, Title: "Sale"}
+		source := "news"
+		if n == 3 {
+			c.MerchantID = "unresolved"
+		}
+		if n == 4 {
+			source = "paused"
+		}
+		if n == 5 {
+			source, c.MerchantID = "coupon", "auto:promo.test"
+		}
+		must(db.Create(&c).Error)
+		o := model.Offer{CampaignID: c.ID, Key: c.Key, Terms: model.OfferTerms{PurchaseURL: url}}
+		if n == 5 {
+			months := 12
+			o.Terms.Plan, o.Terms.Coupon, o.Terms.Currency, o.Terms.BillingMonths = "VPS", "SAVE", "USD", &months
+		}
+		must(db.Create(&o).Error)
+		must(db.Create(&model.SourceEvidence{DealID: o.ID, Key: c.Key, Kind: "community", SourceID: source}).Error)
+	}
+	must(p.Recheck(ctx, now))
+	syncTasks(t, p)
+	var rows []model.Campaign
+	must(db.Order("id").Find(&rows).Error)
+	for _, c := range rows {
+		if !c.Confirmed.Equal(now) || c.Checked != nil || c.NextCheck.Before(now.Add(6*time.Hour)) || (c.ID != 5) != (c.ReviewFailures == 1) {
+			t.Fatalf("unexpected scheduling: %+v", c)
+		}
+	}
+	s, err := store.Open(db)
+	must(err)
+	c := rows[2]
+	for _, step := range []struct {
+		reason string
+		delay  time.Duration
+	}{{"transient", 30 * time.Minute}, {"budget", 24 * time.Hour}} {
+		must(s.DelayReview(ctx, c, now, step.reason))
+		must(db.First(&c, c.ID).Error)
+		if !c.NextCheck.Equal(now.Add(step.delay)) {
+			t.Fatalf("%s: %+v", step.reason, c)
+		}
+	}
+	must(s.Reviewed(ctx, c, store.Review{Verdict: "valid", Method: "website"}, now))
+	must(db.First(&c, c.ID).Error)
+	if c.ReviewFailures != 0 || !c.NextCheck.Equal(now.Add(6*time.Hour)) {
+		t.Fatalf("backoff not reset: %+v", c)
 	}
 }

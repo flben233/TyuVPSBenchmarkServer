@@ -40,6 +40,10 @@ const couponStates = {
   not_applicable: "套餐不适用", minimum_not_met: "未达到门槛", login_required: "需要登录",
   sold_out: "已售罄", unavailable: "页面或工具不可用", unknown: "证据不足",
 };
+const reviewStates = {
+  valid: "活动有效", invalid: "活动失效", sold_out: "已售罄", inventory: "仅更新库存",
+  unknown: "证据不足", transient: "临时故障", budget: "预算耗尽",
+};
 const label = step => steps[step] || states[step] || step;
 const date = value => value ? new Date(value).toLocaleString("zh-CN") : "—";
 const seconds = (from, to) => Math.max(0, Math.floor(((to ? Date.parse(to) : clock.value) - Date.parse(from)) / 1000));
@@ -122,7 +126,7 @@ onBeforeUnmount(() => { disposed = true; clearTimeout(timer); });
       <p v-if="current.Parent">重试自 {{ current.Parent }}</p>
       <p>最近心跳 {{ date(current.Heartbeat) }}<br>有效进展 {{ date(current.Progress) }}</p>
       <p v-for="i in current.Items" :key="i.ID">
-        {{ i.ID }} · {{ label(i.Status) }} · {{ i.Summary }} {{ i.Count ? `${i.Count} 个报价` : '' }}
+        {{ i.ID }} · {{ label(i.Status) }} · {{ current.Kind === 'review' ? reviewStates[i.Summary] || i.Summary : i.Summary }} {{ i.Count ? `${i.Count} 个报价` : '' }}
         <template v-if="i.Evidence?.length"><br>证据：{{ i.Evidence.join('、') }}</template>
         <template v-for="check in i.Coupons" :key="check.OptionID">
           <br>匿名验券 · 套餐 #{{ check.OptionID }} · {{ couponStates[check.Status] || "未核验" }}

@@ -13,6 +13,21 @@ import (
 	"VPSBenchmarkBackend/internal/deals/store"
 )
 
+// registry 按配置版本整体替换，运行时不再持有旧格式商家清单。
+type registry struct {
+	sources       Settings             // 仅含来源的导出快照
+	feeds         []Source             // 按清单顺序绑定商家后的来源
+	sourceByID    map[string]Source    // 来源和人工复查工作流
+	merchantByID  map[string]Merchant  // 授权商家资料
+	merchantHost  map[string]Merchant  // 官方主机
+	byRoot        map[string]Merchant  // 同一注册域的商家归属
+	byName        map[string]string    // 名称和别名只用于社区归属
+	accounts      map[[2]string]string // 已确认的论坛和发布账号
+	legacyIDs     map[string][]string  // 未确认商家的旧键，不授予官方身份
+	campaignNames map[string]string    // 单活动专页固定名称
+	versions      map[string]string    // 包含商家授权和工作流的任务指纹
+}
+
 /*
 loadRegistry
 @Description 启动时只恢复已提交的版本。显式配置也走相同的导入路径，便于离线回放。
@@ -36,6 +51,19 @@ func (p *Pipeline) loadRegistry(initial Settings) error {
 		}
 	}
 	p.jobs, p.stopJobs = context.WithCancel(ctx)
+	// 旧论坛使用站点特定主题 ID，升级到通用 RSS 后靠原帖地址复用已有进度。
+	var feeds []string
+	for _, s := range settings.Sources {
+		if s.Kind == "rss" || s.Kind == "forum" {
+			feeds = append(feeds, s.ID)
+		}
+	}
+	if err := p.store.BackfillFeedURLs(ctx, feeds, canonicalURL); err != nil {
+		return err
+	}
+	if err := p.normalizeVendors(ctx); err != nil {
+		return err
+	}
 	// 旧快照的商家详情和渠道绑定在同一 SQLite 事务中迁移，不重置已采集的游标。
 	if settings.Merchants != nil {
 		if err = p.replaceSettings(ctx, 0, settings); err != nil {
@@ -47,54 +75,83 @@ func (p *Pipeline) loadRegistry(initial Settings) error {
 		if err != nil {
 			return err
 		}
-		clean, runtime, _, err := sourceRegistry(settings, rows)
+		p.registry, _, err = sourceRegistry(settings, rows)
 		if err != nil {
 			return err
 		}
-		p.sources = clean
-		p.indexSettings(runtime)
 	}
-	// 两个 nil 表示沿用数据库；显式空数组表示要求清空。不要在判断前把 nil 归一化。
-	if initial.Sources == nil && initial.Merchants == nil {
-		return nil
+	// 两个 nil 表示沿用数据库；显式空数组表示要求清空。
+	if initial.Sources != nil || initial.Merchants != nil {
+		if initial.Sources == nil {
+			initial.Sources = []Source{}
+		}
+		if err = p.replaceSettings(ctx, 0, initial); err != nil {
+			return err
+		}
 	}
-	if initial.Sources == nil {
-		initial.Sources = []Source{}
+	// 旧库仅补关联一次；导入和重启均不应反复猜测仍有歧义的历史商家。
+	if row.ID != 0 && !row.VendorsMigrated {
+		if err = p.restoreLegacyVendors(ctx); err != nil {
+			return err
+		}
+		return p.store.MarkVendorsMigrated(ctx)
 	}
-	return p.replaceSettings(ctx, 0, initial)
+	return nil
 }
 
 // 带空格的内部标识不会与导入的来源 ID 冲突。人工录入的活动仅访问已登记商家的公开链接。
 const manualReview = "manual review"
 
 /*
-indexSettings
-@Description 构建只读查找表。运行时仅在持有配置写锁且数据库提交成功后调用。
+index
+@Description 一次性生成查找表和授权指纹。按稳定 ID 顺序保留重名时的原有优先级。
 @Create OpenCode 2026-12-12 20:11:26
-@Param settings Settings 完整来源及商家配置
-@Modify description 建立官网单活动专页的名称索引。
+@Param merchants []Merchant 已确认商家，按 ID 排序
 */
-func (p *Pipeline) indexSettings(settings Settings) {
-	// 运行时合并数据库中的人工资料和来源授权，剥离其他自动发现的未确认域名。
-	p.settings = settings
-	p.sourceByID = make(map[string]Source, len(settings.Sources))
+func (p *registry) index(merchants []Merchant) {
+	p.sourceByID = make(map[string]Source, len(p.feeds))
 	p.sourceByID[manualReview] = Source{ID: manualReview, Kind: "manual"}
 	p.campaignNames = make(map[string]string)
-	p.merchantByID = make(map[string]Merchant, len(settings.Merchants))
+	p.merchantByID = make(map[string]Merchant, len(merchants))
 	p.merchantHost = make(map[string]Merchant)
+	p.byRoot = make(map[string]Merchant)
+	p.byName, p.accounts = map[string]string{}, map[[2]string]string{}
 	// 专页名称按规范化 URL 共享，社区帖跟进同一官网时也能归并到同一活动。
-	for _, s := range settings.Sources {
+	for _, s := range p.feeds {
 		p.sourceByID[s.ID] = s
 		if s.CampaignName != "" {
 			p.campaignNames[canonicalURL(s.URL)] = s.CampaignName
 		}
 	}
 	// 所有确认的域名均可归属官网；仅见于外链的主机不进入这个索引。
-	for _, m := range settings.Merchants {
+	for _, m := range merchants {
 		p.merchantByID[m.ID] = m
 		for _, host := range m.Hosts {
 			p.merchantHost[host] = m
+			root := model.SiteRoot(host)
+			if p.byRoot[root].ID == "" {
+				p.byRoot[root] = m
+			}
 		}
+		for _, name := range slices.Concat([]string{m.Name, m.ID}, m.Aliases) {
+			if k := labelKey(name); k != "" && p.byName[k] == "" {
+				p.byName[k] = m.ID
+			}
+		}
+		for forum, names := range m.ForumAccounts {
+			for _, name := range names {
+				key := [2]string{forum, strings.ToLower(strings.TrimSpace(name))}
+				if key[1] != "" && p.accounts[key] == "" {
+					p.accounts[key] = m.ID
+				}
+			}
+		}
+	}
+	// 维持在途任务的哈希格式，避免每次轮询重新序列化全部商家。
+	p.versions = make(map[string]string, len(p.sourceByID))
+	for id, s := range p.sourceByID {
+		data, _ := json.Marshal([]any{s, merchants, p.campaignNames})
+		p.versions[id] = hashText(string(data))[:16]
 	}
 }
 
@@ -113,17 +170,55 @@ func vendorProfile(v model.Vendor) Merchant {
 
 /*
 autoID
-@Description 自动商家按主机稳定归并，兼容历史 www 键及后台标识长度限制。
+@Description 按注册域归并商家，兼容历史自动商家前缀和后台标识长度限制。
 @Create OpenCode 2026-12-13
 @Param host string 合法主机名
 @Return id string 注册表主键
 */
 func autoID(host string) string {
-	key := strings.TrimPrefix(host, "www.")
+	key := model.SiteRoot(host)
 	if len(key) > 155 {
 		key = hashText(key)
 	}
 	return "auto:" + key
+}
+
+/*
+normalizeVendors
+@Description 将历史子域自动 ID 迁到注册域，沿用原活动键、价格历史和后台设置。
+@Create OpenCode 2026-12-15
+@Param ctx context.Context 启动上下文
+@Return err error 迁移失败原因
+*/
+func (p *Pipeline) normalizeVendors(ctx context.Context) error {
+	rows, err := p.store.Vendors(ctx)
+	if err != nil {
+		return err
+	}
+	byID := make(map[string]model.Vendor, len(rows))
+	for _, v := range rows {
+		byID[v.ID] = v
+	}
+	for _, old := range rows {
+		id := autoID(old.Host)
+		if !strings.HasPrefix(old.ID, "auto:") || id == old.ID {
+			continue
+		}
+		v, exists := byID[id]
+		if !exists {
+			v = old
+			v.ID = id
+			v.PreviousIDs = append(v.PreviousIDs, old.ID)
+		} else if err := mergeVendor(&v, old); err != nil {
+			// 两份不同的人工配置不能静默覆盖，保留精确主机归属供管理员选择。
+			continue
+		}
+		if err := p.store.SaveVendor(ctx, 0, "merge", v, old.ID); err != nil {
+			return err
+		}
+		byID[id] = v
+	}
+	return nil
 }
 
 /*
@@ -156,7 +251,7 @@ func (p *Pipeline) restoreLegacyVendors(ctx context.Context) error {
 	}
 	// 短链、社区平台、同名多站及多个名称共用同一站点均不能证明唯一商家身份。
 	blocked := map[string]bool{}
-	for _, s := range p.settings.Sources {
+	for _, s := range p.feeds {
 		if s.Merchant == "" {
 			for _, host := range s.allowedHosts() {
 				blocked[host] = true
@@ -174,14 +269,14 @@ func (p *Pipeline) restoreLegacyVendors(ctx context.Context) error {
 			continue
 		}
 		host := u.Hostname()
-		id := owners[host]
+		id := firstText(owners[host], p.byRoot[model.SiteRoot(host)].ID)
 		if id == "" {
 			id = autoID(host)
 		}
 		v := vendors[id]
 		if v.ID == "" {
 			v = model.Vendor{ID: id, Host: host, Name: o.Merchant}
-		} else if v.Disabled || (owners[host] == "" && autoID(v.Host) != id) ||
+		} else if v.Disabled || !sameSite(vendorProfile(v).Hosts, host) ||
 			(labelKey(v.Name) != old && !slices.ContainsFunc(v.Aliases, func(alias string) bool { return labelKey(alias) == old })) {
 			ambiguous[old] = true
 			continue
@@ -215,27 +310,60 @@ func (p *Pipeline) restoreLegacyVendors(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	_, runtime, _, err := sourceRegistry(p.sources, rows)
-	if err == nil {
-		p.indexSettings(runtime)
-	}
+	p.registry, _, err = sourceRegistry(p.sources, rows)
 	return err
 }
 
 /*
+importLegacy
+@Description 将旧清单转成来源与商家绑定，已确认的档案和停用状态优先。
+@Create OpenCode 2026-12-14
+@Param vendors map[string]model.Vendor 本次导入的商家副本
+@Param owners map[string]string 已登记域名的归属
+@Return err error 主域或附加域名冲突
+*/
+func (s *Settings) importLegacy(vendors map[string]model.Vendor, owners map[string]string) error {
+	for _, m := range s.Merchants {
+		v := vendors[m.ID]
+		if v.Host != "" && v.Host != m.Hosts[0] {
+			return &common.InvalidParamError{Message: "商家主域名冲突: " + m.ID}
+		}
+		for _, host := range m.Hosts {
+			if owner := owners[host]; owner != "" && owner != m.ID {
+				return &common.InvalidParamError{Message: "商家域名冲突: " + host}
+			}
+			if !v.Managed {
+				owners[host] = m.ID
+			}
+		}
+		if !v.Managed {
+			v.ID, v.Host, v.Name, v.Manual, v.Managed = m.ID, m.Hosts[0], m.Name, true, true
+			v.Hosts, v.Aliases, v.ForumAccounts = m.Hosts[1:], m.Aliases, m.ForumAccounts
+			v.Affiliate, v.ProductParams, v.PublicParams = m.Affiliate, m.ProductParams, m.PublicParams
+			vendors[m.ID] = v
+		}
+	}
+	s.Sources = slices.Clone(s.Sources)
+	for i, src := range s.Sources {
+		if src.Merchant != "" {
+			s.Sources[i].OfficialHost, s.Sources[i].Merchant = vendors[src.Merchant].Host, ""
+		}
+	}
+	s.Merchants = nil
+	return nil
+}
+
+/*
 sourceRegistry
-@Description 将旧清单转换为纯来源配置，按已确认的入口主机绑定商家。社区源不能批量声明外链为官网。
+@Description 按已确认的入口主机绑定商家。社区源不能批量声明外链为官网。
 @Create OpenCode 2026-12-13
-@Param raw Settings 新旧格式清单
+@Param raw Settings 已校验的来源配置，旧清单在绑定前转换
 @Param rows []model.Vendor 现有商家
-@Return clean Settings 可导出的配置
-@Return runtime Settings 已解析的运行时配置
+@Return runtime *registry 已解析的只读配置
 @Return update store.RegistryUpdate 待提交的商家及绑定关系
 @Return err error 域名归属冲突
 */
-func sourceRegistry(raw Settings, rows []model.Vendor) (clean, runtime Settings, update store.RegistryUpdate, err error) {
-	clean.Sources = slices.Clone(raw.Sources)
-	runtime.Sources = slices.Clone(raw.Sources)
+func sourceRegistry(raw Settings, rows []model.Vendor) (runtime *registry, update store.RegistryUpdate, err error) {
 	byID := map[string]model.Vendor{}
 	update.Owners = map[string]string{}
 	bind := func(id string, hosts []string) {
@@ -250,41 +378,36 @@ func sourceRegistry(raw Settings, rows []model.Vendor) (clean, runtime Settings,
 	for _, v := range rows {
 		v.Sources = nil
 		byID[v.ID] = v
-	}
-	// 兼容旧备份；后台改过的资料和停用状态优先于旧文件。
-	for _, m := range raw.Merchants {
-		v := byID[m.ID]
-		if v.Host != "" && v.Host != m.Hosts[0] {
-			err = &common.InvalidParamError{Message: "商家主域名冲突: " + m.ID}
-			return
-		}
-		if !v.Managed {
-			v.ID, v.Name, v.Host, v.Manual, v.Managed = m.ID, m.Name, m.Hosts[0], true, true
-			v.Hosts, v.Aliases, v.ForumAccounts = m.Hosts[1:], m.Aliases, m.ForumAccounts
-			v.Affiliate, v.ProductParams, v.PublicParams = m.Affiliate, m.ProductParams, m.PublicParams
-			byID[v.ID] = v
-		}
-	}
-	for _, v := range byID {
 		bind(v.ID, vendorProfile(v).Hosts)
 	}
-	// 已迁移的旧清单即使不能覆盖后台资料，也不能声明其他商家的域名。
-	for _, m := range raw.Merchants {
-		for _, h := range m.Hosts {
-			if owner := update.Owners[h]; owner != "" && owner != m.ID {
-				err = &common.InvalidParamError{Message: "商家域名冲突: " + h}
-				return
-			}
+	// 只在导入旧清单时补齐档案，复用同一份域名归属索引检查冲突。
+	if err == nil && raw.Merchants != nil {
+		err = raw.importLegacy(byID, update.Owners)
+	}
+	if err != nil {
+		return
+	}
+	runtime = &registry{sources: raw, feeds: slices.Clone(raw.Sources)}
+	// 历史人工 ID 保持稳定，子域来源复用同一个商家。
+	roots := map[string]string{}
+	for host, id := range update.Owners {
+		root := model.SiteRoot(host)
+		if roots[root] == "" || id < roots[root] {
+			roots[root] = id
 		}
 	}
 	// page 默认就是管理员指定的官网。邮件使用已认证的发件域；共享渠道须显式确认归属。
 	for i, src := range raw.Sources {
+		// 旧视图仅用于导入导出，不参与实际采集、游标重置和工具授权。
+		runtime.feeds[i].Views = nil
+		runtime.feeds[i].Browser, runtime.feeds[i].Cart = false, false
+		if src.Kind == "rss" || src.Kind == "forum" {
+			runtime.feeds[i].Kind = "rss"
+			runtime.feeds[i].Categories = nil
+			runtime.feeds[i].ItemSelector, runtime.feeds[i].ContentSelector, runtime.feeds[i].IndexURL = "", "", ""
+		}
 		host := src.OfficialHost
-		if src.Merchant != "" {
-			host = byID[src.Merchant].Host
-			clean.Sources[i].Merchant = ""
-			clean.Sources[i].OfficialHost = host
-		} else if host == "" && src.Kind == "page" {
+		if host == "" && src.Kind == "page" {
 			u, _ := publicURL(src.URL)
 			host = u.Hostname()
 		} else if host == "" && src.Kind == "email" {
@@ -293,21 +416,22 @@ func sourceRegistry(raw Settings, rows []model.Vendor) (clean, runtime Settings,
 		if host == "" {
 			continue
 		}
-		id := update.Owners[host]
+		root := model.SiteRoot(host)
+		id := firstText(update.Owners[host], roots[root])
 		if id == "" {
 			id = autoID(host)
 		}
+		roots[root] = id
 		v := byID[id]
 		if v.ID == "" {
 			v = model.Vendor{ID: id, Host: host, Name: src.Name}
-		} else if update.Owners[host] == "" && autoID(v.Host) != id {
+		} else if update.Owners[host] == "" && !sameSite(vendorProfile(v).Hosts, host) {
 			err = &common.InvalidParamError{Message: "商家 ID 冲突: " + id}
 			return
 		}
 		v.Sources = append(v.Sources, src.ID)
 		byID[id] = v
-		runtime.Sources[i] = clean.Sources[i]
-		runtime.Sources[i].Merchant = id
+		runtime.feeds[i].Merchant = id
 		bind(id, []string{host})
 		if src.Kind != "telegram" {
 			bind(id, src.allowedHosts())
@@ -322,6 +446,7 @@ func sourceRegistry(raw Settings, rows []model.Vendor) (clean, runtime Settings,
 		extra[id] = append(extra[id], host)
 	}
 	runtime.legacyIDs = map[string][]string{}
+	var merchants []Merchant
 	for _, v := range byID {
 		if !v.Manual && len(v.Sources) == 0 {
 			if len(v.PreviousIDs) > 0 {
@@ -337,9 +462,10 @@ func sourceRegistry(raw Settings, rows []model.Vendor) (clean, runtime Settings,
 			}
 		}
 		slices.Sort(m.Hosts[1:])
-		runtime.Merchants = append(runtime.Merchants, m)
+		merchants = append(merchants, m)
 	}
-	slices.SortFunc(runtime.Merchants, func(a, b Merchant) int { return strings.Compare(a.ID, b.ID) })
+	slices.SortFunc(merchants, func(a, b Merchant) int { return strings.Compare(a.ID, b.ID) })
+	runtime.index(merchants)
 	return
 }
 
@@ -396,10 +522,7 @@ func (p *Pipeline) replaceSettings(ctx context.Context, actor int64, settings Se
 	// 串行比较和替换，完全相同的清单直接返回，不中断采集，也不重复写审计。
 	p.importMu.Lock()
 	defer p.importMu.Unlock()
-	if err := settings.validate(); err != nil {
-		return err
-	}
-	if settings.Merchants == nil && reflect.DeepEqual(settings, p.sources) {
+	if p.registry != nil && settings.Merchants == nil && reflect.DeepEqual(settings, p.sources) {
 		return nil
 	}
 	// 先发取消信号再等读锁释放；即使事务回滚，后续任务也要有可用的上下文。
@@ -412,34 +535,35 @@ func (p *Pipeline) replaceSettings(ctx context.Context, actor int64, settings Se
 	if err != nil {
 		return err
 	}
-	clean, runtime, update, err := sourceRegistry(settings, rows)
+	runtime, update, err := sourceRegistry(settings, rows)
 	if err != nil {
 		return err
 	}
-	content, err := json.Marshal(clean)
+	content, err := json.Marshal(runtime.sources)
 	if err != nil {
 		return err
 	}
-	update.Content, update.SourceCount = string(content), len(clean.Sources)
+	update.Content, update.SourceCount = string(content), len(runtime.feeds)
 	// 从旧来源出发找删除和变更项。新增来源没有旧进度需要清理。
-	next := make(map[string]Source, len(settings.Sources))
-	for _, s := range runtime.Sources {
-		next[s.ID] = s
-	}
-	for _, old := range p.settings.Sources {
-		// 名称和频率变化不影响候选内容，也不应触发邮箱重新收信。
-		s := next[old.ID]
-		old.Interval, old.Name = s.Interval, s.Name
-		if !reflect.DeepEqual(old, s) {
-			update.Reset = append(update.Reset, old.ID)
+	if p.registry != nil {
+		for _, old := range p.feeds {
+			// 名称和频率变化不影响候选内容，也不应触发邮箱重新收信。
+			s := runtime.sourceByID[old.ID]
+			old.Interval, old.Name = s.Interval, s.Name
+			// 工作流只影响尚未处理的帖子，不要求重新采集。
+			if old.Kind == "rss" {
+				old.Workflow = s.Workflow
+			}
+			if !reflect.DeepEqual(old, s) {
+				update.Reset = append(update.Reset, old.ID)
+			}
 		}
 	}
 	// 事务失败仍使用旧索引；提交后在同一把写锁下切换，读者不会看到新旧混用的配置。
 	if err = p.store.ReplaceRegistry(ctx, actor, update); err != nil {
 		return err
 	}
-	p.sources = clean
-	p.indexSettings(runtime)
+	p.registry = runtime
 	return nil
 }
 

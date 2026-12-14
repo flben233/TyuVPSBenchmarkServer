@@ -46,16 +46,50 @@ func (s *Store) Enqueue(ctx context.Context, task model.AgentTask, actor int64) 
 var ErrClaimed = errors.New("task already in progress")
 
 /*
+TaskEnabled
+@Description 一次查询核对来源与任务商家的独立开关，区分数据库故障和主动停用。
+@Create OpenCode 2026-12-14
+@Param ctx context.Context 请求上下文
+@Param source string 来源 ID
+@Param merchant string 商家 ID，社区提取时为空
+@Return enabled bool 是否允许处理
+@Return err error 查询错误
+*/
+func (s *Store) TaskEnabled(ctx context.Context, source, merchant string) (bool, error) {
+	var enabled bool
+	err := s.db.WithContext(ctx).Raw(`SELECT NOT EXISTS (SELECT 1 FROM deals_source_progress WHERE source_id=? AND disabled)
+		AND NOT EXISTS (SELECT 1 FROM deals_vendors WHERE id=? AND disabled)`, source, merchant).Scan(&enabled).Error
+	return enabled, err
+}
+
+/*
 DelayReview
-@Description 工具故障时推迟复查，不更新成功时间或活动版本。
+@Description 临时故障短退避，缺证据按正常周期，超预算加倍；连续失败有上限，不延长活动寿命。
 @Create OpenCode 2026-12-12
 @Param ctx context.Context 对账上下文
 @Param c model.Campaign 当前活动
-@Param next time.Time 重试时间
+@Param now time.Time 调度时间
+@Param reason string 延迟原因；没有入口不计执行失败
 @Return err error 数据库错误
 */
-func (s *Store) DelayReview(ctx context.Context, c model.Campaign, next time.Time) error {
-	return s.db.WithContext(ctx).Model(&model.Campaign{}).Where("id = ? AND revision = ?", c.ID, c.Revision).Update("next_check", next).Error
+func (s *Store) DelayReview(ctx context.Context, c model.Campaign, now time.Time, reason string) error {
+	delay := s.Recheck
+	if reason != "no_entry" {
+		limit := max(24*time.Hour, s.Recheck)
+		switch reason {
+		case "transient":
+			delay = min(delay, 15*time.Minute)
+		case "budget":
+			delay = max(delay+min(delay, limit-delay), 30*time.Minute)
+		}
+		// 逐次翻倍到上限，避免长周期左移导致时长溢出。
+		for n := 0; n < c.ReviewFailures && delay < limit; n++ {
+			delay += min(delay, limit-delay)
+		}
+		c.ReviewFailures++
+	}
+	return s.db.WithContext(ctx).Model(&model.Campaign{}).Where("id = ? AND revision = ?", c.ID, c.Revision).
+		Updates(map[string]any{"next_check": now.Add(delay), "review_failures": c.ReviewFailures}).Error
 }
 
 /*
@@ -68,14 +102,14 @@ Tasks
 @Return err error 查询错误
 */
 func (s *Store) Tasks(ctx context.Context, pending bool) ([]model.AgentTask, error) {
-	db := s.db.WithContext(ctx)
+	db := s.db.WithContext(ctx).Omit("Payload")
 	var tasks []model.AgentTask
 	if pending {
 		// 包括已完成业务写入、但远端确认失败的任务，重启后仍要回收它们的断点。
 		db = db.Where("ack = false").Order("created_at")
 	} else {
 		// 管理页只读摘要。Payload 可能包含原文和内联图片。
-		db = db.Omit("Payload").Order("finished IS NULL DESC, created_at DESC").Limit(100)
+		db = db.Order("finished IS NULL DESC, created_at DESC").Limit(100)
 	}
 	err := db.Find(&tasks).Error
 	return tasks, err
@@ -178,6 +212,10 @@ func (s *Store) SyncTask(ctx context.Context, old model.AgentTask, next *model.A
 			if err := local.usage(ctx, next.Source, action, tokens, calls, failed); err != nil {
 				return err
 			}
+		}
+		// 轮询摘要不带原文。只有终态回调可以清空或裁剪重试请求。
+		if next.Finished == nil {
+			return tx.Omit("Payload").Save(next).Error
 		}
 		return tx.Save(next).Error
 	})

@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"VPSBenchmarkBackend/internal/common"
@@ -47,9 +48,9 @@ func ListDeals(ctx *gin.Context) {
 	ctx.JSON(http.StatusOK, common.SuccessPaginated(items, total, req.Page, req.PageSize))
 }
 
-// Overview 返回管理员可见的活动证据、商家和来源健康状态。
+// Overview 返回商家和来源健康状态。
 // @Summary 优惠管理概览
-// @Description 包含调度开关、来源版本与用量、活动及复查记录、商家和操作日志。
+// @Description 包含调度开关、来源版本与用量、商家追踪计数和操作日志。
 // @Tags deals
 // @Produce json
 // @Security BearerAuth
@@ -64,6 +65,56 @@ func Overview(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, common.Success(data))
+}
+
+// AdminCampaigns 返回活动摘要。
+// @Summary 分页查询所有状态的优惠活动
+// @Tags deals
+// @Produce json
+// @Security BearerAuth
+// @Param filters query request.AdminFilter false "筛选与分页"
+// @Success 200 {object} common.PaginatedResponse[[]model.Campaign]
+// @Failure 400,401,403,500 {object} common.APIResponse[any]
+// @Router /admin/deals/campaigns [get]
+func AdminCampaigns(c *gin.Context) {
+	f := request.AdminFilter{Page: 1, PageSize: 10}
+	if err := c.ShouldBindQuery(&f); err != nil {
+		c.JSON(http.StatusBadRequest, common.Error(common.InvalidParamCode, "无效的活动筛选条件"))
+		return
+	}
+	rows, total, err := service.AdminCampaigns(c.Request.Context(), f)
+	if err != nil {
+		common.DefaultErrorHandler(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, common.SuccessPaginated(rows, total, f.Page, f.PageSize))
+}
+
+// AdminDetail 返回单场活动的证据、路径和价格。
+// @Summary 查询优惠活动管理详情
+// @Tags deals
+// @Produce json
+// @Security BearerAuth
+// @Param id path int true "活动 ID"
+// @Success 200 {object} common.APIResponse[response.AdminDetail]
+// @Failure 400,401,403,404,500 {object} common.APIResponse[any]
+// @Router /admin/deals/campaigns/{id} [get]
+func AdminDetail(c *gin.Context) {
+	id := c.Param("id")
+	if n, err := strconv.ParseUint(id, 10, 63); err != nil || n == 0 {
+		c.JSON(http.StatusBadRequest, common.Error(common.InvalidParamCode, "无效的活动编号"))
+		return
+	}
+	detail, err := service.AdminDetail(c.Request.Context(), id)
+	if err != nil {
+		common.DefaultErrorHandler(c, err)
+		return
+	}
+	if detail == nil {
+		c.JSON(http.StatusNotFound, common.Error(common.InvalidParamCode, "活动不存在"))
+		return
+	}
+	c.JSON(http.StatusOK, common.Success(detail))
 }
 
 // MCPHealth 检查两个远端 MCP 是否提供所需工具。

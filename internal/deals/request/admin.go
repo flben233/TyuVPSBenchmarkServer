@@ -2,6 +2,15 @@ package request
 
 import "VPSBenchmarkBackend/internal/deals/model"
 
+// AdminFilter 按活动筛选所有状态，来源按任一套餐的证据匹配。
+type AdminFilter struct {
+	Keyword  string `form:"q" binding:"max=120"`                                                                     // 商家或活动名称
+	State    string `form:"state" binding:"omitempty,oneof=active hidden stock ended stopped removed"`               // 追踪状态
+	Source   string `form:"source" binding:"omitempty,oneof=website telegram merchant_forum community email manual"` // 证据类别
+	Page     int    `form:"page" binding:"gte=1,lte=100000"`                                                         // 从 1 开始
+	PageSize int    `form:"page_size" binding:"gte=1,lte=50"`                                                        // 每页活动数
+}
+
 // Manage 一次后台操作，按 action 选择目标和可修改字段。
 type Manage struct {
 	Action        string               `json:"action" binding:"required,oneof=remove restore check edit create promote register vendor profile merge source collect cancel retry reasoning"` // 操作类型
@@ -9,7 +18,7 @@ type Manage struct {
 	Hosts         []string             `json:"hosts,omitempty" binding:"max=64"`                                                                                                             // 确认的附加域名
 	Aliases       []string             `json:"aliases,omitempty" binding:"max=64"`                                                                                                           // 商家别名
 	ForumAccounts map[string][]string  `json:"forum_accounts,omitempty" binding:"max=64"`                                                                                                    // 已确认的官方账号
-	Affiliate     *model.AffiliateRule `json:"affiliate,omitempty"`                                                                                                                          // 管理员确认的推广样例
+	Affiliate     *model.AffiliateRule `json:"affiliate,omitempty"`                                                                                                                          // 原始 AFF 链接和自然语言规则
 	ProductParams []string             `json:"product_params,omitempty" binding:"max=32"`                                                                                                    // 商品标识参数
 	PublicParams  []string             `json:"public_params,omitempty" binding:"max=32"`                                                                                                     // 公开结算参数
 	ID            uint                 `json:"id"`                                                                                                                                           // 活动 ID

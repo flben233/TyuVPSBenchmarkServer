@@ -42,14 +42,17 @@ type SourceStatus struct {
 	State   model.SourceProgress `json:"state"`   // 轮询和用量状态
 }
 
-// AdminOverview 管理界面需要的活动、商家、来源及审计数据。
+// AdminOverview 管理界面需要的商家统计、来源及审计数据。
 type AdminOverview struct {
-	ReasoningEffort string              `json:"reasoning_effort"` // Agent 思考强度，default 表示跟随部署设置
-	Enabled         bool                `json:"enabled"`          // 自动任务总开关
-	Campaigns       []model.Campaign    `json:"campaigns"`        // 活动记录
-	Details         []Deal              `json:"details"`          // 按活动顺序排列的展示详情
-	Merchants       []model.Vendor      `json:"merchants"`        // 商家列表
-	Sources         []SourceStatus      `json:"sources"`          // 关联来源列表
-	Audit           []model.Audit       `json:"audit"`            // 近期管理操作
-	Paths           map[uint][][]string `json:"paths"`            // 按活动 ID 归组的证据访问路径
+	ReasoningEffort string                `json:"reasoning_effort"` // Agent 思考强度，default 表示跟随部署设置
+	Enabled         bool                  `json:"enabled"`          // 自动任务总开关
+	Merchants       []model.VendorSummary `json:"merchants"`        // 商家及追踪计数
+	Sources         []SourceStatus        `json:"sources"`          // 关联来源列表
+	Audit           []model.Audit         `json:"audit"`            // 近期管理操作
+}
+
+// AdminDetail 仅展开活动时读取套餐、比价和访问记录。
+type AdminDetail struct {
+	Deal             // 活动详情
+	Paths [][]string `json:"paths"` // 本活动证据的访问路径
 }

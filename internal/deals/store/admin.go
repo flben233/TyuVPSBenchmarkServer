@@ -16,8 +16,7 @@ import (
 
 // Overview 组装管理页面之前的持久化数据。
 type Overview struct {
-	Campaigns []model.Campaign       // 活动记录
-	Merchants []model.Vendor         // 商家列表
+	Merchants []model.VendorSummary  // 商家及全局追踪统计
 	Sources   []model.SourceProgress // 关联来源列表
 	Pending   map[string]int64       // 待处理候选数量
 	Audit     []model.Audit          // 近期管理操作
@@ -38,36 +37,42 @@ func (s *Store) Vendors(ctx context.Context) ([]model.Vendor, error) {
 }
 
 /*
-Vendor
-@Description 按主键读取单个自动登记的商家，避免复查每组活动时扫描商家全表。
-@Create OpenCode 2026-12-13
-@Param ctx context.Context 请求上下文
-@Param id string 商家 ID
-@Return v model.Vendor 不存在时为零值
+AdminCampaigns
+@Description 管理员可分页查看隐藏、售罄和终态活动。
+@Create OpenCode 2026-12-14
+@Param ctx context.Context 查询上下文
+@Param f request.AdminFilter 筛选条件
+@Return rows []model.Campaign 活动摘要
+@Return total int64 总数
 @Return err error 查询错误
 */
-func (s *Store) Vendor(ctx context.Context, id string) (v model.Vendor, err error) {
-	err = s.db.WithContext(ctx).Where("id = ?", id).Limit(1).Find(&v).Error
-	return
+func (s *Store) AdminCampaigns(ctx context.Context, f request.AdminFilter) ([]model.Campaign, int64, error) {
+	db := s.db.WithContext(ctx)
+	q := db.Model(&model.Campaign{})
+	if f.State != "" {
+		q = q.Where("state = ?", f.State)
+	}
+	if f.Keyword != "" {
+		q = q.Where(`(merchant || ' ' || title) LIKE ? ESCAPE '\'`, containsPattern(f.Keyword))
+	}
+	return campaignPage(db, q, f.Source, f.Page, f.PageSize)
 }
 
 /*
 Overview
-@Description 读取活动、商家、来源进度、待处理数量和最近操作。
+@Description 读取商家及追踪统计、来源进度、待处理数量和最近操作。
 @Create ShirakawaTyu 2026-12-12 15:44:19
 @Param ctx context.Context 请求上下文和取消信号
 @Return overview Overview 后台查询结果
 @Return err error 失败原因，成功为 nil
 */
 func (s *Store) Overview(ctx context.Context) (Overview, error) {
-	// 管理页需要查看隐藏、售罄和终态活动，不能复用公开列表的可见性筛选。
 	db := s.db.WithContext(ctx)
 	var data Overview
-	if err := db.Order("changed desc").Find(&data.Campaigns).Error; err != nil {
-		return data, err
-	}
-	var err error
-	if data.Merchants, err = s.Vendors(ctx); err != nil {
+	// 统计始终按全部活动聚合，不受列表筛选、分页影响。
+	stats := db.Model(&model.Campaign{}).Select("merchant_id, SUM(state IN ?) AS tracking, SUM(track_stock) AS stock", []string{model.Active, model.Hidden, model.Stock}).Group("merchant_id")
+	if err := db.Model(&model.Vendor{}).Select("deals_vendors.*, COALESCE(s.tracking,0) AS tracking, COALESCE(s.stock,0) AS stock").
+		Joins("LEFT JOIN (?) AS s ON s.merchant_id = deals_vendors.id", stats).Order("name").Find(&data.Merchants).Error; err != nil {
 		return data, err
 	}
 	if err := db.Find(&data.Sources).Error; err != nil {
@@ -85,7 +90,7 @@ func (s *Store) Overview(ctx context.Context) (Overview, error) {
 	for _, r := range counts {
 		data.Pending[r.SourceID] = r.N
 	}
-	err = db.Order("id desc").Limit(30).Find(&data.Audit).Error
+	err := db.Order("id desc").Limit(30).Find(&data.Audit).Error
 	return data, err
 }
 
@@ -127,12 +132,6 @@ func (s *Store) Manage(ctx context.Context, actor int64, r request.Manage) error
 				return errors.New("source disabled")
 			}
 			result = tx.Model(&state).Updates(map[string]any{"next_poll": time.Time{}, "disabled": r.Disabled})
-		case "register":
-			// 独立人工注册只建立商家身份，不隐式创建官网采集来源。
-			result = tx.Create(&model.Vendor{ID: r.Key, Name: r.Merchant, Host: r.Host, Manual: true})
-		case "promote":
-			// 升为人工商家后不再受无活动自动清理规则影响。
-			result = tx.Model(&model.Vendor{}).Where("id = ?", r.Key).Update("manual", true)
 		case "vendor":
 			// 同步推进名下活动版本，避免快速停用再启用后仍采纳旧复查结果。
 			result = tx.Model(&model.Vendor{}).Where("id = ?", r.Key).Update("disabled", r.Disabled)
@@ -179,6 +178,7 @@ func (s *Store) Manage(ctx context.Context, actor int64, r request.Manage) error
 				}
 				c.State = model.Active
 				c.Confirmed = now
+				c.ReviewFailures = 0
 				c.Changed = now
 				c.NextCheck = now
 				c.Reason = "人工恢复"
