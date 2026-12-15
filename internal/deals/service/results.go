@@ -6,6 +6,7 @@ import (
 	"errors"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"VPSBenchmarkBackend/internal/deals/model"
@@ -158,7 +159,7 @@ func (p *Pipeline) applyBatch(ctx context.Context, db *store.Store, task *model.
 			return err
 		}
 		// 即使执行器返回 succeeded，Go 仍可能因证据不完整将本地状态降为 partial。
-		if info.Status == "retry" {
+		if info.Status == "retry" || info.Status == model.RetryBlocked {
 			retry = append(retry, item)
 			if task.State == "succeeded" {
 				task.State = "partial"
@@ -176,6 +177,26 @@ func (p *Pipeline) applyBatch(ctx context.Context, db *store.Store, task *model.
 		task.Payload = payload
 	}
 	return nil
+}
+
+/*
+retryMode
+@Description 参数错误先拆单隔离，单项确定无效时暂停自动重投，保留人工重试入口。
+@Create OpenCode 2026-12-15
+@Param info *model.TaskItem 本条任务摘要
+@Return mode string 自动重试方式
+*/
+func (a *batchApplication) retryMode(info *model.TaskItem) string {
+	if !strings.HasPrefix(a.task.Error, "invalid task") && !strings.HasPrefix(a.task.Error, "model_invalid:") {
+		return ""
+	}
+	// 不能因为一个异常输入暂停同批所有活动。
+	if len(a.batch.Items) > 1 {
+		info.Summary = model.RetrySingle
+		return model.RetrySingle
+	}
+	info.Status, info.Summary = model.RetryBlocked, model.RetryBlocked
+	return model.RetryBlocked
 }
 
 /*
@@ -216,7 +237,9 @@ func (p *Pipeline) applyReview(ctx context.Context, a *batchApplication, n int, 
 	default:
 		info.Summary = "unknown"
 	}
-	return a.db.DelayReview(ctx, c, a.now, info.Summary)
+	reason := info.Summary
+	c.RetryMode = a.retryMode(info)
+	return a.db.DelayReview(ctx, c, a.now, reason)
 }
 
 /*
@@ -258,7 +281,8 @@ func (p *Pipeline) applyCandidate(ctx context.Context, a *batchApplication, n in
 			return a.db.Publish(ctx, c, offers)
 		}
 	}
-	return a.db.ScheduleRetry(ctx, c, a.now.Add(15*time.Minute))
+	c.RetryMode = a.retryMode(info)
+	return a.db.ScheduleRetry(ctx, c, a.now)
 }
 
 /*

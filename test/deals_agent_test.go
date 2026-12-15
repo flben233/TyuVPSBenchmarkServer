@@ -577,6 +577,183 @@ func TestDealsAgentReview(t *testing.T) {
 }
 
 /*
+TestDealsLargeReview
+@Description 复现开发库 140 套餐与九场普通活动同批的场景；大活动单独复查，整场一次生效。
+@Create OpenCode 2026-12-15
+@Param t *testing.T 测试上下文
+*/
+func TestDealsLargeReview(t *testing.T) {
+	ctx, db, now := context.Background(), openDealsTestDB(t), time.Now().UTC()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	api := taskServer(t, func(b testBatch, i testItem) (any, []model.Document) {
+		r := store.Review{Verdict: "valid"}
+		if i.ID == "1" {
+			if len(b.Items) != 1 || len(i.Options) != 140 {
+				t.Errorf("large campaign: %d items / %d plans", len(b.Items), len(i.Options))
+			}
+			for _, o := range i.Options {
+				r.Options = append(r.Options, store.OptionReview{ID: o.ID, Availability: "available"})
+			}
+		} else if len(b.Items) != 9 {
+			t.Errorf("ordinary campaigns: %d", len(b.Items))
+		}
+		return r, nil
+	})
+	defer api.Close()
+	p, err := service.Open(db, service.Settings{Sources: []service.Source{{ID: "sale", Kind: "page", Name: "Shop", URL: "https://shop.test/"}}}, api.URL, "internal", nil)
+	must(err)
+	for n := 1; n <= 10; n++ {
+		c := model.Campaign{Key: strconv.Itoa(n), State: model.Stock, MerchantID: "auto:shop.test", Confirmed: now, Title: "Sale"}
+		must(db.Create(&c).Error)
+		count := 1
+		if n == 1 {
+			count = 140
+		}
+		for j := range count {
+			must(db.Create(&model.Offer{Key: fmt.Sprintf("%d-%d", n, j), CampaignID: c.ID, MerchantID: c.MerchantID, Availability: "sold_out"}).Error)
+		}
+	}
+	must(p.Recheck(ctx, now))
+	syncTasks(t, p)
+	var changed, confirmed int64
+	must(db.Model(&model.Offer{}).Where("campaign_id=1 AND availability='available'").Count(&changed).Error)
+	must(db.Model(&model.Campaign{}).Where("revision=1 AND checked IS NOT NULL").Count(&confirmed).Error)
+	if changed != 140 || confirmed != 10 {
+		t.Fatalf("plans changed=%d campaigns checked=%d", changed, confirmed)
+	}
+}
+
+/*
+TestDealsInvalidTaskIsolation
+@Description 失败批次自动拆单，永久错误只暂停异常版本；临时失败翻倍退避，内容更新立即解除暂停。
+@Create OpenCode 2026-12-15
+@Param t *testing.T 测试上下文
+*/
+func TestDealsInvalidTaskIsolation(t *testing.T) {
+	ctx, db, now := context.Background(), openDealsTestDB(t), time.Now().UTC()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	var posts atomic.Int32
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" {
+			fmt.Fprintf(w, `{"id":%q,"state":"failed","error":"model_rate_limit:429"}`, strings.TrimPrefix(r.URL.Path, "/internal/deals/tasks/"))
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/ack") {
+			return
+		}
+		var b testBatch
+		if err := json.NewDecoder(r.Body).Decode(&b); err != nil {
+			t.Error(err)
+			return
+		}
+		posts.Add(1)
+		if len(b.Items) > 1 || b.Items[0].ID == "bad" {
+			w.WriteHeader(422)
+			return
+		}
+		w.WriteHeader(202)
+	}))
+	defer api.Close()
+	p, err := service.Open(db, service.Settings{Sources: []service.Source{{ID: "news", Kind: "rss", Name: "News", URL: "https://shop.test/feed"}}}, api.URL, "internal", nil)
+	must(err)
+	s, err := store.Open(db)
+	must(err)
+	for _, key := range []string{"bad", "other"} {
+		must(s.SaveCandidate(ctx, model.Candidate{Key: key, SourceID: "news", Hash: "v1", CollectedAt: now, Document: model.Document{URL: "https://shop.test/" + key}}))
+	}
+	for round := range 2 {
+		must(p.Publish(ctx, now.Add(time.Duration(round)*time.Hour)))
+		syncTasks(t, p)
+	}
+	bad, err := s.GetCandidate(ctx, "bad")
+	must(err)
+	other, err := s.GetCandidate(ctx, "other")
+	must(err)
+	if posts.Load() != 3 || bad.RetryMode != model.RetryBlocked || bad.ProcessedHash != "" || other.RetryMode != "" || other.RetryAfter.Before(now.Add(30*time.Minute)) {
+		t.Fatalf("posts=%d blocked=%q other=%q retry=%s", posts.Load(), bad.RetryMode, other.RetryMode, other.RetryAfter)
+	}
+	pending, err := s.ListPendingCandidates(ctx, now, now.Add(48*time.Hour), 10)
+	must(err)
+	if len(pending) != 1 || pending[0].Key != "other" {
+		t.Fatal("invalid version kept being scheduled")
+	}
+	bad.Hash = "v2"
+	must(s.SaveCandidate(ctx, bad))
+	pending, err = s.ListPendingCandidates(ctx, now, now, 10)
+	must(err)
+	if len(pending) != 1 || pending[0].Hash != "v2" || pending[0].RetryFailures != 0 {
+		t.Fatal("new version inherited a failed version's block")
+	}
+}
+
+/*
+TestDealsQueueCapacity
+@Description 复查通道满载仍可上新；在途重复调度不超量，失效的整批任务不投递给模型。
+@Create OpenCode 2026-12-15
+@Param t *testing.T 测试上下文
+*/
+func TestDealsQueueCapacity(t *testing.T) {
+	ctx, db, now := context.Background(), openDealsTestDB(t), time.Now().UTC()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	var submitted atomic.Int32
+	api := taskServer(t, func(b testBatch, i testItem) (any, []model.Document) {
+		if b.Type != "review" {
+			t.Error("obsolete candidate was submitted")
+		}
+		submitted.Add(1)
+		return store.Review{Verdict: "valid"}, nil
+	})
+	defer api.Close()
+	cfg := service.Settings{}
+	for n := range 8 {
+		id := fmt.Sprintf("sale%d", n)
+		cfg.Sources = append(cfg.Sources, service.Source{ID: id, Kind: "page", Name: id, URL: "https://" + id + ".test/"})
+	}
+	p, err := service.Open(db, cfg, api.URL, "internal", nil)
+	must(err)
+	for _, src := range cfg.Sources {
+		must(db.Create(&model.Campaign{Key: src.ID, State: model.Active, MerchantID: "auto:" + src.ID + ".test", Confirmed: now, Title: "Sale"}).Error)
+	}
+	for range 2 {
+		must(p.Recheck(ctx, now))
+	}
+	p.Collect(ctx, now)
+	must(p.Publish(ctx, now))
+	var claims int64
+	must(db.Model(&model.TaskClaim{}).Count(&claims).Error)
+	if claims != 12 {
+		t.Fatalf("expected two independent lanes, claimed %d", claims)
+	}
+	// 模拟已排队但尚未投递的所有候选都换版。
+	must(db.Exec("UPDATE deals_candidates SET hash='changed'").Error)
+	syncTasks(t, p)
+	must(db.Model(&model.TaskClaim{}).Count(&claims).Error)
+	if submitted.Load() != 6 || claims != 0 {
+		t.Fatalf("reviewed %d, claims left %d", submitted.Load(), claims)
+	}
+	must(p.Recheck(ctx, now))
+	syncTasks(t, p)
+	if submitted.Load() != 8 {
+		t.Fatal("remaining campaigns were not scheduled after capacity returned")
+	}
+}
+
+/*
 TestDealsReviewScheduling
 @Description 混合入口组批只投递可核验活动；缺少证据按周期退避，超预算和工具故障区别处理。
 @Create OpenCode 2026-12-14

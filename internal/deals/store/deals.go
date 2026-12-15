@@ -313,6 +313,7 @@ func updateCampaign(tx *gorm.DB, c *model.Campaign, o model.Offer, now time.Time
 	if err := refreshStock(tx, c); err != nil {
 		return err
 	}
+	c.RetryMode = ""
 	c.Revision++
 	return tx.Save(c).Error
 }

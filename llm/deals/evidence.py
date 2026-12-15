@@ -48,10 +48,12 @@ async def public_destination(host):
 class Evidence:
     """Track accessible sites, tool usage and snapshots for one graph."""
 
-    def __init__(self, batch, run):
+    def __init__(self, batch, run, browser_lock=None):
         """Restore reachable sites from the input and saved pages, not a live browser."""
         self.batch, self.run = batch, run
         self.lock = asyncio.Lock()
+        self.browser_lock = browser_lock
+        self.using_browser = False
         self.text_only = os.getenv("DEALS_EXTRACT_TEXT_ONLY") == "1"
         self.url = self.snapshot = ""
         self.roots = set()
@@ -64,6 +66,12 @@ class Evidence:
         for doc in run.documents.values():
             if site(doc["url"]) in self.roots:
                 self.observe(doc.get("links", []))
+
+    def release_browser(self):
+        """Release the profile after the owning MCP session has closed, even on cancellation."""
+        if self.using_browser:
+            self.browser_lock.release()
+            self.using_browser = False
 
     def observe(self, links):
         """A link grants all paths and subdomains on the same registrable site."""
@@ -127,6 +135,12 @@ class Evidence:
                     if not await public_destination(urlsplit(url).hostname):
                         raise PermissionError("Only public destinations are allowed.")
                 host = urlsplit(url).hostname or ""
+                # Acquire on first actual browser use. Fetch and model-only tasks never queue here.
+                if name.startswith("browser_") and self.browser_lock and not self.using_browser:
+                    if self.browser_lock.locked():
+                        self.run.event("waiting_browser", tool=name)
+                    await self.browser_lock.acquire()
+                    self.using_browser = True
                 usage["fetch_calls" if name == "fetch" else "browser_calls"] += 1
                 self.run.event("tool_started", tool=name, host=host)
                 start = time.monotonic()

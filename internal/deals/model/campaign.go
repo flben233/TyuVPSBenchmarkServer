@@ -52,8 +52,9 @@ type Campaign struct {
 	Checked        *time.Time // 最近一次复查时间
 	Verified       *time.Time // 最近取得有效核验证据的时间
 	Method         string     // 核验方式
-	NextCheck      time.Time  `gorm:"index"`                       // 下次复查时间
-	ReviewFailures int        `gorm:"not null;default:0" json:"-"` // 连续未能核验次数，成功后清零
+	NextCheck      time.Time  `gorm:"index"`                        // 下次复查时间
+	ReviewFailures int        `gorm:"not null;default:0" json:"-"`  // 连续未能核验次数，成功后清零
+	RetryMode      string     `gorm:"not null;default:''" json:"-"` // 复查拆单或暂停自动重试
 	ExpiresAt      *time.Time // 明确的截止时间
 	Revision       uint       // 拒绝过期复查结果的乐观锁版本
 	TrackStock     bool       // 是否仍需追踪补货

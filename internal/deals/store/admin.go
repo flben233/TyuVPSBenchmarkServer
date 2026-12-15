@@ -206,6 +206,7 @@ func (s *Store) Manage(ctx context.Context, actor int64, r request.Manage) error
 				return errors.New("invalid operation")
 			}
 			// 每次人工操作都让旧版本的在途复查作废，即使只是要求重新检查。
+			c.RetryMode = ""
 			c.Revision++
 			result = tx.Save(&c)
 		}

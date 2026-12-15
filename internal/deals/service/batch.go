@@ -25,6 +25,7 @@ type agentItem struct {
 	URLs      []string        `json:"urls,omitempty"`       // 可访问入口
 	Options   []reviewOption  `json:"options,omitempty"`    // 复查报价
 	FirstSeen *time.Time      `json:"first_seen,omitempty"` // 活动首次发现时间
+	Single    bool            `json:"-"`                    // 参数异常的批次拆单定位，不改变模型输入
 }
 
 // agentBatch 发送任务上下文及本次上新适用的推广规则，不传递收件和 MCP 凭据。
@@ -118,9 +119,10 @@ groupTasks
 @Param s Source 对应来源
 @Param merchant string 商家标识
 @Param batch agentBatch 待拆分的任务
+@Param slots *int 当前调度通道剩余批次
 @Return err error 入队错误
 */
-func (p *Pipeline) groupTasks(ctx context.Context, s Source, merchant string, batch agentBatch) error {
+func (p *Pipeline) groupTasks(ctx context.Context, s Source, merchant string, batch agentBatch, slots *int) error {
 	batch.Source = s.ID
 	// 复查已经解析过自动登记的商家。社区发现依靠原文链接，不下发全库域名。
 	if batch.Hosts == nil {
@@ -133,9 +135,14 @@ func (p *Pipeline) groupTasks(ctx context.Context, s Source, merchant string, ba
 	if s.Kind == "email" {
 		limit = 5
 	}
-	for len(items) > 0 {
-		n, size, images := 0, 0, 0
+	for len(items) > 0 && *slots > 0 {
+		n, size, images, options := 0, 0, 0, 0
 		for _, i := range items {
+			// 套餐数只决定能否合批。大活动整场独立投递，一次提交同一修订号的全部变更。
+			options += len(i.Options)
+			if n > 0 && (n >= limit || options > 100 || items[0].Single || i.Single) {
+				break
+			}
 			raw, _ := json.Marshal(i)
 			if i.Document != nil {
 				images += len(i.Document.Images)
@@ -146,7 +153,7 @@ func (p *Pipeline) groupTasks(ctx context.Context, s Source, merchant string, ba
 			}
 			size += len(raw)
 			// 超限条目留给下一批。首条即使单独超出软限制也必须前进，避免拆批死循环。
-			if n > 0 && (n >= limit || size > 100000 || images > 3) {
+			if n > 0 && (size > 100000 || images > 3) {
 				break
 			}
 			n++
@@ -155,6 +162,7 @@ func (p *Pipeline) groupTasks(ctx context.Context, s Source, merchant string, ba
 		if err := p.enqueue(ctx, batch, merchant, "", 0); err != nil {
 			return err
 		}
+		*slots--
 	}
 	return nil
 }
@@ -169,7 +177,13 @@ batchCandidates
 @Return err error 入队错误
 */
 func (p *Pipeline) batchCandidates(ctx context.Context, rows []model.Candidate, now time.Time) error {
+	// 满载时不提前下载下一轮的图片。
+	slots, err := p.store.TaskSlots(ctx, false)
+	if err != nil || slots == 0 {
+		return err
+	}
 	groups := map[string][]agentItem{}
+	var order []string
 	for _, c := range rows {
 		s := p.sourceByID[c.SourceID]
 		// 历史官网卡片由同一入口的整页任务覆盖，不能逐卡重复访问。
@@ -180,7 +194,7 @@ func (p *Pipeline) batchCandidates(ctx context.Context, rows []model.Candidate, 
 			continue
 		}
 		// 候选键用于占用，内容哈希用于结果校验。官网只发入口，其他来源随请求发送已采集原文。
-		i := agentItem{ID: c.Key, Version: c.Hash, Title: limitText(c.Title, 900)}
+		i := agentItem{ID: c.Key, Version: c.Hash, Title: limitText(c.Title, 900), Single: c.RetryMode == model.RetrySingle}
 		if s.Kind == "page" {
 			i.URLs = []string{s.URL}
 		} else {
@@ -195,7 +209,7 @@ func (p *Pipeline) batchCandidates(ctx context.Context, rows []model.Candidate, 
 			if len(d.Images) > 0 {
 				p.images(ctx, s, &d)
 				if len(d.Images) == 0 && d.Text == "" {
-					if err := p.store.ScheduleRetry(ctx, c, now.Add(15*time.Minute)); err != nil {
+					if err := p.store.ScheduleRetry(ctx, c, now); err != nil {
 						return err
 					}
 					continue
@@ -203,16 +217,19 @@ func (p *Pipeline) batchCandidates(ctx context.Context, rows []model.Candidate, 
 			}
 			i.Document = &d
 		}
+		if len(groups[s.ID]) == 0 {
+			order = append(order, s.ID)
+		}
 		groups[s.ID] = append(groups[s.ID], i)
 	}
 	// 按来源分批，避免不同 Skill 和邮件输入混用。
-	for id, items := range groups {
+	for _, id := range order {
 		s := p.sourceByID[id]
 		kind := "extract"
 		if s.Kind == "page" {
 			kind = "discover"
 		}
-		if err := p.groupTasks(ctx, s, s.Merchant, agentBatch{AsOf: now, Kind: kind, Items: items}); err != nil {
+		if err := p.groupTasks(ctx, s, s.Merchant, agentBatch{AsOf: now, Kind: kind, Items: groups[id]}, &slots); err != nil {
 			return err
 		}
 	}
@@ -232,6 +249,11 @@ func (p *Pipeline) batchReviews(ctx context.Context, rows []model.Campaign, now 
 	if len(rows) == 0 {
 		return nil
 	}
+	// Due 已完成过期、隐藏与停追；积压只影响新复查的投递。
+	slots, err := p.store.TaskSlots(ctx, true)
+	if err != nil || slots == 0 {
+		return err
+	}
 	inputs, disabled, err := p.store.ReviewInputs(ctx, rows)
 	if err != nil {
 		return err
@@ -248,6 +270,7 @@ func (p *Pipeline) batchReviews(ctx context.Context, rows []model.Campaign, now 
 		}
 	}
 	groups := map[[2]string]agentBatch{}
+	var order [][2]string
 	for _, c := range rows {
 		// 未经确认的商家只允许在自身登记域核验，不进入官方索引。
 		input := inputs[c.ID]
@@ -256,7 +279,7 @@ func (p *Pipeline) batchReviews(ctx context.Context, rows []model.Campaign, now 
 			m = Merchant{ID: v.ID, Name: v.Name, Hosts: []string{v.Host}}
 		}
 		// 复查以活动为占用单位，套餐 ID 只用于精确关联价格、库存和验券结论。
-		i := agentItem{ID: strconv.Itoa(int(c.ID)), Version: strconv.Itoa(int(c.Revision)), Title: c.Title, FirstSeen: &c.FirstSeen}
+		i := agentItem{ID: strconv.Itoa(int(c.ID)), Version: strconv.Itoa(int(c.Revision)), Title: c.Title, FirstSeen: &c.FirstSeen, Single: c.RetryMode == model.RetrySingle}
 		src := i.reviewSource(enabled, pages[c.MerchantID], input.Evidence)
 		if src.ID == "" || !i.reviewOptions(input.Options, m) {
 			// 没有入口时不占用队列，也不刷新确认时间。
@@ -269,13 +292,14 @@ func (p *Pipeline) batchReviews(ctx context.Context, rows []model.Campaign, now 
 		key := [2]string{src.ID, c.MerchantID}
 		batch := groups[key]
 		if len(batch.Items) == 0 {
+			order = append(order, key)
 			batch = agentBatch{AsOf: now, Kind: "review", Hosts: append([]string{}, m.Hosts...), Merchant: firstText(m.Name, c.Merchant)}
 		}
 		batch.Items = append(batch.Items, i)
 		groups[key] = batch
 	}
-	for key, batch := range groups {
-		if err := p.groupTasks(ctx, enabled[key[0]], key[1], batch); err != nil {
+	for _, key := range order {
+		if err := p.groupTasks(ctx, enabled[key[0]], key[1], groups[key], &slots); err != nil {
 			return err
 		}
 	}

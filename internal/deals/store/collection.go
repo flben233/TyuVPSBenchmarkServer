@@ -145,7 +145,11 @@ func (s *Store) SaveCandidate(ctx context.Context, candidate model.Candidate) er
 		clause.Assignment{Column: clause.Column{Name: "collected_at"}, Value: gorm.Expr(
 			"CASE WHEN deals_candidates.hash = excluded.hash THEN deals_candidates.collected_at ELSE excluded.collected_at END")},
 		clause.Assignment{Column: clause.Column{Name: "retry_after"}, Value: gorm.Expr(
-			"CASE WHEN deals_candidates.hash = excluded.hash THEN deals_candidates.retry_after ELSE excluded.retry_after END")},
+			"CASE WHEN deals_candidates.hash = excluded.hash THEN deals_candidates.retry_after ELSE ? END", time.Time{})},
+		clause.Assignment{Column: clause.Column{Name: "retry_failures"}, Value: gorm.Expr(
+			"CASE WHEN deals_candidates.hash = excluded.hash THEN deals_candidates.retry_failures ELSE 0 END")},
+		clause.Assignment{Column: clause.Column{Name: "retry_mode"}, Value: gorm.Expr(
+			"CASE WHEN deals_candidates.hash = excluded.hash THEN deals_candidates.retry_mode ELSE '' END")},
 	)
 	return s.db.WithContext(ctx).Clauses(clause.OnConflict{
 		Columns: []clause.Column{{Name: "key"}}, DoUpdates: updates,
@@ -169,6 +173,7 @@ func (s *Store) ListPendingCandidates(ctx context.Context, cutoff, now time.Time
 	var candidates []model.Candidate
 	err := s.db.WithContext(ctx).
 		Where("processed_hash <> hash AND collected_at <= ? AND retry_after <= ?", cutoff, now.UTC()).
+		Where("retry_mode <> ?", model.RetryBlocked).
 		Where(`source_id NOT IN (
 			SELECT source_id FROM deals_source_progress WHERE disabled
 			UNION ALL SELECT binding.value FROM deals_vendors v, json_each(v.sources) binding WHERE v.disabled
@@ -184,14 +189,15 @@ ScheduleRetry
 @Create ShirakawaTyu 2026-12-09 23:51:40
 @Param ctx context.Context 请求上下文和取消信号
 @Param candidate model.Candidate 当前候选及其内容版本
-@Param retryAfter time.Time 最早重试时间
+@Param now time.Time 本次失败时间
 @Return err error 失败原因，成功为 nil
 */
-func (s *Store) ScheduleRetry(ctx context.Context, candidate model.Candidate, retryAfter time.Time) error {
+func (s *Store) ScheduleRetry(ctx context.Context, candidate model.Candidate, now time.Time) error {
 	// 失败只推迟当前版本；若来源已换价，新版本无需继承旧结果的退避。
+	delay := min(15*time.Minute<<min(candidate.RetryFailures, 7), 24*time.Hour)
 	return s.db.WithContext(ctx).Model(&model.Candidate{}).
 		Where("key = ? AND hash = ?", candidate.Key, candidate.Hash).
-		Update("retry_after", retryAfter).Error
+		Updates(map[string]any{"retry_after": now.Add(delay), "retry_failures": candidate.RetryFailures + 1, "retry_mode": candidate.RetryMode}).Error
 }
 
 /*

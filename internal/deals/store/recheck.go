@@ -85,6 +85,7 @@ func (s *Store) Due(ctx context.Context, now time.Time) ([]model.Campaign, error
 	var rows []model.Campaign
 	disabled := db.Model(&model.Vendor{}).Select("id").Where("disabled")
 	err = db.Where("state IN ? AND next_check <= ? AND merchant_id NOT IN (?)", []string{model.Active, model.Hidden, model.Stock}, now, disabled).
+		Where("retry_mode <> ?", model.RetryBlocked).
 		Where("id NOT IN (?)", db.Model(&model.TaskClaim{}).Select("key")).
 		Order("next_check,id").Limit(24).Find(&rows).Error
 	return rows, err
@@ -225,6 +226,7 @@ func (s *Store) Reviewed(ctx context.Context, c model.Campaign, r Review, now ti
 		c.Revision++
 		c.Checked = &now
 		c.ReviewFailures = 0
+		c.RetryMode = ""
 		c.NextCheck = now.Add(s.Recheck)
 		c.Reason = r.Reason
 		switch r.Verdict {

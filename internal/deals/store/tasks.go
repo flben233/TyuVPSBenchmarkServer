@@ -46,6 +46,46 @@ func (s *Store) Enqueue(ctx context.Context, task model.AgentTask, actor int64) 
 var ErrClaimed = errors.New("task already in progress")
 
 /*
+TaskSlots
+@Description 按上新、复查分别限制自动在途批次，队列饱和时让剩余条目留在原表，不提前占用。
+@Create OpenCode 2026-12-15
+@Param ctx context.Context 调度上下文
+@Param review bool 是否统计复查通道
+@Return slots int 本轮剩余批次数
+@Return err error 查询错误
+*/
+func (s *Store) TaskSlots(ctx context.Context, review bool) (int, error) {
+	const perLane = 6
+	var n int64
+	err := s.db.WithContext(ctx).Model(&model.AgentTask{}).Where("finished IS NULL AND (kind = 'review') = ?", review).Count(&n).Error
+	return max(0, perLane-int(n)), err
+}
+
+/*
+TaskCurrent
+@Description 投递和排队时核对批次是否还有有效条目。部分过期仍由逐项对账过滤。
+@Create OpenCode 2026-12-15
+@Param ctx context.Context 对账上下文
+@Param task model.AgentTask 当前批次
+@Return current bool 是否仍有未失效的输入
+@Return err error 查询错误
+*/
+func (s *Store) TaskCurrent(ctx context.Context, task model.AgentTask) (bool, error) {
+	// 只读条目摘要，避免反复加载图片、工作流和套餐正文。
+	query := s.db.WithContext(ctx).Table("deals_agent_tasks AS t, json_each(t.items) AS item").Where("t.id = ?", task.ID)
+	if task.Kind == "review" {
+		query = query.Joins(`JOIN deals_campaigns AS c ON c.id = json_extract(item.value,'$.ID')`).
+			Where(`c.merchant_id = ? AND c.state IN ? AND c.revision = json_extract(item.value,'$.Version')`, task.Merchant, []string{model.Active, model.Hidden, model.Stock})
+	} else {
+		query = query.Joins(`JOIN deals_candidates AS c ON c.key = json_extract(item.value,'$.ID')`).
+			Where(`c.source_id = ? AND c.hash <> c.processed_hash AND c.hash = json_extract(item.value,'$.Version')`, task.Source)
+	}
+	var n int64
+	err := query.Count(&n).Error
+	return n > 0, err
+}
+
+/*
 TaskEnabled
 @Description 一次查询核对来源与任务商家的独立开关，区分数据库故障和主动停用。
 @Create OpenCode 2026-12-14
@@ -89,7 +129,7 @@ func (s *Store) DelayReview(ctx context.Context, c model.Campaign, now time.Time
 		c.ReviewFailures++
 	}
 	return s.db.WithContext(ctx).Model(&model.Campaign{}).Where("id = ? AND revision = ?", c.ID, c.Revision).
-		Updates(map[string]any{"next_check": now.Add(delay), "review_failures": c.ReviewFailures}).Error
+		Updates(map[string]any{"next_check": now.Add(delay), "review_failures": c.ReviewFailures, "retry_mode": c.RetryMode}).Error
 }
 
 /*

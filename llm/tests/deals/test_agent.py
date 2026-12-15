@@ -9,8 +9,8 @@ import main
 from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool
 from deals import mcp_tools
 from deals.agent import execute, initial
-from deals.schemas import Batch, BatchResult, Decision
-from deals.tasks import Queue, Run, now
+from deals.schemas import Batch, BatchResult, Decision, Review
+from deals.tasks import BudgetExceeded, Queue, Run, now
 from deals import evidence
 
 
@@ -264,6 +264,193 @@ def native_tools(*names):
     return ListToolsResult(tools=[Tool(name=name, description=f"Native {name}", inputSchema={
         "type": "object", "properties": {"url": {"type": "string"}, "max_length": {"type": "integer"}}
     }) for name in names])
+
+
+def test_large_review_keeps_all_options_and_coupon_results():
+    """A large sale has one campaign revision even when more than 100 plans change."""
+    data = sample().model_dump()
+    data["type"] = "review"
+    plans = [{"id": i} for i in range(1, 141)]
+    data["items"][0]["options"] = plans
+    batch = Batch.model_validate(data)
+    result = Review(verdict="valid", reason="sale", options=plans, coupons=[
+        {"option_id": p["id"], "status": "applied", "coupon": "SALE"} for p in batch.items[0].options
+    ])
+    assert len(result.options) == len(result.coupons) == 140
+    extracted = Decision(item_id="sale", status="accepted", offers=[
+        {"merchant": "Shop", "plan": f"Plan {p['id']}", "evidence_url": "https://shop.test/sale"}
+        for p in plans
+    ])
+    assert len(extracted.offers) == 140
+
+
+def test_usage_without_task_limit_and_independent_daily_limit(tmp_path, monkeypatch):
+    """Measure beyond the old cutoff while keeping both opt-in limits effective."""
+    monkeypatch.delenv("DEALS_AGENT_TOKENS", raising=False)
+    monkeypatch.setenv("DEALS_DAILY_TOKENS", "0")
+    q = Queue(tmp_path, None)
+    batch = sample()
+    q.submit(batch)
+    run = Run(q, batch.task_id)
+    try:
+        run.charge(190000, 10000)
+        run.check_budget()
+        monkeypatch.setenv("DEALS_AGENT_TOKENS", "200000")
+        with pytest.raises(BudgetExceeded):
+            run.check_budget()
+        monkeypatch.setenv("DEALS_AGENT_TOKENS", "0")
+        run.check_budget()
+        assert q.status(batch.task_id)["usage"]["input_tokens"] == 190000
+        monkeypatch.setenv("DEALS_DAILY_TOKENS", "200000")
+        with pytest.raises(BudgetExceeded):
+            run.check_budget()
+    finally:
+        q.db.close()
+
+
+@pytest.mark.anyio
+async def test_parallel_fair_queue_isolates_sessions_checkpoints_and_cancellation(tmp_path, monkeypatch):
+    """An old backlog cannot starve new work; cancellation and ACK touch only one graph."""
+    entered = asyncio.Queue()
+    release = asyncio.Event()
+    sessions = set()
+    monkeypatch.setattr(mcp_tools, "connections", lambda: {"playwright": {}})
+
+    @asynccontextmanager
+    async def session(self, name):
+        async def list_tools(cursor=None):
+            return native_tools("browser_snapshot")
+        sessions.add(self)
+        try:
+            yield SimpleNamespace(list_tools=list_tools)
+        finally:
+            sessions.remove(self)
+
+    monkeypatch.setattr(mcp_tools.MultiServerMCPClient, "session", session)
+
+    async def run_batch(batch, run):
+        async with mcp_tools.task_tools(batch, run):
+            run.checkpoint.write_text(run.id)
+            run.snapshot("same-id", {"text": run.id})
+            await entered.put(run.id[0])
+            await release.wait()
+            return BatchResult(results=[Decision(item_id=i.id, status="skipped") for i in batch.items])
+
+    q = Queue(tmp_path, run_batch)
+    for name, kind in (("a", "review"), ("b", "review"), ("c", "discover"), ("d", "extract")):
+        q.submit(sample().model_copy(update={"task_id": name * 32, "type": kind}))
+    with q.db:
+        q.db.execute("UPDATE jobs SET created='2026-01-01T00:00:00+00:00'")
+    workers = [asyncio.create_task(q.worker()) for _ in range(2)]
+    try:
+        async with asyncio.timeout(5):
+            assert [await entered.get(), await entered.get()] == ["c", "a"]
+            assert len(sessions) == 2
+            q.cancel("a" * 32)
+            assert await entered.get() == "d"
+            assert q.row("a" * 32)["state"] == "cancelled"
+            q.ack("a" * 32)
+            other = Run(q, "c" * 32)
+            assert other.checkpoint.read_text() == other.id
+            assert other.documents["same-id"]["text"] == other.id
+            assert len(sessions) == 2
+            release.set()
+            assert await entered.get() == "b"
+            while q.current:
+                await asyncio.sleep(0)
+            assert all(q.row(name * 32)["state"] == "succeeded" for name in "bcd")
+            assert not sessions
+    finally:
+        for worker in workers:
+            worker.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
+        q.db.close()
+
+
+@pytest.mark.anyio
+async def test_browser_handoff_after_cancellation_does_not_block_fetch(tmp_path, monkeypatch):
+    """Profiles stay owned until session cleanup, even if cancellation interrupts navigation."""
+    q = Queue(tmp_path, None)
+    ready, waiting = asyncio.Event(), asyncio.Event()
+    events = []
+    monkeypatch.setattr(mcp_tools, "connections", lambda: {"playwright": {}, "fetch": {}})
+
+    @asynccontextmanager
+    async def session(self, name):
+        async def list_tools(cursor=None):
+            return native_tools("fetch" if name == "fetch" else "browser_navigate")
+
+        async def call_tool(tool, args, **kwargs):
+            events.append(tool)
+            if events == ["browser_navigate"]:
+                ready.set()
+                await asyncio.Event().wait()
+            return CallToolResult(content=[TextContent(type="text", text="### Snapshot\nAvailable")])
+        try:
+            yield SimpleNamespace(list_tools=list_tools, call_tool=call_tool)
+        finally:
+            events.append("closed " + name)
+
+    monkeypatch.setattr(mcp_tools.MultiServerMCPClient, "session", session)
+
+    class ObservedRun(Run):
+        """Synchronize on the actual lock wait rather than tool scheduling."""
+        def event(self, step, **fields):
+            super().event(step, **fields)
+            if step == "waiting_browser":
+                waiting.set()
+
+    async def visit(name):
+        batch = sample().model_copy(update={"task_id": name * 32})
+        q.submit(batch)
+        async with mcp_tools.task_tools(batch, ObservedRun(q, batch.task_id)) as native:
+            tools = {tool.name: tool for tool in native}
+            args = {"url": "https://shop.test/plan"}
+            if name == "b":
+                await tools["fetch"].ainvoke(args)
+            await tools["browser_navigate"].ainvoke(args)
+
+    tasks = []
+    try:
+        async with asyncio.timeout(5):
+            tasks.append(asyncio.create_task(visit("a")))
+            await ready.wait()
+            tasks.append(asyncio.create_task(visit("b")))
+            await waiting.wait()
+            assert events == ["browser_navigate", "fetch"]
+            tasks[0].cancel()
+            await tasks[1]
+            assert events[2:5] == ["closed fetch", "closed playwright", "browser_navigate"]
+            assert not q.browser_lock.locked()
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        q.db.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("status", "expected"), [
+    (400, "model_invalid:unsupported_parameter"), (429, "model_rate_limit:429"),
+    (504, "model_timeout"), (503, "model_http:503"),
+])
+async def test_task_error_does_not_disclose_provider_payload(tmp_path, status, expected):
+    """Store only stable HTTP/SDK error labels, never free-form provider content."""
+    async def fail(batch, run):
+        error = RuntimeError("private response text")
+        error.status_code = status
+        error.code = "unsupported_parameter" if status == 400 else "private code"
+        raise error
+
+    q = Queue(tmp_path, fail)
+    batch = sample()
+    try:
+        q.submit(batch)
+        await q.process(q.row(batch.task_id))
+        report = q.status(batch.task_id)
+        assert report["error"] == expected and "private" not in json.dumps(report)
+    finally:
+        q.db.close()
 
 
 @pytest.mark.anyio

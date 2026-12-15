@@ -242,6 +242,10 @@ func (p *Pipeline) syncOne(ctx context.Context, old model.AgentTask) error {
 	p.configMu.RLock()
 	allowed, err := p.taskAllowed(ctx, p.store, old)
 	p.configMu.RUnlock()
+	// 排队时间不作为失效条件，原始输入全部失效时才主动取消。
+	if err == nil && allowed && (old.State == "pending" || old.State == "queued") {
+		allowed, err = p.store.TaskCurrent(ctx, old)
+	}
 	if err != nil {
 		return err
 	}
@@ -323,7 +327,7 @@ func (e taskClient) advance(ctx context.Context, t *model.AgentTask, out *batchO
 		// 请求格式、大小或幂等冲突无法靠相同请求修复，不再等待远端结果。
 		if code == 422 || code == 409 || code == 413 {
 			t.State = "failed"
-			t.Error = "invalid task"
+			t.Error = "invalid task:" + strconv.Itoa(code)
 			t.Ack = true
 		} else if err != nil {
 			return err

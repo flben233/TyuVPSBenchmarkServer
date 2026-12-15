@@ -1,4 +1,4 @@
-"""Single-process persistent Deals queue. Only the worker owns graph execution."""
+"""One persistent Deals queue with independent async workers in a single process."""
 
 import asyncio
 import hashlib
@@ -6,7 +6,7 @@ import json
 import logging
 import os
 import sqlite3
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -93,16 +93,40 @@ class Run:
         self.event("model_finished", input_tokens=input_tokens, output_tokens=output_tokens, ms=ms)
 
     def check_budget(self):
+        """Zero disables the corresponding limit, never the usage journal."""
+        per_task = int(os.getenv("DEALS_AGENT_TOKENS") or 0)
+        if per_task > 0 and self.usage["input_tokens"] + self.usage["output_tokens"] >= per_task:
+            raise BudgetExceeded
         limit = int(os.getenv("DEALS_DAILY_TOKENS") or 0)
+        if limit <= 0:
+            return
         used = self.queue.db.execute("SELECT tokens FROM daily WHERE day=?", (now()[:10],)).fetchone()
-        if (limit > 0 and used and used[0] >= limit) or (
-            self.usage["input_tokens"] + self.usage["output_tokens"] >= int(os.getenv("DEALS_AGENT_TOKENS") or 120000)
-        ):
+        if used and used[0] >= limit:
             raise BudgetExceeded
 
 
 class BudgetExceeded(Exception):
     pass
+
+
+def error_category(exc):
+    """Return a safe category, never upstream messages, request arguments or headers."""
+    status = getattr(exc, "status_code", None)
+    code = getattr(exc, "code", None)
+    if status == 429:
+        return "model_rate_limit:429"
+    if status in (408, 504) or type(exc).__name__ in ("APITimeoutError", "ReadTimeout", "ConnectTimeout"):
+        return "model_timeout"
+    if status in (401, 403):
+        return f"model_auth:{status}"
+    if status in (400, 413, 422):
+        # Only stable SDK codes may appear in the administrator timeline.
+        if code in ("context_length_exceeded", "invalid_parameter", "unsupported_parameter", "unsupported_value"):
+            return f"model_invalid:{code}"
+        return f"model_invalid:{status}"
+    if isinstance(status, int):
+        return f"model_http:{status}"
+    return type(exc).__name__
 
 
 class Queue:
@@ -121,6 +145,8 @@ class Queue:
             CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT,event TEXT);
             CREATE INDEX IF NOT EXISTS event_cursor ON events(id,seq);
             CREATE TABLE IF NOT EXISTS daily(day TEXT PRIMARY KEY,tokens INTEGER);
+            CREATE INDEX IF NOT EXISTS queue_lane ON jobs((json_extract(payload,'$.type')='review'),created)
+                WHERE state='queued';
             UPDATE jobs SET state='queued' WHERE state='running';
             UPDATE jobs SET state='cancelled' WHERE state='cancelling';
         """)
@@ -131,7 +157,10 @@ class Queue:
                                    FROM jobs j,json_each(j.documents) d ORDER BY j.rowid,d.id""")
                 self.db.execute("ALTER TABLE jobs DROP COLUMN documents")
         self.wake = asyncio.Event()
-        self.current = None
+        # The hosted Playwright server shares one profile across MCP sessions.
+        self.browser_lock = asyncio.Lock()
+        self.current = {}
+        self.prefer_review = False
 
     def row(self, task_id, columns="*"):
         """Read only the requested internal columns; large payloads are needed solely for execution."""
@@ -188,8 +217,8 @@ class Queue:
         with self.db:
             self.db.execute("UPDATE jobs SET state=? WHERE id=?", (target, task_id))
         Run(self, task_id).event(target)
-        if state == "running":
-            self.current.cancel()
+        if task_id in self.current:
+            self.current[task_id].cancel()
 
     def ack(self, task_id):
         if self.row(task_id, "state")["state"] in ACTIVE:
@@ -202,8 +231,16 @@ class Queue:
             (self.path / (task_id + suffix)).unlink(missing_ok=True)
 
     async def worker(self):
+        """Alternate publication and review when both lanes have work, FIFO within each."""
         while True:
-            row = self.db.execute("SELECT * FROM jobs WHERE state='queued' ORDER BY created LIMIT 1").fetchone()
+            # Selection and the queued -> running transition have no intervening await.
+            for review in (self.prefer_review, not self.prefer_review):
+                row = self.db.execute("""SELECT * FROM jobs WHERE state='queued'
+                    AND (json_extract(payload,'$.type')='review')=? ORDER BY created,rowid LIMIT 1""",
+                    (review,)).fetchone()
+                if row:
+                    self.prefer_review = not review
+                    break
             if not row:
                 self.wake.clear()
                 with self.db:
@@ -215,26 +252,38 @@ class Queue:
 
     async def process(self, row):
         task_id = row["id"]
-        run = Run(self, task_id)
         started = row["started"] or now()
         with self.db:
-            self.db.execute("UPDATE jobs SET started=?,heartbeat=?,state='running' WHERE id=?",
-                            (started, now(), task_id))
+            # A cancelled or already claimed row may never start a graph.
+            if not self.db.execute("""UPDATE jobs SET started=?,heartbeat=?,state='running'
+                                      WHERE id=? AND state='queued'""", (started, now(), task_id)).rowcount:
+                return
+        run = Run(self, task_id)
         run.event("resumed" if row["started"] else "started")
         error, result = "", None
         try:
-            batch = Batch.model_validate_json(row["payload"])
+            try:
+                batch = Batch.model_validate_json(row["payload"])
+                if batch.task_id != task_id:
+                    raise ValueError
+            except ValueError:
+                with self.db:
+                    self.db.execute("UPDATE jobs SET state='failed',error='invalid task' WHERE id=?", (task_id,))
+                run.event("failed", error="invalid task")
+                return
             elapsed = (datetime.now(timezone.utc) - datetime.fromisoformat(started)).total_seconds()
-            if (datetime.fromisoformat(started) - datetime.fromisoformat(row["created"])).total_seconds() > 1800:
+            # Queue age does not consume the execution budget. Restarts retain the original start.
+            remaining = int(os.getenv("DEALS_AGENT_TIMEOUT") or 600) - elapsed
+            if remaining <= 0:
                 raise TimeoutError
             run.check_budget()
-            async with asyncio.timeout(int(os.getenv("DEALS_AGENT_TIMEOUT") or 600) - elapsed):
-                self.current = asyncio.create_task(self.execute(batch, run))
-                while not self.current.done():
-                    await asyncio.wait([self.current], timeout=10)
+            async with asyncio.timeout(remaining):
+                task = self.current[task_id] = asyncio.create_task(self.execute(batch, run))
+                while not task.done():
+                    await asyncio.wait([task], timeout=10)
                     with self.db:
                         self.db.execute("UPDATE jobs SET heartbeat=? WHERE id=?", (now(), task_id))
-                output: BatchResult = self.current.result()
+                output: BatchResult = task.result()
             decisions = []
             for item in batch.items:
                 matches = [d for d in output.results if d.item_id == item.id]
@@ -253,12 +302,12 @@ class Queue:
         except TimeoutError:
             state, error = "timed_out", "deadline"
         except Exception as exc:
-            state, error = "failed", type(exc).__name__
+            state, error = "failed", error_category(exc)
         finally:
-            if self.current and not self.current.done():
-                self.current.cancel()
-                await asyncio.gather(self.current, return_exceptions=True)
-            self.current = None
+            task = self.current.pop(task_id, None)
+            if task and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
         if self.row(task_id, "state")["state"] == "cancelling":
             state, result, error = "cancelled", None, ""
         with self.db:
@@ -275,13 +324,17 @@ async def lifespan(app):
 
     queue = Queue(Path(os.getenv("DEALS_TASK_DIR", "data/deals")), execute)
     app.state.deals = queue
-    worker = asyncio.create_task(queue.worker())
+    concurrency = max(1, int(os.getenv("DEALS_AGENT_CONCURRENCY") or 2))
     try:
-        yield
+        # One SQLite owner, independent task IDs, checkpoints and MCP sessions.
+        async with asyncio.TaskGroup() as group:
+            workers = [group.create_task(queue.worker()) for _ in range(concurrency)]
+            try:
+                yield
+            finally:
+                for worker in workers:
+                    worker.cancel()
     finally:
-        worker.cancel()
-        with suppress(asyncio.CancelledError):
-            await worker
         queue.db.close()
 
 

@@ -38,7 +38,15 @@ type Candidate struct {
 	CollectedAt   time.Time `gorm:"index"` // 内容发生实质变化的时间
 	ImagesReadAt  time.Time // 最近一次成功获取快照，与内容发生变化的时间分开
 	RetryAfter    time.Time // 最早重试时间
+	RetryFailures int       `gorm:"not null;default:0"`           // 同一版本连续失败次数
+	RetryMode     string    `gorm:"not null;default:''" json:"-"` // 失败批次拆单或暂停自动重试
 }
+
+// 参数错误先拆单定位；单条仍被拒收则等待输入更新或人工重试。
+const (
+	RetrySingle  = "single"
+	RetryBlocked = "blocked"
+)
 
 /*
 TableName

@@ -80,9 +80,11 @@ async def task_tools(batch, run):
         return
     servers = connections()
     client = MultiServerMCPClient(servers)
-    evidence = Evidence(batch, run)
+    evidence = Evidence(batch, run, run.queue.browser_lock)
     tools = []
     stack = AsyncExitStack()
+    # AsyncExitStack unwinds sessions before releasing the shared browser profile.
+    stack.callback(evidence.release_browser)
     try:
         for name in servers.keys():
             run.event("connecting", tool=name)

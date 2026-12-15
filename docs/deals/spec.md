@@ -33,6 +33,8 @@ Go 复用 `internal/common/cron.go` 每分钟检查到期任务。SQLite 持久�
 
 复查未通过时不刷新确认时间，隐藏和超过 30 天停追的规则照常执行。`unknown`（证据不足）按复查周期重试；`transient`（临时故障）取该周期与 15 分钟的较短者；`budget`（超预算）取两倍周期与 30 分钟的较长者。连续失败逐次翻倍，最多为 24 小时或配置周期中的较长者。核验成功后清零；管理员仍可提前复查。
 
+上新和复查分别最多保留 6 个自动在途批次，满载时留在候选或到期活动表。复查按同商家、同来源、输入字节数、活动数和套餐数分批。100 个套餐是合批参考值，超过时整场单独提交，价格、库存及验券结论仍按同一修订号落库。上新失败从 15 分钟开始翻倍退避，最长 24 小时。输入格式或模型参数被拒时，混合批次先拆单，单项仍被拒则暂停自动重试，可在修正后手动重试。候选换版、活动更新或人工复查可解除暂停。
+
 Agent 根据订阅提供的发布时间、原文和核验时间解释相对日期，不把顶帖时间当作首发日期。订阅摘要不足时可由 Agent 访问原帖。采集去重不影响失败任务重试或已发布活动的独立复查。
 
 每个套餐记录商家、套餐标识、机房、配置、**实付金额和周期**、续费价、优惠码、适用条件、截止时间、购买链接和来源证据。原文没写的字段留空；首购价和续费价分别记录。
@@ -126,7 +128,9 @@ Agent 根据订阅提供的发布时间、原文和核验时间解释相对日�
 2. 在 `.env` 填写 `DEALS_FETCH_MCP_URL`、`DEALS_FETCH_MCP_TOKEN`、`DEALS_PLAYWRIGHT_MCP_URL`、`DEALS_PLAYWRIGHT_MCP_TOKEN`。使用 [ModelScope Fetch](https://www.modelscope.cn/mcp/servers/@modelcontextprotocol/fetch) 和 [Microsoft Playwright MCP](https://github.com/microsoft/playwright-mcp) **实例的连接地址**，不是详情页。默认读取 [独立配置模板](../../deploy/llm/deals-mcp.example.json)。若实例使用 SSE、不同认证头、无需令牌或自部署，复制为 `deploy/llm/deals-mcp.json`，设 `DEALS_MCP_FILE=./llm/deals-mcp.json`，修改 `transport`、`url`、`headers`；无认证时删除对应 `headers`。未填占位符的工具视作未配置。
 3. 所有启用的来源均使用 Agent。升级时同时更新 Go 和 Python，保留任务目录及 SQLite。历史对照任务会被取消，不能发布；如需暂停某一来源，使用后台来源开关。
 4. 在部署目录执行 `docker compose -f docker-compose.yml.server -f docker-compose.yml.dev up -d llm backend`。dev 连接线上 MCP，无需额外启动浏览器容器。进入「优惠管理 → Agent 任务与执行时间线 → 检查 MCP」检查认证和工具列表，再用单源预览验收实际页面。
-5. Python 使用单进程、单执行器，`./llm/data` 挂载到 `/app/data`，保存任务、事件、证据与 LangGraph SQLite 断点。不要启动多个 worker 共享该目录。入队上限 64，排队超过 30 分钟不执行；单次 MCP 最多 45 秒，模型请求超时 150 秒。`DEALS_AGENT_TIMEOUT=600` 为整任务秒数，`DEALS_AGENT_TOKENS=120000` 为任务推理前检查的 token 上限。正在执行的调用可能超出阈值。后台区分 10 秒心跳、45 秒失联和 120 秒无进展，支持取消及仅重试未通过的条目。
+5. Python 只启动一个服务进程，`DEALS_AGENT_CONCURRENCY=2` 控制进程内并发数。`./llm/data` 挂载到 `/app/data`，保存任务、事件、证据与 LangGraph SQLite 断点，不在多个进程间共享。最多排队 64 批，上新和复查轮流取任务，通道内按入队顺序执行。排队不计执行时限，Go 在投递和轮询时撤销整批失效的任务。单次 MCP 最多 45 秒，模型请求超时 150 秒。`DEALS_AGENT_TIMEOUT=600` 从首次执行开始计算，恢复不重置。后台区分 10 秒心跳、45 秒失联和 120 秒无进展，支持取消及仅重试未通过的条目。
+
+`DEALS_AGENT_TOKENS=0` 暂时关闭单任务额度，`DEALS_DAILY_TOKENS` 单独生效。正数额度在每次推理开始前检查，执行中的调用可能超出阈值。升级时先更新执行器再设置 0，旧版会立即判超额。已有 Compose 显式写入 `120000` 时需同步改配置并重建 `llm`。管理页按类型和状态统计最近 100 批中已结束且有用量的任务，展示输入、输出合计及单批总量 P50、P95、最高值。基于网关返回的 usage 计数，不含未返回 usage 的消耗。
 
 Agent 通过 LangChain MCP 适配器直接使用服务端的工具名、说明和参数。`page` 源用原生 `fetch` 读取整页，截断时可用 `start_index` 续读。旧 Skill 如使用 `use_selector`、`browser` 或 `check_coupon`，请改用原生工具，见[示例清单](sources.example.json)。订阅及邮件保留增量发现，每批最多 10 条、邮件最多 5 封，按图片和字节限制拆分。复查按商家及来源组批。
 
@@ -134,7 +138,7 @@ Agent 通过 LangChain MCP 适配器直接使用服务端的工具名、说明�
 
 从入口、商品、已登记商家和实际链接确定可访问的注册域，同一站点任意 HTTPS 路径、查询参数和子域均可访问。跨站从已观察到的链接扩展，无逐跳深度上限。Python 检查公网目标并从断点恢复站点范围；Go 按条目关联快照。`max_fetch` 是批次页面读取预算，点击、填表、切换标签不计入该预算。
 
-同一任务复用 Playwright MCP 会话。模型可直接导航、点击、填表、选择、切换标签和读取快照，不按路径、控件文字或商城类型授权。托管端负责实际网络出口与浏览器运行环境。
+同一任务复用 Playwright MCP 会话。托管端的浏览器配置只能由一个会话使用，任务首次调用浏览器时申请，MCP 会话关闭后释放。等待时记录 `waiting_browser`，模型和 Fetch 可并发执行。模型可直接导航、点击、填表、选择、切换标签和读取快照，不按路径、控件文字或商城类型授权。托管端负责实际网络出口与浏览器运行环境。
 
 管理接口 `GET /api/admin/deals/tasks` 返回最近 100 条任务；`GET /api/admin/deals/mcp-health` 探测 MCP；`POST /api/admin/deals` 可用 `{"action":"cancel","key":"任务 ID"}` 或 `retry`。只向管理员提供脱敏时间线，不返回原始模型输入和断点。
 

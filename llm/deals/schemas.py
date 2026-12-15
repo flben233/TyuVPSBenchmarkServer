@@ -70,13 +70,13 @@ class CouponVerification(BaseModel):
 
 class Review(BaseModel):
     evidence_id: ShortText = ""
-    coupons: list[CouponVerification] = Field(default_factory=list, max_length=100)
+    coupons: list[CouponVerification] = Field(default_factory=list)
     image: int = Field(default=0, ge=0, le=3)
     verdict: Literal["valid", "invalid", "sold_out", "inventory", "unknown"]
     reason: str = Field(max_length=400)
     url: URL = ""
     quote: str = Field(default="", max_length=1000)
-    options: list[OptionReview] = Field(default_factory=list, max_length=100)
+    options: list[OptionReview] = Field(default_factory=list)
 
 
 class AffiliateInstruction(BaseModel):
@@ -91,7 +91,7 @@ class WorkItem(BaseModel):
     version: ShortText
     document: Document | None = None
     urls: list[URL] = Field(default_factory=list, max_length=16)
-    options: list[dict] = Field(default_factory=list, max_length=100)
+    options: list[dict] = Field(default_factory=list)
     first_seen: AwareDatetime | None = None
 
 
@@ -117,7 +117,7 @@ class Decision(BaseModel):
     item_id: ShortText
     status: Literal["accepted", "skipped", "retry", "failed"]
     reason: str = Field(default="", max_length=400)
-    offers: list[Offer] = Field(default_factory=list, max_length=48)
+    offers: list[Offer] = Field(default_factory=list)
     review: Review | None = None
 
 
