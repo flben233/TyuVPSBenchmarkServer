@@ -110,6 +110,12 @@ func (s *Store) Manage(ctx context.Context, actor int64, r request.Manage) error
 		target := r.Key
 		var result *gorm.DB
 		switch r.Action {
+		case "consolidate":
+			// 只允许管理员提交明确的源、目标和活动版本。预览不写业务数据或审计。
+			if err := consolidate(tx, r); err != nil || !r.Apply {
+				return err
+			}
+			target = strconv.FormatUint(uint64(r.ID), 10)
 		case "reasoning":
 			// 与清单共用单行配置，但只更新推理字段，不能覆盖同时保存的来源 JSON。
 			effort := r.Key
@@ -172,6 +178,14 @@ func (s *Store) Manage(ctx context.Context, actor int64, r request.Manage) error
 				c.TrackStock = false
 				c.Reason = "人工下架"
 			case "restore":
+				// 归并后只保留去重键的空活动不能重新进入展示与复查。
+				var count int64
+				if err := tx.Model(&model.Offer{}).Where("campaign_id = ?", c.ID).Count(&count).Error; err != nil {
+					return err
+				}
+				if count == 0 {
+					return errors.New("empty campaign")
+				}
 				// 已明确到期的活动不可恢复。其余重开后清除旧核验标记，并按现有库存决定可见性。
 				if c.ExpiresAt != nil && !c.ExpiresAt.After(now) {
 					return errors.New("expired")

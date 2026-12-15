@@ -36,6 +36,8 @@ class Run:
         self.documents = {}
         self.last_evidence = 0
         self.page_calls = self.tool_failures = self.total_failures = 0
+        self.catalog_calls = 0
+        self.catalog_progress = 0
         # Recovery uses the same counters as live execution, including denied calls.
         for (entry,) in queue.db.execute("SELECT event FROM events WHERE id=? ORDER BY seq", (task_id,)):
             self._count(**json.loads(entry))
@@ -48,16 +50,57 @@ class Run:
     def finish_only(self):
         """Reserve the next model turn for BatchResult when tools stop making progress."""
         return (self.tool_failures >= 3 or self.total_failures >= 6 or
-                self.usage["model_calls"] - self.last_evidence >= 6)
+                self.usage["model_calls"] - max(self.last_evidence, self.catalog_progress) >= 6)
 
-    def _count(self, step, tool="", **_):
+    def _count(self, step, tool="", catalog_progress=0, **_):
         if step == "tool_failed":
             self.tool_failures += 1
             self.total_failures += 1
         elif step == "tool_finished":
             self.tool_failures = 0
+            self.catalog_progress = max(self.catalog_progress, catalog_progress)
         elif step == "tool_started" and tool in PAGE_TOOLS:
             self.page_calls += 1
+        elif step == "tool_started" and tool in ("search_campaigns", "get_campaign"):
+            self.catalog_calls += 1
+
+    def catalog_read(self, tool, page):
+        """Persist just the IDs actually returned by MCP, never its text or checkout links."""
+        refs = [[c["campaign_id"], c["revision"], [o["offer_id"] for o in c["options"]]]
+                for c in page["campaigns"]]
+        latest = page["latest"] if tool == "search_campaigns" else None
+        with self.queue.db as db:
+            # New pages of a large campaign are progress, repeated reads are not.
+            encoded = json.dumps(refs)
+            if db.execute("SELECT 1 FROM catalog_reads WHERE id=? AND domain=? AND latest IS ? AND refs=?",
+                          (self.id, page["domain"], latest, encoded)).fetchone():
+                return 0
+            db.execute("INSERT INTO catalog_reads VALUES (?,?,?,?)",
+                       (self.id, page["domain"], latest, encoded))
+            return self.usage["model_calls"]
+
+    def bind_catalog(self, decisions):
+        """Attach journaled versions after inference; invented IDs cannot become inserts."""
+        domains, revisions, options = {}, {}, set()
+        for domain, latest, refs in self.queue.db.execute(
+                "SELECT domain,latest,refs FROM catalog_reads WHERE id=? ORDER BY rowid", (self.id,)):
+            if latest is not None:
+                domains.setdefault(domain, latest)
+            for cid, version, ids in json.loads(refs):
+                revisions.setdefault(cid, version)
+                options.update((cid, oid) for oid in ids)
+        for decision in decisions:
+            if decision["status"] != "accepted":
+                continue
+            for offer in decision["offers"]:
+                cid, oid = offer["campaign_id"], offer["offer_id"]
+                if (not domains or (cid and cid not in revisions) or (oid and (cid, oid) not in options)
+                        or (offer["unchanged"] and not oid)):
+                    decision["status"] = "retry"
+                    break
+                if cid:
+                    offer["campaign_revision"] = revisions[cid]
+        return domains
 
     def event(self, step, **fields):
         self._count(step, **fields)
@@ -142,6 +185,8 @@ class Queue:
                 started TEXT, heartbeat TEXT, progress TEXT, usage TEXT,
                 result TEXT, error TEXT DEFAULT '', acknowledged TEXT);
             CREATE TABLE IF NOT EXISTS snapshots(id TEXT, key TEXT, body TEXT, calls INTEGER, PRIMARY KEY(id,key));
+            CREATE TABLE IF NOT EXISTS catalog_reads(id TEXT, domain TEXT, latest INTEGER, refs TEXT);
+            CREATE INDEX IF NOT EXISTS catalog_task ON catalog_reads(id);
             CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT,event TEXT);
             CREATE INDEX IF NOT EXISTS event_cursor ON events(id,seq);
             CREATE TABLE IF NOT EXISTS daily(day TEXT PRIMARY KEY,tokens INTEGER);
@@ -227,6 +272,7 @@ class Queue:
             self.db.execute("""UPDATE jobs SET acknowledged=coalesce(acknowledged,?),payload=NULL,
                             result=NULL WHERE id=?""", (now(), task_id))
             self.db.execute("DELETE FROM snapshots WHERE id=?", (task_id,))
+            self.db.execute("DELETE FROM catalog_reads WHERE id=?", (task_id,))
         for suffix in (".db", ".db-wal", ".db-shm"):
             (self.path / (task_id + suffix)).unlink(missing_ok=True)
 
@@ -293,8 +339,11 @@ class Queue:
                 ):
                     decision.status = "retry"
                 decisions.append(decision.model_dump(mode="json"))
+            payload = {"results": decisions}
+            if batch.uses_catalog and os.getenv("DEALS_INTERNAL_TOKEN", "").strip():
+                payload["catalog"] = run.bind_catalog(decisions)
             state = "partial" if any(d["status"] in ("failed", "retry") for d in decisions) else "succeeded"
-            result = json.dumps({"results": decisions}, ensure_ascii=False)
+            result = json.dumps(payload, ensure_ascii=False)
         except asyncio.CancelledError:
             if asyncio.current_task().cancelling():
                 raise  # shutdown: preserve running state and graph checkpoint

@@ -266,6 +266,64 @@ def native_tools(*names):
     }) for name in names])
 
 
+@pytest.mark.anyio
+async def test_catalog_is_scoped_read_only_and_recovered(tmp_path, monkeypatch):
+    """Native lookups survive a restart without granting navigation or trusting model IDs."""
+    monkeypatch.setenv("DEALS_INTERNAL_TOKEN", "internal")
+    monkeypatch.setenv("DEALS_MCP_CONFIG_PATH", str(tmp_path / "none"))
+    batch = sample()
+    batch.email = True
+    calls = []
+    page = {"domain": "shop.test", "latest": 9, "campaigns": [
+        {"campaign_id": 9, "revision": 5, "options": [{"offer_id": 17}], "title": "old sale"}]}
+
+    @asynccontextmanager
+    async def session(self, name):
+        assert name == "deals"
+
+        async def list_tools(cursor=None):
+            return ListToolsResult(tools=[Tool(name=n, description=n, inputSchema={
+                "type": "object", "properties": {"domain": {"type": "string"}}})
+                for n in ("search_campaigns", "get_campaign", "unexpected")])
+
+        async def call_tool(tool, args, **kwargs):
+            calls.append(args)
+            return CallToolResult(content=[TextContent(type="text", text=json.dumps(page))], structuredContent=page)
+
+        yield SimpleNamespace(list_tools=list_tools, call_tool=call_tool)
+
+    async def answer(batch, run):
+        return BatchResult(results=[Decision(item_id=item.id, status="accepted", offers=[dict(
+            merchant="Shop", plan="Storage", campaign_id=9, offer_id=oid, unchanged=True,
+            evidence_url="email:source")]) for item, oid in zip(batch.items, (17, 99))])
+
+    monkeypatch.setattr(mcp_tools.MultiServerMCPClient, "session", session)
+    q = Queue(tmp_path, answer)
+    try:
+        q.submit(batch)
+        run = Run(q, batch.task_id)
+        async with mcp_tools.task_tools(batch, run) as native:
+            tools = {t.name: t for t in native}
+            assert set(tools) == mcp_tools.CATALOG_TOOLS
+            assert "failed" in str(await tools["search_campaigns"].ainvoke({"domain": "other.test"}))
+            assert "old sale" in str(await tools["search_campaigns"].ainvoke({"domain": "billing.shop.test"}))
+        assert calls == [{"domain": "billing.shop.test"}]
+        assert not run.documents and not run.page_calls and not run.usage["browser_calls"]
+        assert "old sale" not in str(q.status(run.id))
+        await q.process(q.row(run.id))
+        data = json.loads(q.row(run.id)["result"])
+        assert data["catalog"] == {"shop.test": 9}
+        assert data["results"][0]["offers"][0]["campaign_revision"] == 5
+        assert [i["status"] for i in data["results"]] == ["accepted", "retry"]
+        q.ack(run.id)
+        assert not q.db.execute("SELECT * FROM catalog_reads").fetchall()
+        batch.type, batch.email = "review", False
+        async with mcp_tools.task_tools(batch, run) as native:
+            assert not native
+    finally:
+        q.db.close()
+
+
 def test_large_review_keeps_all_options_and_coupon_results():
     """A large sale has one campaign revision even when more than 100 plans change."""
     data = sample().model_dump()

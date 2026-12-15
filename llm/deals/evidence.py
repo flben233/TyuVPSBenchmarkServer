@@ -83,6 +83,31 @@ class Evidence:
             raise PermissionError("Use an entry site or a site linked from an observed page.")
         return url
 
+    async def lookup(self, request, handler):
+        """Read only observed merchants. History grants neither navigation nor evidence."""
+        name = request.name
+        domain = request.args.get("domain", "")
+        try:
+            if not isinstance(domain, str) or any(c in domain for c in "/?#@:"):
+                raise PermissionError
+            root = site("https://" + domain)
+            if root not in self.roots or self.batch.type == "review" or self.run.catalog_calls >= 48:
+                raise PermissionError
+            self.run.event("tool_started", tool=name, host=root)
+            start = time.monotonic()
+            async with asyncio.timeout(12):
+                result = await handler(request)
+            if result.isError or not result.structuredContent or result.structuredContent.get("domain") != root:
+                raise ValueError
+            progress = self.run.catalog_read(name, result.structuredContent)
+            self.run.event("tool_finished", tool=name, host=root, catalog_progress=progress,
+                           ms=int(1000 * (time.monotonic() - start)))
+            return result
+        except Exception as exc:
+            self.run.event("tool_failed", tool=name, error=type(exc).__name__)
+            return CallToolResult(isError=True, content=[TextContent(
+                type="text", text="Catalog lookup failed. Use an observed merchant domain or retry the item.")])
+
     def record(self, name, url, result):
         """Journal page data separately from the model's final interpretation."""
         body = "\n".join(p.text for p in result.content if p.type == "text")

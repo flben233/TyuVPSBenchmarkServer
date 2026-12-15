@@ -30,6 +30,7 @@ type agentItem struct {
 
 // agentBatch 发送任务上下文及本次上新适用的推广规则，不传递收件和 MCP 凭据。
 type agentBatch struct {
+	Preview         bool                           `json:"preview,omitempty"`          // 内存库预览不引用线上活动 ID
 	Affiliates      map[string]model.AffiliateRule `json:"affiliates,omitempty"`       // 按商家注册域选择
 	ReasoningEffort string                         `json:"reasoning_effort,omitempty"` // 当前批次的推理强度覆盖
 	ID              string                         `json:"task_id"`                    // 幂等键
@@ -78,6 +79,7 @@ func (p *Pipeline) enqueue(ctx context.Context, batch agentBatch, merchant, pare
 		batch.Selector = firstText(s.ItemSelector, s.ContentSelector)
 	}
 	batch.Email = s.Kind == "email"
+	batch.Preview = p.Preview
 	// 社区批次可能涉及多家，仅下发有推广配置的商家；复查始终使用原商品地址。
 	if batch.Kind != "review" {
 		batch.Affiliates = map[string]model.AffiliateRule{}

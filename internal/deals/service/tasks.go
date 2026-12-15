@@ -40,6 +40,7 @@ type decision struct {
 
 // batchOutput 将模型回答和工具证据分开传输。
 type batchOutput struct {
+	Catalog   map[string]uint  `json:"catalog"` // 实际查询的注册域及其最新活动 ID
 	Results   []decision       // 逐项结论
 	Documents []model.Document // 执行器独立记录的实际访问快照
 }

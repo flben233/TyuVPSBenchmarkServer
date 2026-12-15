@@ -44,6 +44,7 @@ type Campaign struct {
 	MerchantID     string     `gorm:"index"`                // 商家注册标识
 	Merchant       string     // 商家名称
 	Title          string     // 活动或条目标题
+	Edition        string     // 活动期次；旧记录为空时仍以原业务键为准
 	State          string     `gorm:"index"` // 当前追踪状态
 	Reason         string     // 状态变更或核验原因
 	FirstSeen      time.Time  // 首次发现时间

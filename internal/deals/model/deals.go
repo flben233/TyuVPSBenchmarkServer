@@ -162,6 +162,8 @@ type OfferWithEvidence struct {
 	Evidence    SourceEvidence   // 主要来源证据
 	CampaignKey string           // 跨源归并活动的业务键
 	Title       string           // 活动或条目标题
+	Edition     string           // 生成活动键所用的期次
+	Unchanged   bool             // 已核对原套餐，仅追加来源证据
 	Host        string           // 注册官网域名
 	Discovered  string           // 仅在原文出现的商品主机
 	Previous    []OfferKeys      // 合并商家前的活动及套餐键

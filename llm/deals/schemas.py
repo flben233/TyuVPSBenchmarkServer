@@ -23,6 +23,12 @@ class Document(BaseModel):
 
 
 class Offer(BaseModel):
+    #: Existing campaign returned by the merchant catalog; omit for a new edition.
+    campaign_id: int | None = Field(default=None, gt=0)
+    #: Existing option in this campaign; omit for a new option.
+    offer_id: int | None = Field(default=None, gt=0)
+    #: Link the new evidence without replacing already identical terms.
+    unchanged: bool = False
     evidence_id: ShortText = ""
     campaign: ShortText = ""
     edition: ShortText = ""
@@ -109,8 +115,14 @@ class Batch(BaseModel):
     browser: bool = False
     cart: bool = False
     email: bool = False
+    preview: bool = False
     max_fetch: int = Field(default=4, ge=1, le=40)
     items: list[WorkItem] = Field(min_length=1, max_length=10)
+
+    @property
+    def uses_catalog(self):
+        """Only production publication refers to persisted campaign IDs."""
+        return self.type != "review" and not self.preview
 
 
 class Decision(BaseModel):

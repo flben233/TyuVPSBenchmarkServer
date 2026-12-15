@@ -64,6 +64,19 @@ Keep the original product link in purchase_url. Apply only that merchant's natur
 and original AFF URL, returning the final deep link separately in affiliate_url. Preserve product,
 region, term and coupon. Leave affiliate_url empty when no rule applies or the result is uncertain."""
 
+CATALOG = """Before submitting any offer, call search_campaigns for its observed merchant domain
+(for email use the supplied merchant domain). History is for identity only, NEVER new evidence.
+Check next_page and get_campaign when needed to find existing options. Match the underlying event,
+not wording, translations, SKU vs cart link or price. Keep different editions, coupons, products,
+regions, billing terms and eligibility separate. If history contains duplicates prefer the matching
+live campaign covering the most relevant plans, then the lowest matching ID. Never resubmit a
+removed, stopped or ended event. Only a genuinely new edition may reuse its code or landing page.
+For each observed offer copy campaign_id and offer_id from history. Set unchanged=true when terms
+and inventory are identical (still cite current evidence); otherwise submit updated terms and stock.
+For a new option in an existing event give only campaign_id. For a new event omit both IDs.
+Use one consistent name per new event in this batch. If lookup fails or identity is ambiguous retry
+the item. Never invent IDs. Do not skip unchanged offers: link them to preserve source evidence."""
+
 REVIEW = """Decide from fresh pages, screenshots and the actual context in any language. Match the
 promotion and exact options, including region, currency, billing cycle and eligibility. Report
 valid, invalid (explicit expiry or termination), sold_out (all plans), inventory (only some stock
@@ -134,6 +147,8 @@ def initial(batch):
     path = f"/skills/{skill}/SKILL.md"
     body = f"---\nname: {skill}\ndescription: Required workflow for this promotion batch\n---\n\n{batch.workflow}"
     data = batch.model_dump(mode="json", exclude={"workflow", "hosts", "task_id", "reasoning_effort", "browser", "cart"}, exclude_none=True)
+    if batch.email:
+        data["merchant_domains"] = batch.hosts
     images = []
     for item in data["items"]:
         for n, image in enumerate(item.get("document", {}).pop("images", []), 1):
@@ -175,6 +190,10 @@ async def run_graph(batch, run):
             instructions = [REVIEW]
         else:
             instructions = [DISCOVER if batch.type == "discover" else EXTRACT, OFFERS]
+            if batch.uses_catalog and os.getenv("DEALS_INTERNAL_TOKEN", "").strip():
+                if not any(t.name == "search_campaigns" for t in tools):
+                    return BatchResult(results=[])
+                instructions.append(CATALOG)
         model = ModelSettings.from_env().chat_model(batch.reasoning_effort)
         agent = create_deep_agent(
             model=model, tools=tools, skills=["/skills/"], subagents=[], system_prompt="\n".join([COMMON, *instructions]),

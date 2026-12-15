@@ -262,6 +262,10 @@ func prepareOffer(merchant Merchant, kind string, source Source, candidate model
 		}
 		edition = strconv.Itoa(at.Year())
 	}
+	// 已关联的活动沿用原始业务键。新套餐也必须属于该活动，不能从本次改写的标题派生。
+	if draft.target != nil {
+		title, edition = draft.target.Title, draft.target.Edition
+	}
 	// 活动键不含来源，套餐键不含价格。商家合并只需重算键，不再反复解析链接、时间和证据。
 	stockCard := kind == "website" && draft.Availability == "sold_out"
 	eligibility := draft.Eligibility
@@ -279,6 +283,9 @@ func prepareOffer(merchant Merchant, kind string, source Source, candidate model
 	}
 	keys := func(id string) model.OfferKeys {
 		k := model.OfferKeys{Campaign: hashText(id, labelKey(title), labelKey(edition), labelKey(draft.Coupon))}
+		if draft.target != nil {
+			k.Campaign = draft.target.Key
+		}
 		if draft.BillingMonths == nil && model.IsInactive(draft.Availability) && product != "" && !stockCard {
 			return k
 		}
@@ -312,8 +319,9 @@ func prepareOffer(merchant Merchant, kind string, source Source, candidate model
 		evidenceURL = document.URL
 	}
 	return model.OfferWithEvidence{
-		CampaignKey: current.Campaign, Title: title, Previous: previous,
+		CampaignKey: current.Campaign, Title: title, Edition: edition, Previous: previous, Unchanged: draft.Unchanged,
 		Record: model.Offer{
+			ID:           draft.OfferID,
 			Key:          current.Offer,
 			PlanKey:      current.Plan,
 			ProductID:    product,

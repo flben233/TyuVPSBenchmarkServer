@@ -29,6 +29,7 @@ import (
 
 // Pipeline 同一 SQLite 库上共享配置的采集、发布和复查任务。
 type Pipeline struct {
+	Preview                         bool               // 仅供独立的内存预览实例使用
 	*registry                                          // 同一版本的来源、商家与授权索引
 	reasoningEffort                 string             // 管理员设置，入队时快照到任务
 	syncMu                          sync.Mutex         // 避免并发重复对账

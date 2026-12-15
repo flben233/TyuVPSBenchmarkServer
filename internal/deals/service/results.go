@@ -108,6 +108,7 @@ type batchApplication struct {
 	pages      []model.Document // 通过任务级校验的证据
 	failedTool bool             // 读取失败时不能将漏读视为无优惠
 	now        time.Time        // 本轮提交时间
+	catalog    map[string]uint  // 实际检索过的商家和查询时的活动水位
 }
 
 /*
@@ -132,7 +133,7 @@ func (p *Pipeline) applyBatch(ctx context.Context, db *store.Store, task *model.
 		return errors.New("mismatched batch")
 	}
 	a := batchApplication{
-		db: db, task: task, batch: batch, now: now, pages: out.Documents,
+		db: db, task: task, batch: batch, now: now, pages: out.Documents, catalog: out.Catalog,
 		failedTool: slices.ContainsFunc(task.Events, func(e model.AgentEvent) bool { return e.Step == "tool_failed" }),
 	}
 	// 每个输入必须恰好匹配一条回答，重复 ID 和漏答均不采信。
@@ -272,11 +273,30 @@ func (p *Pipeline) applyCandidate(ctx context.Context, a *batchApplication, n in
 		}
 	case "accepted":
 		docs := p.itemEvidence(a.batch, item, a.pages)
+		// 先校验整个候选的快照，同一活动有多条明细时不能逐条比较递增的修订号。
+		ok, err := a.bindReferences(ctx, d.Offers)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			break
+		}
 		offers := p.batchOffers(p.sourceByID[a.batch.Source], c, docs, d.Offers, a.batch.AsOf)
+		if ok, err := p.catalogCurrent(ctx, a, offers); err != nil {
+			return err
+		} else if !ok {
+			break
+		}
 		if len(offers) > 0 {
-			info.Status, info.Count, info.Summary = "applied", len(offers), offers[0].Title
+			info.Status, info.Count, info.Summary = "applied", 0, offers[0].Title
 			for _, offer := range offers {
+				if !offer.Unchanged {
+					info.Count++
+				}
 				a.recordEvidence(info, offer.Evidence.URL)
+			}
+			if info.Count == 0 {
+				info.Status, info.Summary = "skipped", "已有活动，仅更新来源证据"
 			}
 			return a.db.Publish(ctx, c, offers)
 		}
@@ -336,6 +356,9 @@ func (p *Pipeline) batchOffers(s Source, c model.Candidate, docs []model.Documen
 			o := p.acceptOffer(s, c, d, path, draft, at)
 			if o == nil {
 				continue
+			}
+			if draft.target != nil && draft.target.MerchantID != o.Record.MerchantID {
+				return nil
 			}
 			o.Evidence.Path = path
 			// 官网报价提供校验证据，同时保留引导到官网的原始社区帖或频道消息。

@@ -65,8 +65,8 @@ func (s *Store) Publish(ctx context.Context, candidate model.Candidate, items []
 			}
 		}
 		// 只有非空报价才更新发现时间，不能把普通轮询成功算成发现新优惠。
-		if len(items) > 0 {
-			if err := tx.Model(&model.SourceProgress{}).Where("source_id = ?", candidate.SourceID).Update("last_discovery", items[0].Record.ChangedAt).Error; err != nil {
+		if i := slices.IndexFunc(items, func(o model.OfferWithEvidence) bool { return !o.Unchanged }); i >= 0 {
+			if err := tx.Model(&model.SourceProgress{}).Where("source_id = ?", candidate.SourceID).Update("last_discovery", items[i].Record.ChangedAt).Error; err != nil {
 				return err
 			}
 			return cleanup(tx)
@@ -108,12 +108,16 @@ func (s *Store) saveOffer(tx *gorm.DB, item model.OfferWithEvidence) error {
 	}
 	o.CampaignID = c.ID
 	matches, err := matchOffers(tx, *o)
+	// 显式引用不可降级为插入或覆盖其它活动中的同号套餐。
+	if err == nil && o.ID != 0 && len(matches) != 1 {
+		return fmt.Errorf("deals: invalid offer reference %d", o.ID)
+	}
 	if err != nil || len(matches) > 1 || (len(matches) == 0 && o.Key == "") {
 		return err
 	}
 	// 弱证据仍挂到已匹配的套餐，但不改变报价、活动状态或比价历史。
 	now := o.ChangedAt
-	if len(matches) == 0 || mergeOffer(o, matches[0]) {
+	if !item.Unchanged && (len(matches) == 0 || mergeOffer(o, matches[0])) {
 		if err := tx.Save(o).Error; err != nil {
 			return err
 		}
@@ -167,7 +171,7 @@ func (s *Store) offerCampaign(tx *gorm.DB, item *model.OfferWithEvidence) (*mode
 			return nil, nil
 		}
 		// 首次发现即启动隐藏和停追计时。是否真正核验过由 Verified 单独表示。
-		c = model.Campaign{Key: item.CampaignKey, Title: item.Title, Merchant: o.Merchant, MerchantID: o.MerchantID, FirstSeen: now, Confirmed: now, Changed: now, State: model.Active, NextCheck: now.Add(s.Recheck)}
+		c = model.Campaign{Key: item.CampaignKey, Title: item.Title, Edition: item.Edition, Merchant: o.Merchant, MerchantID: o.MerchantID, FirstSeen: now, Confirmed: now, Changed: now, State: model.Active, NextCheck: now.Add(s.Recheck)}
 		return &c, tx.Create(&c).Error
 	}
 	// 旧帖重发不能复活终态，也不能用早于最近核验的消息或未经核验的补货传言覆盖复查。
@@ -218,7 +222,9 @@ matchOffers
 func matchOffers(tx *gorm.DB, o model.Offer) ([]model.Offer, error) {
 	var matches []model.Offer
 	q := tx.Where("campaign_id = ?", o.CampaignID)
-	if o.Key == "" || o.Terms.BillingMonths == nil && o.Availability == "sold_out" && o.ProductID != "" {
+	if o.ID != 0 {
+		q = q.Where("id = ? AND merchant_id = ?", o.ID, o.MerchantID)
+	} else if o.Key == "" || o.Terms.BillingMonths == nil && o.Availability == "sold_out" && o.ProductID != "" {
 		// 缺少账期的状态通知只能按商品和可选地区查找，下面要求唯一命中。
 		q = q.Where("product_id = ?", o.ProductID)
 		if o.Terms.Region != "" {
@@ -233,7 +239,7 @@ func matchOffers(tx *gorm.DB, o model.Offer) ([]model.Offer, error) {
 		return nil, err
 	}
 	// 首次只看到售罄卡片时没有账期。补货后的第一份完整报价应复用该明细，避免留下永久缺货的副本。
-	if len(matches) == 0 && o.Terms.BillingMonths != nil && o.Terms.Price != "" && !model.IsInactive(o.Availability) {
+	if o.ID == 0 && len(matches) == 0 && o.Terms.BillingMonths != nil && o.Terms.Price != "" && !model.IsInactive(o.Availability) {
 		if err := tx.Where(`campaign_id = ? AND availability = 'sold_out' AND billing_months IS NULL
 			AND price = '' AND plan = ? AND region = ? AND (product_id = '' OR product_id = ? OR ? = '')`,
 			o.CampaignID, o.Terms.Plan, o.Terms.Region, o.ProductID, o.ProductID).Limit(2).Find(&matches).Error; err != nil {

@@ -13,6 +13,8 @@ from langchain_mcp_adapters.tools import load_mcp_tools
 
 from .evidence import Evidence
 
+CATALOG_TOOLS = {"search_campaigns", "get_campaign"}
+
 
 def connections():
     """Resolve only Deals MCP credentials and isolate errors between providers."""
@@ -20,6 +22,9 @@ def connections():
     config = json.loads(path.read_text("utf-8-sig")) if path.is_file() else {}
     servers = {}
     for name, entry in config.get("mcpServers", {}).items():
+        # A mounted external provider must never receive the internal bearer token.
+        if name == "deals":
+            continue
         def expand(text):
             allowed = {f"DEALS_{name.upper()}_MCP_{suffix}" for suffix in ("URL", "TOKEN")}
 
@@ -42,6 +47,10 @@ def connections():
             servers[name] = dict(transport=transport, url=url, headers=headers)
         except (KeyError, ValueError, TypeError, AttributeError):
             continue
+    if token := os.getenv("DEALS_INTERNAL_TOKEN", "").strip():
+        servers["deals"] = dict(transport="streamable_http",
+                                url=os.getenv("DEALS_CATALOG_MCP_URL") or "http://backend:12345/internal/deals/mcp",
+                                headers={"Authorization": f"Bearer {token}"})
     return servers
 
 
@@ -58,7 +67,9 @@ async def health():
             return "unconfigured"
         try:
             async with asyncio.timeout(7), client.session(name) as session:
-                await load_mcp_tools(session)
+                tools = await load_mcp_tools(session)
+                if name == "deals" and {t.name for t in tools} != CATALOG_TOOLS:
+                    return "invalid_config"
                 return "ready"
         except Exception as exc:
             while isinstance(exc, BaseExceptionGroup):
@@ -74,11 +85,15 @@ async def health():
 
 @asynccontextmanager
 async def task_tools(batch, run):
-    # Email classification stays inside the model call, with no remote mail navigation.
+    """Only publication can read history; email never gets external navigation."""
+    servers = connections()
+    if not batch.uses_catalog:
+        servers.pop("deals", None)
     if batch.email and batch.type == "extract":
+        servers = {k: v for k, v in servers.items() if k == "deals"}
+    if not servers:
         yield []
         return
-    servers = connections()
     client = MultiServerMCPClient(servers)
     evidence = Evidence(batch, run, run.queue.browser_lock)
     tools = []
@@ -91,9 +106,11 @@ async def task_tools(batch, run):
             try:
                 async with asyncio.timeout(45):
                     session = await stack.enter_async_context(client.session(name))
-                    native = await load_mcp_tools(session, server_name=name, tool_interceptors=[evidence])
+                    interceptor = evidence.lookup if name == "deals" else evidence
+                    native = await load_mcp_tools(session, server_name=name, tool_interceptors=[interceptor])
                 # Browser interaction uses the native schemas; host-side code execution isn't a page action.
-                tools.extend(t for t in native if not t.name.startswith("browser_run_code")
+                tools.extend(t for t in native if (t.name in CATALOG_TOOLS) == (name == "deals")
+                             and not t.name.startswith("browser_run_code")
                              and not (evidence.text_only and t.name == "browser_take_screenshot"))
             except Exception as exc:
                 run.event("tool_failed", tool=name, error=type(exc).__name__)

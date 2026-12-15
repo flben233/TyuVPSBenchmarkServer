@@ -15,7 +15,8 @@ async function checkTools() {
   try {
     const res = await requestWithAuth("/admin/deals/mcp-health", "GET");
     if (res?.code !== 0) throw new Error();
-    health.value = `Fetch：${labels[res.data.fetch]} · Playwright：${labels[res.data.playwright]}`;
+    health.value = [["活动查询", "deals"], ["Fetch", "fetch"], ["Playwright", "playwright"]]
+      .map(([label, key]) => `${label}：${labels[res.data[key]] ?? labels.unconfigured}`).join(" · ");
   } catch {
     health.value = "任务服务未启用或不可用";
   } finally {

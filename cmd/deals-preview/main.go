@@ -108,6 +108,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	p.Preview = true
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 	defer cancel()
 	now := time.Now().UTC()
