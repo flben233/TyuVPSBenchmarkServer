@@ -20,6 +20,8 @@ router = APIRouter(prefix="/internal/deals/tasks", dependencies=[Depends(require
                    include_in_schema=False)
 ACTIVE = {"queued", "running", "cancelling"}
 PAGE_TOOLS = {"fetch", "browser_navigate"}
+BROWSER_ACTION_BUDGET = 48
+CATALOG_BUDGET = 48
 
 
 def now():

@@ -340,7 +340,7 @@ func TestDealsAgentBatch(t *testing.T) {
 		case r.URL.Path == "/internal/deals/tasks":
 			submits.Add(1)
 			var input map[string]any
-			if err := json.NewDecoder(r.Body).Decode(&input); err != nil || len(input["items"].([]any)) != 3 || input["workflow"] != "read announcement" {
+			if err := json.NewDecoder(r.Body).Decode(&input); err != nil || len(input["items"].([]any)) != 3 || input["workflow"] != "read announcement" || input["max_fetch"] != float64(64) {
 				t.Error("invalid batch")
 			}
 			w.WriteHeader(202)
@@ -448,6 +448,54 @@ func TestDealsAgentBatch(t *testing.T) {
 	var retries []model.Candidate
 	if err = db.Where("retry_after > ?", now).Find(&retries).Error; err != nil || len(retries) != 1 || retries[0].Key != "missing" {
 		t.Fatalf("retries=%v %v", retries, err)
+	}
+}
+
+/*
+TestDealsPageBudget
+@Description 验证来源导入和合批后的实际投递预算，防止大批次超过 Python 接收上限。
+@Create OpenCode 2026-12-15
+@Param t *testing.T 测试上下文
+*/
+func TestDealsPageBudget(t *testing.T) {
+	ctx, now := context.Background(), time.Now().UTC()
+	const config = `{"sources":[{"id":"news","kind":"rss","name":"News","url":"https://shop.test/feed","max_fetch":%d}]}`
+	parse := func(n int) (service.Settings, error) {
+		return service.ParseSettings([]byte(fmt.Sprintf(config, n)))
+	}
+	if _, err := parse(65); err == nil {
+		t.Fatal("accepted out-of-range max_fetch")
+	}
+	// 单条显式预算为 2 时三条共享 6 次；上限适用于整个批次。
+	for budget, want := range map[int]int{2: 6, 64: 64} {
+		db := openDealsTestDB(t)
+		cfg, err := parse(budget)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := service.Open(db, cfg, "https://agent.test", "internal", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range 3 {
+			key := fmt.Sprintf("%d-%d", budget, i)
+			if err := db.Create(&model.Candidate{Key: key, SourceID: "news", Hash: key, CollectedAt: now}).Error; err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := p.Publish(ctx, now); err != nil {
+			t.Fatal(err)
+		}
+		var task model.AgentTask
+		if err := db.Where("state = ?", "pending").First(&task).Error; err != nil {
+			t.Fatal(err)
+		}
+		var input struct {
+			MaxFetch int `json:"max_fetch"` // 合批后的页面预算
+		}
+		if err := json.Unmarshal(task.Payload, &input); err != nil || len(task.Items) != 3 || input.MaxFetch != want {
+			t.Fatalf("source budget %d: items=%d max_fetch=%d err=%v", budget, len(task.Items), input.MaxFetch, err)
+		}
 	}
 }
 

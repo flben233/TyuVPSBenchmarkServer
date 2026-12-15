@@ -89,12 +89,11 @@ func (p *Pipeline) enqueue(ctx context.Context, batch agentBatch, merchant, pare
 			}
 		}
 	}
-	batch.MaxFetch = s.MaxFetch
-	if batch.MaxFetch == 0 {
-		batch.MaxFetch = 4
+	// 未设置时整批共享默认预算。显式较小的单条预算仍随合批累加，但不能超过执行器上限。
+	batch.MaxFetch = pageBudget
+	if s.MaxFetch > 0 {
+		batch.MaxFetch = min(s.MaxFetch*len(batch.Items), pageBudget)
 	}
-	// 来源配置是单条预算，交给 Agent 的是同批条目共享的总额。
-	batch.MaxFetch *= len(batch.Items)
 	// TaskItem 只存可展示的进度和版本，完整文档仅随 Payload 投递。
 	t := model.AgentTask{ID: batch.ID, Source: s.ID, Merchant: merchant, Version: p.versions[s.ID], Kind: batch.Kind, State: "pending", Parent: parent}
 	for _, i := range batch.Items {

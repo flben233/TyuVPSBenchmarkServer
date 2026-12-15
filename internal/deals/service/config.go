@@ -16,6 +16,9 @@ import (
 	"github.com/andybalholm/cascadia"
 )
 
+// pageBudget 是单批共享的默认页面预算及上限。
+const pageBudget = 64
+
 // Settings 是 sources.json 的完整导入/导出格式，不包含邮箱凭据和模型密钥。
 type Settings struct {
 	Sources   []Source   `json:"sources"`             // 关联来源列表
@@ -218,8 +221,8 @@ validateWorkflow
 @Return err error 采集配置错误
 */
 func (source Source) validateWorkflow() error {
-	if source.MaxFetch < 0 || source.MaxFetch > 4 {
-		return fmt.Errorf("invalid or duplicate source %q", source.ID)
+	if source.MaxFetch < 0 || source.MaxFetch > pageBudget {
+		return fmt.Errorf("source %q max_fetch must be between 0 and %d", source.ID, pageBudget)
 	}
 	if source.Interval != "" {
 		interval, err := time.ParseDuration(source.Interval)

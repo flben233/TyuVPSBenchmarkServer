@@ -11,7 +11,7 @@ from urllib.parse import urljoin, urlsplit
 import tldextract
 from mcp.types import CallToolResult, TextContent
 
-from .tasks import PAGE_TOOLS, now
+from .tasks import BROWSER_ACTION_BUDGET, CATALOG_BUDGET, PAGE_TOOLS, now
 
 
 # Use the bundled suffix list, including shared-hosting tenants, without network updates.
@@ -91,7 +91,7 @@ class Evidence:
             if not isinstance(domain, str) or any(c in domain for c in "/?#@:"):
                 raise PermissionError
             root = site("https://" + domain)
-            if root not in self.roots or self.batch.type == "review" or self.run.catalog_calls >= 48:
+            if root not in self.roots or self.batch.type == "review" or self.run.catalog_calls >= CATALOG_BUDGET:
                 raise PermissionError
             self.run.event("tool_started", tool=name, host=root)
             start = time.monotonic()
@@ -131,10 +131,16 @@ class Evidence:
                 body = self.snapshot
             else:
                 _, marker, snapshot = body.partition("### Snapshot")
-                if not marker and name != "browser_snapshot":
+                body = snapshot.partition("\n")[2].split("\n### ", 1)[0] if marker else body
+                # Playwright may return only a server-local YAML link after navigation.
+                if (not marker and name != "browser_snapshot") or re.fullmatch(r"- \[Snapshot\]\(.+\)", body.strip()):
                     self.snapshot = ""
+                    ids = [key for key, doc in self.run.documents.items() if doc["url"] == url]
+                    result.content.append(TextContent(type="text", text=(
+                        "No new evidence. Use browser_snapshot without a filename for inline text. "
+                        "Previous evidence IDs for this URL: " + (", ".join(ids) or "none"))))
                     return
-                self.snapshot = body = snapshot.partition("\n")[2].split("\n### ", 1)[0] if marker else body
+                self.snapshot = body
         if not url or not body.strip() and not doc.get("images"):
             raise ValueError("empty page")
         key = f"evidence-{len(self.run.documents) + 1}"
@@ -150,10 +156,12 @@ class Evidence:
         async with self.lock:
             host = ""
             try:
-                if usage["fetch_calls"] + usage["browser_calls"] >= 48:
-                    raise PermissionError("Tool budget reached.")
-                if name in PAGE_TOOLS and self.run.page_calls >= self.batch.max_fetch:
-                    raise PermissionError("Page budget reached.")
+                # 快照、点击等操作独立计数，避免旧的 48 次总上限先耗尽页面预算。
+                if name in PAGE_TOOLS:
+                    if self.run.page_calls >= self.batch.max_fetch:
+                        raise PermissionError("Page budget reached.")
+                elif usage["fetch_calls"] + usage["browser_calls"] - self.run.page_calls >= BROWSER_ACTION_BUDGET:
+                    raise PermissionError("Browser action budget reached.")
                 url = self.url
                 if "url" in request.args or name in ("fetch", "browser_navigate"):
                     url = self.destination(request.args.get("url", ""))

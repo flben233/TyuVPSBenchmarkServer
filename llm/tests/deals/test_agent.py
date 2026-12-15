@@ -138,6 +138,66 @@ async def test_dynamic_observed_links_resume_and_denials(tmp_path):
 
 
 @pytest.mark.anyio
+async def test_only_inline_browser_snapshots_receive_evidence_ids(tmp_path):
+    batch = sample()
+    queue = Queue(tmp_path, None)
+    queue.submit(batch)
+    journal = evidence.Evidence(batch, Run(queue, batch.task_id))
+    try:
+        url = "https://shop.test/sale"
+        link = CallToolResult(content=[TextContent(type="text", text=(
+            f"- Page URL: {url}\n### Snapshot\n- [Snapshot](./page-123.yml)"))])
+        journal.record("browser_navigate", url, link)
+        assert not journal.run.documents
+        inline = CallToolResult(content=[TextContent(type="text", text="### Snapshot\n- $10 annual plan")])
+        journal.record("browser_snapshot", url, inline)
+        assert journal.run.documents["evidence-1"]["text"] == "- $10 annual plan"
+        action = CallToolResult(content=[TextContent(type="text", text="### Result\n1")])
+        journal.record("browser_evaluate", url, action)
+        assert list(journal.run.documents) == ["evidence-1"]
+        assert "evidence-1" in action.content[-1].text
+    finally:
+        queue.db.close()
+
+
+@pytest.mark.anyio
+async def test_page_budget_survives_restart_and_browser_actions(tmp_path):
+    """Fetch and navigation share all 64 pages, with a separate action budget."""
+    batch = sample()
+    assert batch.max_fetch == 64
+    with pytest.raises(ValueError):
+        Batch.model_validate(batch.model_dump() | {"max_fetch": 65})
+    queue = Queue(tmp_path, None)
+    queue.submit(batch)
+    calls = []
+
+    async def read(request):
+        calls.append(request.name)
+        return CallToolResult(content=[TextContent(type="text", text=f"page {len(calls)}")])
+
+    try:
+        for n in range(64):
+            # Restore after reaching the old 48-tool ceiling.
+            if n in (0, 48):
+                journal = evidence.Evidence(batch, Run(queue, batch.task_id))
+            name = "fetch" if n % 2 else "browser_navigate"
+            req = SimpleNamespace(name=name, args={"url": f"https://shop.test/{n}"})
+            assert not (await journal(req, read)).isError
+            if n == 0:
+                assert not (await journal(SimpleNamespace(name="browser_click", args={}), read)).isError
+        journal = evidence.Evidence(batch, Run(queue, batch.task_id))
+        assert (await journal(req, read)).isError
+        assert len(calls) == 65 and journal.run.page_calls == 64
+        action = SimpleNamespace(name="browser_click", args={})
+        for _ in range(47):
+            assert not (await journal(action, read)).isError
+        assert (await journal(action, read)).isError
+        assert calls.count("browser_click") == 48
+    finally:
+        queue.db.close()
+
+
+@pytest.mark.anyio
 async def test_mail_and_unconfigured_review_avoid_unnecessary_calls(tmp_path, monkeypatch):
     """A review without any configured tools or saved evidence can skip the model."""
     batch = sample()

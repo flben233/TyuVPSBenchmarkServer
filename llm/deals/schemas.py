@@ -8,6 +8,7 @@ ShortText = Annotated[str, Field(max_length=160)]
 Price = Annotated[str, Field(pattern=r"^[0-9]{1,9}(\.[0-9]{1,4})?$")]
 Currency = Annotated[str, Field(pattern=r"^[A-Z]{3}$")]
 Months = Annotated[int, Field(ge=0, le=120)]
+PAGE_BUDGET = 64
 
 
 class Document(BaseModel):
@@ -116,7 +117,7 @@ class Batch(BaseModel):
     cart: bool = False
     email: bool = False
     preview: bool = False
-    max_fetch: int = Field(default=4, ge=1, le=40)
+    max_fetch: int = Field(default=PAGE_BUDGET, ge=1, le=PAGE_BUDGET)
     items: list[WorkItem] = Field(min_length=1, max_length=10)
 
     @property
