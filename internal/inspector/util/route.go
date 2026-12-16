@@ -15,22 +15,76 @@ import (
 // RoutePutInterval 同一主机两次路由上报之间的最小间隔
 const RoutePutInterval = 30 * time.Second
 
-// RouteHash 计算路由指纹：对每一跳的 ip|asn 按顺序做稳定序列化后取SHA-256，
-// 时延等易变字段不参与计算，同一节点的RTT抖动不会导致哈希变化；
-// 超时跳（IP为空）是探测的瞬时结果，同样不参与计算，避免其抖动被误判为路由变更
+// RouteHash 精确指纹包含成功响应的 TTL，避免目标跳数变化被快速匹配掩盖。
 func RouteHash(hops []model.RouteHop) string {
 	var sb strings.Builder
 	for _, hop := range hops {
 		if hop.IP == "" {
 			continue
 		}
-		sb.WriteString(hop.IP)
-		sb.WriteString("|")
-		sb.WriteString(hop.ASN)
-		sb.WriteString("\n")
+		fmt.Fprintf(&sb, "%d|%s|%s\n", hop.Hop, hop.IP, hop.ASN)
 	}
 	sum := sha256.Sum256([]byte(sb.String()))
 	return hex.EncodeToString(sum[:])
+}
+
+// RouteTargetTTL 只有跳数严格递增、最后一跳到达指定目标的探测才参与容错比较。
+func RouteTargetTTL(target string, hops []model.RouteHop) int {
+	if target == "" {
+		return 0
+	}
+	ttl, last := 0, model.RouteHop{}
+	for _, h := range hops {
+		if h.Hop <= ttl {
+			return 0
+		}
+		ttl = h.Hop
+		if h.IP != "" {
+			last = h
+		}
+	}
+	if last.IP != target {
+		return 0
+	}
+	return last.Hop
+}
+
+// SameRoute 比较同目标、同到达 TTL 的有序路径。超时或缺失的跳不提供证据；
+// 允许同 ASN 同地区的孤立 IP 轮换，但两侧必须都有共同响应且 IP 一致的锚点。
+func SameRoute(target string, a, b []model.RouteHop) bool {
+	ttl := RouteTargetTTL(target, a)
+	if ttl == 0 || ttl != RouteTargetTTL(target, b) {
+		return false
+	}
+	anchor, rotation := false, false
+	for i, j := 0, 0; i < len(a) && j < len(b); {
+		x, y := a[i], b[j]
+		if x.Hop >= ttl || y.Hop >= ttl {
+			break // 目标可作为轮换节点的后锚点，但不能是唯一共同节点。
+		}
+		if x.Hop < y.Hop {
+			i++
+			continue
+		}
+		if x.Hop > y.Hop {
+			j++
+			continue
+		}
+		i++
+		j++
+		if x.IP == "" || y.IP == "" {
+			continue
+		}
+		if x.IP == y.IP {
+			anchor, rotation = true, false
+			continue
+		}
+		if !anchor || rotation || x.ASN == "" || x.ASN != y.ASN || x.Geo == "" || x.Geo != y.Geo {
+			return false
+		}
+		rotation = true
+	}
+	return anchor
 }
 
 // ValidateRouteItems 校验agent上报的路由条目形状：ISP必须属于三网白名单，且跳列表非空。

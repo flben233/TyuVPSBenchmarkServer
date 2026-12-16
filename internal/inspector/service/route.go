@@ -7,17 +7,15 @@ import (
 	"VPSBenchmarkBackend/internal/inspector/response"
 	"VPSBenchmarkBackend/internal/inspector/store"
 	"VPSBenchmarkBackend/internal/inspector/util"
-	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"log"
 	"net/netip"
-	"time"
 )
 
 var routeReports reportLimiter
 
-// PutRouteData 保存agent上报的回程路由数据，按主机限流，服务端基于跳列表计算路由哈希
+// PutRouteData 校验并归一化上报目标，按主机限流。
 func PutRouteData(hostID int64, routes []request.RouteReportItem) error {
 	// 先校验请求形状，纯内存校验不触库
 	if err := util.ValidateRouteItems(routes); err != nil {
@@ -28,30 +26,17 @@ func PutRouteData(hostID int64, routes []request.RouteReportItem) error {
 		return &common.InvalidParamError{Message: fmt.Sprintf("host %d not found", hostID)}
 	}
 
-	now := time.Now()
-	records := make([]model.InspectRouteRecord, 0, len(routes))
-	for _, route := range routes {
-		hash := util.RouteHash(route.Hops)
-		target := route.Target
-		if target != "" {
+	for i, route := range routes {
+		if target := route.Target; target != "" {
 			address, err := netip.ParseAddr(target)
 			if err != nil || address.Zone() != "" {
 				return &common.InvalidParamError{Message: "invalid route target"}
 			}
-			target = address.Unmap().String()
-			hash = fmt.Sprintf("%x", sha256.Sum256([]byte(target+"|"+hash)))
+			routes[i].Target = address.Unmap().String()
 		}
-		hopsJSON, err := json.Marshal(route.Hops)
-		if err != nil {
-			return fmt.Errorf("failed to marshal route hops for host %d: %w", hostID, err)
-		}
-		records = append(records, model.InspectRouteRecord{
-			HostID: hostID, ISP: route.ISP, Target: target, RouteHash: hash,
-			Hops: string(hopsJSON), FirstTime: now, LastTime: now,
-		})
 	}
 	return routeReports.run(hostID, util.RoutePutInterval, func() error {
-		return store.SaveRouteRecords(records)
+		return store.SaveRouteRecords(hostID, routes)
 	})
 }
 
