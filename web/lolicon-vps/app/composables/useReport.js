@@ -86,10 +86,10 @@ export function useReport() {
     }
   }
 
-  async function updateReport(id, monitorId, otherInfo) {
+  async function updateReport(id, monitorId, otherInfo, merchantId) {
     try {
       const resp = await requestWithAuth(`/report/admin/update`, "POST", {
-        body: JSON.stringify({ id, monitor_id: monitorId, other_info: otherInfo || "" })
+        body: JSON.stringify({ id, monitor_id: monitorId, other_info: otherInfo || "", merchant_id: merchantId })
       });
 
       if (resp && resp.code === 0) {

@@ -5,10 +5,19 @@ const tabs = [
   { label: "VPS 优惠", value: "deals" },
   { label: "测试记录", value: "reports" },
 ];
+const pages = reactive({ deals: 1, reports: 1 });
+const currentTab = computed(() => route.query.tab === "reports" ? "reports" : "deals");
+watch(() => [currentTab.value, route.query.page], ([tab, value]) => {
+  pages[tab] = pageNumber(value) || 1;
+}, { immediate: true });
+definePageMeta({ validate: route => !!pageNumber(route.query.page) });
 const activeTab = computed({
-  get: () => route.query.tab === "reports" ? "reports" : "deals",
-  set: (tab) => router.replace({ query: tab === "reports" ? { tab } : {} }),
+  get: () => currentTab.value,
+  set: tab => router.replace(listPath("/", pages[tab], tab)),
 });
+function changePage(page) {
+  router.push(listPath("/", page, currentTab.value));
+}
 
 const { getServerStatus } = useMonitor();
 const status = ref(null);
@@ -31,11 +40,17 @@ onMounted(() => {
 });
 onUnmounted(() => clearInterval(intervalId));
 
-const description = "查看 VPS 优惠活动、实付价格与续费条件，浏览云服务器性能评测、三网回程和流媒体解锁测试记录。";
+const title = computed(() => {
+  const page = pages[currentTab.value];
+  return `Lolicon VPS - ${currentTab.value === "reports" ? "VPS 测试记录与三网回程实测" : "VPS 优惠与云服务器评测"}${page > 1 ? ` · 第 ${page} 页` : ""}`;
+});
+const description = computed(() => currentTab.value === "reports"
+  ? "浏览 VPS 性能实测记录，查看 CPU、磁盘、网络速度、三网回程和流媒体解锁结果。"
+  : "按商家浏览最新 VPS 优惠活动、优惠码、实付价格与续费条件，查看历史价格和云服务器评测。");
 useSeoMeta({
-  title: "Lolicon VPS - VPS 优惠与云服务器评测",
+  title,
   description,
-  ogTitle: "Lolicon VPS - VPS 优惠与云服务器评测",
+  ogTitle: title,
   ogDescription: description,
   ogType: "website",
 });
@@ -44,12 +59,16 @@ useSeoMeta({
 <template>
   <div id="index-root">
     <h1 id="home-title">主页</h1>
-    <el-segmented v-model="activeTab" :options="tabs" class="home-switcher" aria-label="主页内容" />
+    <el-segmented v-model="activeTab" :options="tabs" class="home-switcher" aria-label="主页内容">
+      <template #default="{ item }">
+        <NuxtLink class="plain-link" replace :to="listPath('/', pages[item.value], item.value)">{{ item.label }}</NuxtLink>
+      </template>
+    </el-segmented>
     <el-row>
       <el-col :span="17" :xs="24">
         <KeepAlive>
-          <HomeDeals v-if="activeTab === 'deals'" />
-          <HomeReports v-else />
+          <HomeDeals v-if="activeTab === 'deals'" :page="pages.deals" @update:page="changePage" />
+          <HomeReports v-else :page="pages.reports" @update:page="changePage" />
         </KeepAlive>
       </el-col>
       <el-col :span="6" :xs="0" :offset="1">

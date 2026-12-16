@@ -117,7 +117,7 @@ const avatarNav = (command) => {
         <House />
       </el-icon>
       <template #title>
-        <span>主页</span>
+        <NuxtLink class="plain-link" to="/" @click.stop>主页</NuxtLink>
       </template>
     </el-menu-item>
     <el-menu-item index="/search" class="menu-item">
@@ -125,7 +125,7 @@ const avatarNav = (command) => {
         <Search />
       </el-icon>
       <template #title>
-        <span>搜索</span>
+        <NuxtLink class="plain-link" to="/search" @click.stop>搜索</NuxtLink>
       </template>
     </el-menu-item>
     <el-sub-menu index="a">
@@ -156,7 +156,7 @@ const avatarNav = (command) => {
         <Notebook />
       </el-icon>
       <template #title>
-        <span>Looking Glass</span>
+        <NuxtLink class="plain-link" to="/looking-glass" @click.stop>Looking Glass</NuxtLink>
       </template>
     </el-menu-item>
     <el-sub-menu index="b">
@@ -167,13 +167,13 @@ const avatarNav = (command) => {
         <span>实用工具</span>
       </template>
       <el-menu-item index="/tools/ipquery" class="menu-item">
-        IP查询
+        <NuxtLink class="plain-link" to="/tools/ipquery" @click.stop>IP查询</NuxtLink>
       </el-menu-item>
       <el-menu-item index="/tools/traceroute" class="menu-item">
-        路由追踪
+        <NuxtLink class="plain-link" to="/tools/traceroute" @click.stop>路由追踪</NuxtLink>
       </el-menu-item>
       <el-menu-item index="/tools/whois" class="menu-item">
-        Whois查询
+        <NuxtLink class="plain-link" to="/tools/whois" @click.stop>Whois查询</NuxtLink>
       </el-menu-item>
     </el-sub-menu>
   </el-menu>

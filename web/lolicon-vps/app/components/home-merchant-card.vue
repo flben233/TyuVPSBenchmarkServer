@@ -1,7 +1,8 @@
 <script setup>
 import { ArrowDown, ArrowUp } from "@element-plus/icons-vue";
 
-const { offers, filters, sourceLabels } = defineProps({ offers: Array, filters: Object, sourceLabels: Object });
+const { offers, filters } = defineProps({ offers: Array, filters: Object });
+const merchantPath = computed(() => offers[0].merchant_host && `/merchant/${offers[0].merchant_host}`);
 const { backendUrl } = useAppConfig();
 const expanded = ref(false);
 const loading = ref(false);
@@ -45,14 +46,18 @@ function toggle() {
 <template>
   <el-card class="deal-card" shadow="never">
     <div class="merchant-header">
-      <h2>{{ offers[0].merchant }}</h2>
+      <h2>
+        <NuxtLink v-if="merchantPath" class="plain-link" :to="merchantPath">{{ offers[0].merchant }}</NuxtLink>
+        <template v-else>{{ offers[0].merchant }}</template>
+      </h2>
       <span>{{ total }} 个活动</span>
+      <NuxtLink v-if="merchantPath && offers[0].report_count" class="content-link" :to="`${merchantPath}#reports`">{{ offers[0].report_count }} 篇实测</NuxtLink>
       <el-button v-if="total > 2" link type="primary" :aria-expanded="expanded" @click="toggle">
         {{ expanded ? "收起" : "展开更多" }}
         <el-icon class="el-icon--right"><ArrowUp v-if="expanded" /><ArrowDown v-else /></el-icon>
       </el-button>
     </div>
-    <HomeCampaign v-for="offer in visible" :key="offer.id" :offer="offer" :source-labels="sourceLabels" />
+    <HomeCampaign v-for="offer in visible" :key="offer.id" :offer="offer" />
     <div v-if="expanded && offers[0].merchant_total && page * pageSize < total" class="merchant-more">
       <el-button link type="primary" :loading="loading" @click="loadMore">
         {{ failed ? "加载失败，点击重试" : "加载更多活动" }}
@@ -78,11 +83,11 @@ h2 {
   font-size: 18px;
   font-weight: 600;
 }
-.merchant-header > span {
+.merchant-header > span, .merchant-header > a {
   flex-shrink: 0;
   font-size: 13px;
-  color: var(--el-text-color-secondary);
 }
+.merchant-header > span { color: var(--el-text-color-secondary); }
 .merchant-header .el-button { margin-left: auto; }
 .merchant-more {
   padding: 8px 0;

@@ -13,6 +13,7 @@ import (
 
 	"VPSBenchmarkBackend/internal/deals/model"
 	"VPSBenchmarkBackend/internal/deals/request"
+	reports "VPSBenchmarkBackend/internal/report/store"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -199,6 +200,9 @@ func rememberVendor(tx *gorm.DB, vendor model.Vendor, c *model.Campaign, host, d
 		// 只有通过来源归属校验的未知商家才带 Host。自动登记绝不能更新已有商家的人工设置。
 		vendor = model.Vendor{ID: c.MerchantID, Name: c.Merchant, Host: host}
 		if err := tx.Create(&vendor).Error; err != nil {
+			return err
+		}
+		if err := reports.SyncMerchants(tx, "", ""); err != nil {
 			return err
 		}
 	}

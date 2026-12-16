@@ -11,6 +11,7 @@ import (
 
 	"VPSBenchmarkBackend/internal/common"
 	"VPSBenchmarkBackend/internal/config"
+	reports "VPSBenchmarkBackend/internal/report/store"
 )
 
 // scheduled 由数据库初始化器装配，定时任务与 HTTP 管理接口共享同一份配置和互斥锁。
@@ -49,6 +50,9 @@ func InitializeDeals(_ string) error {
 	}
 	// 空值 Settings{} 表示恢复数据库清单。完成迁移和索引构建后再向其他入口公开实例。
 	pipeline, err := Open(common.GetDB(), Settings{}, modelURL, os.Getenv("DEALS_INTERNAL_TOKEN"), nil)
+	if err == nil {
+		err = reports.SyncMerchants(common.GetDB(), "", "")
+	}
 	if err == nil {
 		pipeline.enabled = enabled
 		scheduled = pipeline

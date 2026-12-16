@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"VPSBenchmarkBackend/internal/deals/model"
+	reports "VPSBenchmarkBackend/internal/report/store"
 	"gorm.io/gorm"
 )
 
@@ -33,13 +34,22 @@ cleanup
 @Return err error 失败原因，成功为 nil
 */
 func cleanup(tx *gorm.DB) error {
-	// 隐藏和售罄仍可能恢复。只有不再承载活动或库存追踪的自动商家才可回收。
-	live := tx.Model(&model.Campaign{}).Select("merchant_id").Where("state IN ? OR track_stock", []string{model.Active, model.Hidden, model.Stock})
+	// 已有实测或历史报价的商家仍有公开内容，需要保留稳定地址。
+	live := tx.Model(&model.Campaign{}).Select("merchant_id").Where("state IN ? OR track_stock OR (state = ? AND id IN (?))",
+		[]string{model.Active, model.Hidden, model.Stock}, model.Ended, pricedCampaigns(tx))
+	q := tx
+	if tx.Migrator().HasTable("benchmark_results") {
+		q = q.Where("id NOT IN (?)", tx.Table("benchmark_results").Select("merchant_id").Where("merchant_id IS NOT NULL"))
+	}
 	// 被停用的商家是持久黑名单。来源尚未首次轮询时默认启用。
-	return tx.Where(`manual = false AND disabled = false AND id NOT IN (?) AND NOT EXISTS (
+	deleted := q.Where(`manual = false AND disabled = false AND id NOT IN (?) AND NOT EXISTS (
 		SELECT 1 FROM json_each(deals_vendors.sources) AS binding
 		LEFT JOIN deals_source_progress AS progress ON progress.source_id = binding.value
-		WHERE COALESCE(progress.disabled, 0) = 0)`, live).Delete(&model.Vendor{}).Error
+		WHERE COALESCE(progress.disabled, 0) = 0)`, live).Delete(&model.Vendor{})
+	if deleted.Error != nil || deleted.RowsAffected == 0 {
+		return deleted.Error
+	}
+	return reports.SyncMerchants(tx, "", "")
 }
 
 /*

@@ -286,14 +286,14 @@ func DeleteReport(reportID string) error {
 	return nil
 }
 
-func UpdateReport(reportID string, monitorID *int64, otherInfo string) error {
+func UpdateReport(reportID string, monitorID *int64, otherInfo string, merchantID *string) error {
 	if reportID == "" {
 		return errors.New("report ID is required")
 	}
 
-	err := store.UpdateReport(reportID, monitorID, otherInfo)
+	err := store.UpdateReport(reportID, monitorID, otherInfo, merchantID)
 	if err != nil {
-		return fmt.Errorf("failed to update report monitor ID: %w", err)
+		return fmt.Errorf("failed to update report: %w", err)
 	}
 
 	err = cache.PurgeSouinCache(cache.ReportBaseKey+reportID, cache.SlideBaseKey+reportID, cache.IndexKey)

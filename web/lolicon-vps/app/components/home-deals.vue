@@ -1,11 +1,16 @@
 <script setup>
 const { backendUrl } = useAppConfig();
-const page = ref(1);
+const page = defineModel("page");
 const pageSize = 10;
 const filters = reactive({ q: "", region: "", billing_months: "", source: "" });
 const applied = ref({});
 const query = computed(() => ({ ...applied.value, group_by: "merchant", page: page.value, page_size: pageSize }));
-const { data, error, status, refresh } = useFetch(`${backendUrl}/deals`, { query });
+const { data, error, status, refresh } = await useFetch(`${backendUrl}/deals`, { query });
+if (import.meta.server) checkListing(data.value, page.value, pageSize);
+usePageSchema((url, absolute) => {
+  const rows = data.value?.data || [];
+  return rows.length ? [linkList(absolute, rows.map(d => [d.title || d.plan, `/deal/${d.id}`]))] : [];
+});
 const loading = computed(() => status.value === "pending");
 const merchants = computed(() => {
   const groups = new Map();
@@ -17,14 +22,6 @@ const merchants = computed(() => {
   return groups;
 });
 
-const sourceLabels = {
-  website: "官网",
-  telegram: "官方 Telegram",
-  merchant_forum: "商家发布",
-  community: "网友分享",
-  email: "官方邮件",
-  manual: "站长发布",
-};
 const billingPeriods = [
   [1, "月付"], [3, "季付"], [6, "半年付"], [12, "年付"],
   [24, "两年付"], [36, "三年付"], [0, "一次性"],
@@ -48,7 +45,7 @@ function applyFilters() {
         <el-option v-for="[months, label] in billingPeriods" :key="months" :value="months" :label="label" />
       </el-select>
       <el-select v-model="filters.source" aria-label="来源" placeholder="来源" clearable>
-        <el-option v-for="(label, source) in sourceLabels" :key="source" :value="source" :label="label" />
+        <el-option v-for="(label, source) in dealSources" :key="source" :value="source" :label="label" />
       </el-select>
       <el-button native-type="submit" type="primary">筛选</el-button>
     </el-form>
@@ -65,7 +62,6 @@ function applyFilters() {
         :key="id"
         :offers="offers"
         :filters="applied"
-        :source-labels="sourceLabels"
       />
     </template>
     <reactive-pagination
@@ -74,6 +70,7 @@ function applyFilters() {
       :disabled="loading"
       :total="data.total"
       :page-size="pageSize"
+      :page-url="Object.keys(applied).length ? undefined : n => listPath('/', n)"
     />
   </div>
 </template>

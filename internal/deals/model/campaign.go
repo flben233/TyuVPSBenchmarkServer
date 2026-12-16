@@ -60,6 +60,7 @@ type Campaign struct {
 	ExpiresAt      *time.Time // 明确的截止时间
 	Revision       uint       // 拒绝过期复查结果的乐观锁版本
 	TrackStock     bool       // 是否仍需追踪补货
+	MergedInto     uint       `json:"-"` // 仅管理员归并后的空活动保留目标 ID
 }
 
 /*

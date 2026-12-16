@@ -67,6 +67,7 @@ services:
     ports: !reset []
     environment:
       NUXT_SITE_URL: https://dev.lolicon.llc
+      NUXT_SITE_INDEXABLE: "false"
       NUXT_SITE_NAME: Lolicon VPS Dev
       NUXT_PUBLIC_GITHUB_CLIENT_ID: ${NUXT_PUBLIC_GITHUB_CLIENT_ID:?set the dev OAuth Client ID}
 

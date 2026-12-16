@@ -3,16 +3,9 @@ import { ref, computed, onMounted, onUnmounted } from "vue";
 
 const route = useRoute();
 const reportId = route.params.id;
-const report = ref(null);
+const report = shallowRef(await usePublicPage("/report/data/details", { id: reportId, images: "links" }));
 const currentSlideIndex = ref(0);
 const speedTestType = ref(0);
-
-// Fetch report data on client side
-const { getReportDetails } = useReport();
-const resp = await getReportDetails(reportId);
-if (resp.data.value && resp.data.value.code === 0) {
-  report.value = resp.data.value.data;
-}
 
 // Dynamic metadata based on report data
 const slideTitle = computed(

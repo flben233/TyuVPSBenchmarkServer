@@ -10,8 +10,6 @@
 :3010 {
   @pathgroup {
     path /looking-glass
-    path /report/*
-    path /slide/*
   }
   handle @pathgroup {
     cache {

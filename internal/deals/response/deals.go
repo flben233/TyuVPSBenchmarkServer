@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"VPSBenchmarkBackend/internal/deals/model"
+	reports "VPSBenchmarkBackend/internal/report/model"
 )
 
 // Deal 一条公开活动及其报价和证据。
@@ -14,6 +15,10 @@ type Deal struct {
 	Merchant         string                 `json:"merchant"`                 // 商家名称
 	MerchantID       string                 `json:"merchant_id"`              // 商家注册标识
 	MerchantTotal    int64                  `json:"merchant_total,omitempty"` // 商家分组下符合筛选条件的活动数
+	MerchantHost     string                 `json:"merchant_host,omitempty"`  // 商家主页地址标识
+	ReportCount      int                    `json:"report_count,omitempty"`   // 商家实测篇数
+	Reports          []reports.ReportLink   `json:"reports,omitempty"`        // 仅详情附带同商家近期报告
+	State            string                 `json:"state"`                    // 活动状态
 	ExpiresAt        *time.Time             `json:"expires_at,omitempty"`     // 明确的截止时间
 	VerifiedAt       *time.Time             `json:"verified_at,omitempty"`    // 最近核验时间
 	Verification     string                 `json:"verification"`             // 对外核验状态

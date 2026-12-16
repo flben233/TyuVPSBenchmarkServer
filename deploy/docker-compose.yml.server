@@ -132,7 +132,7 @@ services:
     ports:
       - "3000:3000"
     environment:
-      - NUXT_SITE_URL=https://vps.lolicon.llc
+      - NUXT_SITE_URL=https://lolicon.llc
       - NUXT_SITE_NAME=Lolicon VPS
       - NUXT_BACKEND_URL=http://backend:12345/api
       - NUXT_PUBLIC_GITHUB_CLIENT_ID=${NUXT_PUBLIC_GITHUB_CLIENT_ID:-}

@@ -50,7 +50,7 @@ func (p *Pipeline) List(ctx context.Context, f request.ListDealsRequest, now tim
 	if err != nil {
 		return nil, 0, err
 	}
-	items, err := p.details(ctx, rows)
+	items, err := p.publicDetails(ctx, rows, now)
 	return items, total, err
 }
 
@@ -84,7 +84,7 @@ func (p *Pipeline) details(ctx context.Context, rows []model.Campaign) ([]respon
 			status = "verified"
 		}
 		result[i] = response.Deal{
-			ID: c.ID, Title: c.Title, Merchant: c.Merchant, MerchantID: c.MerchantID, MerchantTotal: c.MerchantTotal,
+			ID: c.ID, Title: c.Title, Merchant: c.Merchant, MerchantID: c.MerchantID, MerchantTotal: c.MerchantTotal, State: c.State,
 			ExpiresAt: c.ExpiresAt, UpdatedAt: c.Changed, FirstSeen: c.FirstSeen, VerifiedAt: c.Verified, Method: c.Method, Verification: status,
 		}
 		d := &result[i]

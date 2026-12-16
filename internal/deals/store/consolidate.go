@@ -94,6 +94,7 @@ func consolidate(tx *gorm.DB, r request.Manage) error {
 			return err
 		}
 		if count == 0 {
+			c.MergedInto = r.ID
 			c.State, c.TrackStock, c.Reason = model.Stopped, false, fmt.Sprintf("已归并至活动 %d", r.ID)
 			if c.FirstSeen.Before(target.FirstSeen) {
 				target.FirstSeen = c.FirstSeen

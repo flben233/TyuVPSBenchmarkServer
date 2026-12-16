@@ -8,6 +8,7 @@ import (
 	"VPSBenchmarkBackend/internal/common"
 	"VPSBenchmarkBackend/internal/deals/model"
 	"VPSBenchmarkBackend/internal/deals/request"
+	reports "VPSBenchmarkBackend/internal/report/store"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -48,6 +49,9 @@ EnableSource
 func (s *Store) EnableSource(ctx context.Context, actor int64, r request.Manage, v model.Vendor) error {
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "id"}}, DoNothing: true}).Create(&v).Error; err != nil {
+			return err
+		}
+		if err := reports.SyncMerchants(tx, "", ""); err != nil {
 			return err
 		}
 		scoped := *s
@@ -95,6 +99,9 @@ func (s *Store) ReplaceRegistry(ctx context.Context, actor int64, update Registr
 			if err := tx.Clauses(upsert).Create(&v).Error; err != nil {
 				return err
 			}
+		}
+		if err := reports.SyncMerchants(tx, "", ""); err != nil {
+			return err
 		}
 		// 旧规则采集的候选不能交给新工作流；在途任务由 syncOne 复核版本并释放占用。
 		if len(update.Reset) > 0 {
@@ -196,6 +203,9 @@ func (s *Store) SaveVendor(ctx context.Context, actor int64, action string, v mo
 		}
 		changes["revision"] = gorm.Expr("revision + 1")
 		if err := tx.Model(&model.Campaign{}).Where("merchant_id IN ?", ids).Updates(changes).Error; err != nil {
+			return err
+		}
+		if err := reports.SyncMerchants(tx, from, v.ID); err != nil {
 			return err
 		}
 		if actor == 0 {

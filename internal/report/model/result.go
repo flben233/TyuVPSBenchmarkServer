@@ -48,22 +48,25 @@ type ItdogResult struct {
 
 // BenchmarkResult is the main model stored in database
 type BenchmarkResult struct {
-	ID        uint               `gorm:"primaryKey" json:"-"`
-	ReportID  string             `gorm:"uniqueIndex;size:255" json:"id"`
-	Title     string             `gorm:"size:500" json:"title"`
-	Time      string             `gorm:"size:100" json:"time"`
-	Link      string             `gorm:"size:1000" json:"link"`
-	SpdTest   []SpeedtestResults `json:"spdtest"`
-	ECS       *ECSResult         `json:"ecs"`
-	Media     *MediaResults      `json:"media"`
-	BestTrace []BestTraceResult  `json:"besttrace"`
-	Itdog     *ItdogResult       `json:"itdog"`
-	Disk      *TyuDiskResult     `json:"disk"`
-	IPQuality *IPQualityResult   `json:"ipquality"`
-	MonitorID *int64             `gorm:"size:255" json:"monitor_id"` // Optional monitor ID for association
-	OtherInfo string             `gorm:"size:4096" json:"other_info"`
-	CreatedAt time.Time          `json:"created_at"`
-	UpdatedAt time.Time          `json:"updated_at"`
+	ID             uint               `gorm:"primaryKey" json:"-"`
+	ReportID       string             `gorm:"uniqueIndex;size:255" json:"id"`
+	Title          string             `gorm:"size:500" json:"title"`
+	Time           string             `gorm:"size:100" json:"time"`
+	Link           string             `gorm:"size:1000" json:"link"`
+	SpdTest        []SpeedtestResults `json:"spdtest"`
+	ECS            *ECSResult         `json:"ecs"`
+	Media          *MediaResults      `json:"media"`
+	BestTrace      []BestTraceResult  `json:"besttrace"`
+	Itdog          *ItdogResult       `json:"itdog"`
+	Disk           *TyuDiskResult     `json:"disk"`
+	IPQuality      *IPQualityResult   `json:"ipquality"`
+	MonitorID      *int64             `gorm:"size:255" json:"monitor_id"` // Optional monitor ID for association
+	OtherInfo      string             `gorm:"size:4096" json:"other_info"`
+	MerchantID     string             `json:"merchant_id,omitempty"`
+	MerchantManual bool               `json:"merchant_manual,omitempty"`
+	Merchant       *Merchant          `gorm:"-" json:"merchant,omitempty"`
+	CreatedAt      time.Time          `json:"created_at"`
+	UpdatedAt      time.Time          `json:"updated_at"`
 }
 
 type SpeedtestResult struct {

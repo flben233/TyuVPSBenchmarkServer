@@ -1,6 +1,7 @@
 <script setup>
 import { ref } from "vue";
 import { ElMessageBox } from "element-plus";
+import { requestWithAuth } from "~/composables/useAuth.js";
 
 const props = defineProps({
   token: {
@@ -33,6 +34,22 @@ const updateMonitorDialogVisible = ref(false);
 const updateReportId = ref("");
 const updateMonitorId = ref(null);
 const updateOtherInfo = ref("");
+const updateMerchant = ref();
+const merchants = ref([]);
+const matchedMerchant = ref("");
+watch(updateReportId, () => {
+  updateMerchant.value = undefined;
+  matchedMerchant.value = "";
+});
+watch(updateMonitorDialogVisible, async visible => {
+  if (!visible) return;
+  try {
+    const result = await requestWithAuth("/admin/deals", "GET");
+    merchants.value = result?.data?.merchants || [];
+  } catch {
+    warn("商家列表加载失败");
+  }
+});
 const fetchingReport = ref(false);
 
 async function fetchOriginalValues() {
@@ -43,11 +60,15 @@ async function fetchOriginalValues() {
 
   fetchingReport.value = true;
   try {
-    const resp = await getReportDetails(updateReportId.value);
+    const id = updateReportId.value;
+    const resp = await getReportDetails(id);
+    if (id !== updateReportId.value) return;
     if (resp.data.value && resp.data.value.code === 0) {
       const report = resp.data.value.data;
       updateMonitorId.value = report.monitor_id || null;
       updateOtherInfo.value = report.other_info || "";
+      updateMerchant.value = report.merchant_manual ? report.merchant_id : "";
+      matchedMerchant.value = !report.merchant_manual && report.merchant ? `（${report.merchant.name}）` : "";
       success("已填充原值");
     } else {
       err("未找到该报告");
@@ -219,7 +240,8 @@ async function handleUpdateMonitor() {
     const result = await updateReport(
       updateReportId.value,
       updateMonitorId.value,
-      updateOtherInfo.value || undefined
+      updateOtherInfo.value || undefined,
+      updateMerchant.value
     );
     if (result.success) {
       success("报告更新成功");
@@ -405,6 +427,12 @@ async function handleUpdateMonitor() {
               填充原值
             </el-button>
           </div>
+        </el-form-item>
+        <el-form-item label="关联商家">
+          <el-select v-model="updateMerchant" filterable :empty-values="[null, undefined]" placeholder="保持原关联">
+            <el-option :label="`自动匹配商家链接${matchedMerchant}`" value="" />
+            <el-option v-for="m in merchants" :key="m.ID" :label="`${m.Name} · ${m.Host}`" :value="m.ID" />
+          </el-select>
         </el-form-item>
         <el-form-item label="监控主机">
           <el-select

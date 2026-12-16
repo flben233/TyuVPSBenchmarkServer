@@ -6,6 +6,7 @@ import { ElementPlusResolver } from "unplugin-vue-components/resolvers";
 export default defineNuxtConfig({
   compatibilityDate: "2025-07-15",
   devtools: { enabled: true },
+  site: { url: "https://lolicon.llc", name: "Lolicon VPS", defaultLocale: "zh-CN" },
   runtimeConfig: {
     backendUrl: "",
     public: {
@@ -14,6 +15,7 @@ export default defineNuxtConfig({
   },
   app: {
     head: {
+      htmlAttrs: { lang: "zh-CN" },
       title: "Lolicon VPS - 云服务器评测", // 网站标题
       meta: [
         { charset: "utf-8" },
@@ -31,7 +33,7 @@ export default defineNuxtConfig({
       ],
       link: [{ rel: "icon", type: "image/x-icon", href: "/favicon.ico" }],
       script: [
-        { type: 'text/javascript', src: 'https://hm.baidu.com/hm.js?b812ec888c5b927ccd8fef3a34a5dc16' }
+        { async: true, src: 'https://hm.baidu.com/hm.js?b812ec888c5b927ccd8fef3a34a5dc16' }
       ]
     },
   },
@@ -48,21 +50,22 @@ export default defineNuxtConfig({
   routeRules: {
     "/report/**": { cache: false },
     "/slide/**": { cache: false },
-    "/inspector": { ssr: false },
-    "/inspector/**": { ssr: false },
-    "/tools/**": { prerender: true },
-    "/center": { ssr: false },
+    "/inspector": { ssr: false, robots: false },
+    "/inspector/**": { ssr: false, robots: false },
+    "/center": { ssr: false, robots: false },
     "/": { cache: false },
     "/looking-glass": { cache: false },
     "/deals": { redirect: "/" },
-    "/monitor": { ssr: false },
-    "/search": { prerender: true },
-    "/webssh": { ssr: false },
+    "/monitor": { ssr: false, robots: false },
+    "/search": { robots: false },
+    "/webssh": { ssr: false, robots: false },
   },
   modules: ["@element-plus/nuxt", "@nuxtjs/sitemap", "@nuxtjs/robots"],
   // 手动全局引入 Element Plus 的 CSS
   css: ["element-plus/dist/index.css", "@/assets/main.css"],
   sitemap: {
+    excludeAppSources: true,
+    urls: ["/", "/?tab=reports", "/about", "/looking-glass", "/tools/ipquery", "/tools/traceroute", "/tools/whois"],
     sources: ["/__sitemap__/urls"],
   },
   robots: {

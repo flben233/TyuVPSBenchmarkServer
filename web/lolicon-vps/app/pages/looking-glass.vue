@@ -20,7 +20,7 @@ if (resp.data.value && resp.data.value.code === 0) {
 
 <template>
   <div id="lg-root">
-    <div id="lg-title"> Looking Glass 列表 </div>
+    <h1 id="lg-title"> Looking Glass 列表 </h1>
     <el-empty v-if="lgData.length === 0" description="暂无 Looking Glass 数据" />
     <el-card class="lg-item" v-for="item in lgData" :key="item.id" shadow="never">
       <div class="lg-item-header">

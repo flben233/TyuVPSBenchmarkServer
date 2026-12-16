@@ -1085,6 +1085,108 @@ const docTemplate = `{
                 }
             }
         },
+        "/deals/merchants/{host}": {
+            "get": {
+                "tags": [
+                    "deals"
+                ],
+                "summary": "查询商家主页",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "注册官网域名",
+                        "name": "host",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "integer",
+                        "description": "活动页码",
+                        "name": "page",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/common.APIResponse-response_MerchantPage"
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/common.APIResponse-any"
+                        }
+                    },
+                    "503": {
+                        "description": "Service Unavailable",
+                        "schema": {
+                            "$ref": "#/definitions/common.APIResponse-any"
+                        }
+                    }
+                }
+            }
+        },
+        "/deals/sitemap": {
+            "get": {
+                "tags": [
+                    "deals"
+                ],
+                "summary": "获取公开内容站点地图",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/common.APIResponse-array_response_PageLink"
+                        }
+                    },
+                    "503": {
+                        "description": "Service Unavailable",
+                        "schema": {
+                            "$ref": "#/definitions/common.APIResponse-any"
+                        }
+                    }
+                }
+            }
+        },
+        "/deals/{id}": {
+            "get": {
+                "tags": [
+                    "deals"
+                ],
+                "summary": "查询公开优惠详情",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "description": "活动 ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/common.APIResponse-response_Deal"
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/common.APIResponse-any"
+                        }
+                    },
+                    "503": {
+                        "description": "Service Unavailable",
+                        "schema": {
+                            "$ref": "#/definitions/common.APIResponse-any"
+                        }
+                    }
+                }
+            }
+        },
         "/inspector/data": {
             "get": {
                 "security": [
@@ -2148,7 +2250,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Update the monitor ID of a report by ID. Requires admin authentication.",
+                "description": "Delete an existing report by ID. Requires admin authentication.",
                 "consumes": [
                     "application/json"
                 ],
@@ -2158,7 +2260,63 @@ const docTemplate = `{
                 "tags": [
                     "report"
                 ],
-                "summary": "Update the Monitor ID of a Report (Admin)",
+                "summary": "Delete Report (Admin)",
+                "parameters": [
+                    {
+                        "description": "Report ID",
+                        "name": "request",
+                        "in": "body",
+                        "schema": {
+                            "$ref": "#/definitions/request.DeleteReportRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/common.APIResponse-any"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/common.APIResponse-any"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/common.APIResponse-any"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/common.APIResponse-any"
+                        }
+                    }
+                }
+            }
+        },
+        "/report/admin/update": {
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Update a report's monitor, merchant association and notes. Requires admin authentication.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "report"
+                ],
+                "summary": "Update Report Metadata (Admin)",
                 "parameters": [
                     {
                         "description": "Report ID",
@@ -2246,6 +2404,12 @@ const docTemplate = `{
                         "name": "id",
                         "in": "query",
                         "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "links 将内嵌 PNG 截图替换为独立图片 URL",
+                        "name": "images",
+                        "in": "query"
                     }
                 ],
                 "responses": {
@@ -2259,6 +2423,53 @@ const docTemplate = `{
                         "description": "Bad Request",
                         "schema": {
                             "$ref": "#/definitions/common.APIResponse-any"
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/common.APIResponse-any"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/common.APIResponse-any"
+                        }
+                    }
+                }
+            }
+        },
+        "/report/data/image": {
+            "get": {
+                "produces": [
+                    "image/png"
+                ],
+                "tags": [
+                    "report"
+                ],
+                "summary": "获取公开报告的 PNG 截图",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "报告 ID",
+                        "name": "id",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "integer",
+                        "description": "0 表示 Ping，其余从 1 开始表示去程路由截图",
+                        "name": "index",
+                        "in": "query",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "type": "file"
                         }
                     },
                     "404": {
@@ -2708,6 +2919,23 @@ const docTemplate = `{
                 }
             }
         },
+        "common.APIResponse-array_response_PageLink": {
+            "type": "object",
+            "properties": {
+                "code": {
+                    "type": "integer"
+                },
+                "data": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/response.PageLink"
+                    }
+                },
+                "message": {
+                    "type": "string"
+                }
+            }
+        },
         "common.APIResponse-array_response_StatisticsResponse": {
             "type": "object",
             "properties": {
@@ -2826,6 +3054,20 @@ const docTemplate = `{
                 }
             }
         },
+        "common.APIResponse-response_Deal": {
+            "type": "object",
+            "properties": {
+                "code": {
+                    "type": "integer"
+                },
+                "data": {
+                    "$ref": "#/definitions/response.Deal"
+                },
+                "message": {
+                    "type": "string"
+                }
+            }
+        },
         "common.APIResponse-response_HostIDResponse": {
             "type": "object",
             "properties": {
@@ -2862,6 +3104,20 @@ const docTemplate = `{
                 },
                 "data": {
                     "$ref": "#/definitions/response.LookingGlassIDResponse"
+                },
+                "message": {
+                    "type": "string"
+                }
+            }
+        },
+        "common.APIResponse-response_MerchantPage": {
+            "type": "object",
+            "properties": {
+                "code": {
+                    "type": "integer"
+                },
+                "data": {
+                    "$ref": "#/definitions/response.MerchantPage"
                 },
                 "message": {
                     "type": "string"
@@ -3256,6 +3512,15 @@ const docTemplate = `{
                 },
                 "media": {
                     "$ref": "#/definitions/model.MediaResults"
+                },
+                "merchant": {
+                    "$ref": "#/definitions/model.Merchant"
+                },
+                "merchant_id": {
+                    "type": "string"
+                },
+                "merchant_manual": {
+                    "type": "boolean"
                 },
                 "monitor_id": {
                     "description": "Optional monitor ID for association",
@@ -3886,6 +4151,23 @@ const docTemplate = `{
                 }
             }
         },
+        "model.Merchant": {
+            "type": "object",
+            "properties": {
+                "host": {
+                    "type": "string"
+                },
+                "id": {
+                    "type": "string"
+                },
+                "name": {
+                    "type": "string"
+                },
+                "report_count": {
+                    "type": "integer"
+                }
+            }
+        },
         "model.PingPoint": {
             "type": "object",
             "properties": {
@@ -3927,6 +4209,26 @@ const docTemplate = `{
                 },
                 "source": {
                     "description": "来源类型",
+                    "type": "string"
+                }
+            }
+        },
+        "model.ReportLink": {
+            "type": "object",
+            "properties": {
+                "id": {
+                    "type": "string"
+                },
+                "merchant_id": {
+                    "type": "string"
+                },
+                "time": {
+                    "type": "string"
+                },
+                "title": {
+                    "type": "string"
+                },
+                "updated_at": {
                     "type": "string"
                 }
             }
@@ -4736,6 +5038,11 @@ const docTemplate = `{
                 "id": {
                     "type": "string"
                 },
+                "merchant_id": {
+                    "description": "省略保留原值，空串恢复自动关联",
+                    "type": "string",
+                    "maxLength": 255
+                },
                 "monitor_id": {
                     "type": "integer"
                 },
@@ -4789,6 +5096,10 @@ const docTemplate = `{
                 },
                 "merchant": {
                     "description": "商家名称",
+                    "type": "string"
+                },
+                "merchant_host": {
+                    "description": "商家主页地址标识",
                     "type": "string"
                 },
                 "merchant_id": {
@@ -4848,6 +5159,17 @@ const docTemplate = `{
                     "description": "续费金额",
                     "type": "string"
                 },
+                "report_count": {
+                    "description": "商家实测篇数",
+                    "type": "integer"
+                },
+                "reports": {
+                    "description": "仅详情附带同商家近期报告",
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/model.ReportLink"
+                    }
+                },
                 "sku": {
                     "description": "商家标注的商品编号",
                     "type": "string"
@@ -4858,6 +5180,10 @@ const docTemplate = `{
                     "items": {
                         "$ref": "#/definitions/model.SourceEvidence"
                     }
+                },
+                "state": {
+                    "description": "活动状态",
+                    "type": "string"
                 },
                 "title": {
                     "description": "活动或条目标题",
@@ -4958,6 +5284,10 @@ const docTemplate = `{
                     "description": "商家名称",
                     "type": "string"
                 },
+                "merchant_host": {
+                    "description": "商家主页地址标识",
+                    "type": "string"
+                },
                 "merchant_id": {
                     "description": "商家注册标识",
                     "type": "string"
@@ -5005,6 +5335,17 @@ const docTemplate = `{
                     "description": "续费金额",
                     "type": "string"
                 },
+                "report_count": {
+                    "description": "商家实测篇数",
+                    "type": "integer"
+                },
+                "reports": {
+                    "description": "仅详情附带同商家近期报告",
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/model.ReportLink"
+                    }
+                },
                 "sku": {
                     "description": "商家标注的商品编号",
                     "type": "string"
@@ -5015,6 +5356,10 @@ const docTemplate = `{
                     "items": {
                         "$ref": "#/definitions/model.SourceEvidence"
                     }
+                },
+                "state": {
+                    "description": "活动状态",
+                    "type": "string"
                 },
                 "title": {
                     "description": "活动或条目标题",
@@ -5218,6 +5563,29 @@ const docTemplate = `{
                 }
             }
         },
+        "response.MerchantPage": {
+            "type": "object",
+            "properties": {
+                "deals": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/response.Deal"
+                    }
+                },
+                "merchant": {
+                    "$ref": "#/definitions/model.Merchant"
+                },
+                "reports": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/model.ReportLink"
+                    }
+                },
+                "total": {
+                    "type": "integer"
+                }
+            }
+        },
         "response.Option": {
             "type": "object",
             "properties": {
@@ -5294,6 +5662,17 @@ const docTemplate = `{
                 },
                 "sku": {
                     "description": "商家标注的商品编号",
+                    "type": "string"
+                }
+            }
+        },
+        "response.PageLink": {
+            "type": "object",
+            "properties": {
+                "lastmod": {
+                    "type": "string"
+                },
+                "loc": {
                     "type": "string"
                 }
             }

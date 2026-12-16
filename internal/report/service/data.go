@@ -5,8 +5,14 @@ import (
 	"VPSBenchmarkBackend/internal/report/request"
 	"VPSBenchmarkBackend/internal/report/response"
 	"VPSBenchmarkBackend/internal/report/store"
+	"context"
+	"encoding/base64"
 	"fmt"
+	"net/http"
+	"net/url"
 	"strings"
+
+	"gorm.io/gorm"
 )
 
 // ListReports returns a list of all reports with pagination
@@ -41,6 +47,49 @@ func GetReportDetails(reportID string) (*model.BenchmarkResult, error) {
 	}
 
 	return result, nil
+}
+
+const pngPrefix = "data:image/png;base64,"
+
+// LinkReportImages 网页使用独立图片 URL，避免截图同时进入 SSR 正文和页面数据。
+func LinkReportImages(report *model.BenchmarkResult) {
+	images := report.Itdog
+	if images == nil {
+		return
+	}
+	src := func(raw string, index int) string {
+		if !strings.HasPrefix(raw, pngPrefix) {
+			return raw
+		}
+		return fmt.Sprintf("/api/report/data/image?id=%s&index=%d", url.QueryEscape(report.ReportID), index)
+	}
+	images.Ping = src(images.Ping, 0)
+	for i, raw := range images.Route {
+		images.Route[i] = src(raw, i+1)
+	}
+}
+
+func GetReportImage(ctx context.Context, id string, index int) ([]byte, error) {
+	images, err := store.ReportImages(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if images == nil || index < 0 || index > len(images.Route) {
+		return nil, gorm.ErrRecordNotFound
+	}
+	raw := images.Ping
+	if index > 0 {
+		raw = images.Route[index-1]
+	}
+	encoded, ok := strings.CutPrefix(raw, pngPrefix)
+	if !ok {
+		return nil, gorm.ErrRecordNotFound
+	}
+	image, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil || http.DetectContentType(image) != "image/png" {
+		return nil, gorm.ErrRecordNotFound
+	}
+	return image, nil
 }
 
 // SearchReports performs a search based on the given criteria
