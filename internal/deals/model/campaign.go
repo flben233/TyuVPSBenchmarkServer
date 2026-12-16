@@ -36,13 +36,14 @@ const (
 )
 
 // Campaign 同一商家、活动、期次与优惠码下的追踪单元。
-// Changed 用于列表排序，Confirmed 用于计算失联期限，Verified 才是对外标记已核验的依据。
+// FirstSeen 用于公开列表排序，Changed 用于管理列表排序，Confirmed 用于计算失联期限，Verified 才是对外标记已核验的依据。
 // 例如首次收到社区分享时就有 Confirmed，但在拿到官网或验券证据前 Verified 可以为空。
 type Campaign struct {
 	ID             uint       // 记录标识
 	Key            string     `gorm:"uniqueIndex" json:"-"` // 业务去重键
 	MerchantID     string     `gorm:"index"`                // 商家注册标识
 	Merchant       string     // 商家名称
+	MerchantTotal  int64      `gorm:"->;-:migration" json:"-"` // 仅分组查询回填，非持久化字段
 	Title          string     // 活动或条目标题
 	Edition        string     // 活动期次；旧记录为空时仍以原业务键为准
 	State          string     `gorm:"index"` // 当前追踪状态

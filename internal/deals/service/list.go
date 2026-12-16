@@ -83,7 +83,10 @@ func (p *Pipeline) details(ctx context.Context, rows []model.Campaign) ([]respon
 		if c.Verified != nil {
 			status = "verified"
 		}
-		result[i] = response.Deal{ID: c.ID, Title: c.Title, Merchant: c.Merchant, ExpiresAt: c.ExpiresAt, UpdatedAt: c.Changed, FirstSeen: c.FirstSeen, VerifiedAt: c.Verified, Method: c.Method, Verification: status}
+		result[i] = response.Deal{
+			ID: c.ID, Title: c.Title, Merchant: c.Merchant, MerchantID: c.MerchantID, MerchantTotal: c.MerchantTotal,
+			ExpiresAt: c.ExpiresAt, UpdatedAt: c.Changed, FirstSeen: c.FirstSeen, VerifiedAt: c.Verified, Method: c.Method, Verification: status,
+		}
 		d := &result[i]
 		for _, o := range inputs[c.ID].Options {
 			// 展示已生成的推广链接，关闭或修改配置后立即回退原地址。

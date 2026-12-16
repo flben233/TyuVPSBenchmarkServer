@@ -55,7 +55,8 @@ func (s *Store) AdminCampaigns(ctx context.Context, f request.AdminFilter) ([]mo
 	if f.Keyword != "" {
 		q = q.Where(`(merchant || ' ' || title) LIKE ? ESCAPE '\'`, containsPattern(f.Keyword))
 	}
-	return campaignPage(db, q, f.Source, f.Page, f.PageSize)
+	q = filterSource(db, q, f.Source)
+	return campaignPage(q.Order("changed DESC, id DESC"), f.Page, f.PageSize)
 }
 
 /*

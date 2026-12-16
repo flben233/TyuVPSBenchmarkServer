@@ -979,7 +979,7 @@ const docTemplate = `{
         },
         "/deals": {
             "get": {
-                "description": "仅返回在架活动，可按关键词、区域、账期和来源筛选。",
+                "description": "在架活动按首次发现时间倒序。group_by=merchant 时按商家分页，total 为商家数，每家返回最新两条活动；用 merchant_id 单独查询该商家的全部匹配活动。",
                 "produces": [
                     "application/json"
                 ],
@@ -997,6 +997,22 @@ const docTemplate = `{
                         "in": "query"
                     },
                     {
+                        "enum": [
+                            "merchant"
+                        ],
+                        "type": "string",
+                        "description": "merchant 按商家分页，返回每家最新两条活动",
+                        "name": "group_by",
+                        "in": "query"
+                    },
+                    {
+                        "maxLength": 255,
+                        "type": "string",
+                        "description": "展开商家时按注册标识查询活动",
+                        "name": "merchant_id",
+                        "in": "query"
+                    },
+                    {
                         "maximum": 100000,
                         "minimum": 1,
                         "type": "integer",
@@ -1008,7 +1024,7 @@ const docTemplate = `{
                         "maximum": 50,
                         "minimum": 1,
                         "type": "integer",
-                        "description": "每页活动数量",
+                        "description": "每页活动数，按商家分组时为商家数",
                         "name": "page_size",
                         "in": "query"
                     },
@@ -4775,6 +4791,14 @@ const docTemplate = `{
                     "description": "商家名称",
                     "type": "string"
                 },
+                "merchant_id": {
+                    "description": "商家注册标识",
+                    "type": "string"
+                },
+                "merchant_total": {
+                    "description": "商家分组下符合筛选条件的活动数",
+                    "type": "integer"
+                },
                 "method": {
                     "description": "核验方式",
                     "type": "string"
@@ -4933,6 +4957,14 @@ const docTemplate = `{
                 "merchant": {
                     "description": "商家名称",
                     "type": "string"
+                },
+                "merchant_id": {
+                    "description": "商家注册标识",
+                    "type": "string"
+                },
+                "merchant_total": {
+                    "description": "商家分组下符合筛选条件的活动数",
+                    "type": "integer"
                 },
                 "method": {
                     "description": "核验方式",

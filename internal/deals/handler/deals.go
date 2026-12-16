@@ -18,7 +18,7 @@ import (
 
 // ListDeals 分页查询公开活动及其套餐、来源和可比价格历史。
 // @Summary 查询 VPS 优惠活动
-// @Description 仅返回在架活动，可按关键词、区域、账期和来源筛选。
+// @Description 在架活动按首次发现时间倒序。group_by=merchant 时按商家分页，total 为商家数，每家返回最新两条活动；用 merchant_id 单独查询该商家的全部匹配活动。
 // @Tags deals
 // @Produce json
 // @Param filters query request.ListDealsRequest false "筛选与分页"
@@ -26,7 +26,7 @@ import (
 // @Failure 400,500,503 {object} common.APIResponse[any]
 // @Router /deals [get]
 func ListDeals(ctx *gin.Context) {
-	// 先填默认分页，再让显式查询参数覆盖；分页总数按活动而不是套餐计算。
+	// 先填默认分页，再让显式查询参数覆盖。
 	req := request.ListDealsRequest{Page: 1, PageSize: 10}
 	if err := ctx.ShouldBindQuery(&req); err != nil {
 		ctx.JSON(http.StatusBadRequest, common.Error(common.InvalidParamCode, "invalid deals filters"))

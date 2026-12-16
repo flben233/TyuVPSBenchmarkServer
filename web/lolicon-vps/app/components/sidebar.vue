@@ -3,7 +3,6 @@ import {
   UserFilled,
   House,
   Search,
-  Ticket,
   Odometer,
   Notebook,
   More,
@@ -127,14 +126,6 @@ const avatarNav = (command) => {
       </el-icon>
       <template #title>
         <span>搜索</span>
-      </template>
-    </el-menu-item>
-    <el-menu-item index="/deals" class="menu-item">
-      <el-icon size="24">
-        <Ticket />
-      </el-icon>
-      <template #title>
-        <span>VPS 优惠</span>
       </template>
     </el-menu-item>
     <el-sub-menu index="a">

@@ -417,7 +417,7 @@ ListCampaigns
 */
 func (s *Store) ListCampaigns(ctx context.Context, f request.ListDealsRequest, now time.Time) ([]model.Campaign, int64, error) {
 	db := s.db.WithContext(ctx)
-	// 区域、账期等条件先落在同一个套餐上，再查询所属活动；分页单位始终是活动。
+	// 区域、账期等条件先落在同一个套餐上，再查询所属活动。
 	q := db.Model(&model.Offer{})
 	if f.Keyword != "" {
 		p := containsPattern(f.Keyword)
@@ -431,35 +431,65 @@ func (s *Store) ListCampaigns(ctx context.Context, f request.ListDealsRequest, n
 	}
 	// 查询时再次检查截止时间和隐藏窗口，即使分钟任务还没推进状态也不展示过期活动。
 	q = db.Model(&model.Campaign{}).Where("state = ? AND (expires_at IS NULL OR expires_at > ?) AND confirmed > ? AND id IN (?)", model.Active, now.UTC(), now.UTC().Add(-s.HideAfter), q.Select("campaign_id"))
-	return campaignPage(db, q, f.Source, f.Page, f.PageSize)
+	if f.MerchantID != "" {
+		q = q.Where("merchant_id = ?", f.MerchantID)
+	}
+	q = filterSource(db, q, f.Source)
+	if f.GroupBy == "merchant" {
+		return merchantPage(db, q, f.Page, f.PageSize)
+	}
+	return campaignPage(q.Order("first_seen DESC, id DESC"), f.Page, f.PageSize)
+}
+
+/*
+filterSource
+@Description 来源筛选按活动判断：任一套餐具备该来源证据即可，展示时仍加载整场活动。
+@Create OpenCode 2026-12-16
+*/
+func filterSource(db, q *gorm.DB, source string) *gorm.DB {
+	if source != "" {
+		ids := db.Model(&model.SourceEvidence{}).Select("deal_id").Where("kind = ?", source)
+		q = q.Where("id IN (?)", db.Model(&model.Offer{}).Select("campaign_id").Where("id IN (?)", ids))
+	}
+	return q
+}
+
+/*
+merchantPage
+@Description 按商家最新活动的首次发现时间分页，仅加载每家最新两场活动的明细。
+@Create OpenCode 2026-12-16
+*/
+func merchantPage(db, q *gorm.DB, page, size int) ([]model.Campaign, int64, error) {
+	var total int64
+	if err := q.Session(&gorm.Session{}).Distinct("merchant_id").Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+	// 同一商家只占一个分页名额，复查、价格变化不会改变商家或活动的排名。
+	ranked := q.Select(`*, COUNT(*) OVER (PARTITION BY merchant_id) AS merchant_total,
+		MAX(first_seen) OVER (PARTITION BY merchant_id) AS latest,
+		ROW_NUMBER() OVER (PARTITION BY merchant_id ORDER BY first_seen DESC, id DESC) AS position`)
+	previews := db.Table("(?) AS ranked", ranked).
+		Select("*, DENSE_RANK() OVER (ORDER BY latest DESC, merchant_id) AS merchant_rank").
+		Where("position <= 2")
+	var rows []model.Campaign
+	err := db.Table("(?) AS previews", previews).
+		Where("merchant_rank BETWEEN ? AND ?", (page-1)*size+1, page*size).
+		Order("merchant_rank, position").Find(&rows).Error
+	return rows, total, err
 }
 
 /*
 campaignPage
-@Description 在调用方的可见范围内按来源过滤、计数并稳定分页。
+@Description 在调用方的可见范围内按指定顺序计数并分页。
 @Create OpenCode 2026-12-14
-@Param db *gorm.DB 查询连接
-@Param q *gorm.DB 已限定范围的活动查询
-@Param source string 证据类型
-@Param page int 页码
-@Param size int 每页活动数
-@Return rows []model.Campaign 活动摘要
-@Return total int64 总数
-@Return err error 查询错误
 */
-func campaignPage(db, q *gorm.DB, source string, page, size int) ([]model.Campaign, int64, error) {
-	if source != "" {
-		// 来源筛选按活动判断：任一套餐具备该来源证据即可，展示时仍加载整场活动。
-		ids := db.Model(&model.SourceEvidence{}).Select("deal_id").Where("kind = ?", source)
-		q = q.Where("id IN (?)", db.Model(&model.Offer{}).Select("campaign_id").Where("id IN (?)", ids))
-	}
-	// 总数和分页共享筛选条件，变化时间相同时用 ID 保证顺序稳定。
+func campaignPage(q *gorm.DB, page, size int) ([]model.Campaign, int64, error) {
 	var total int64
 	if err := q.Count(&total).Error; err != nil {
 		return nil, 0, err
 	}
 	var rows []model.Campaign
-	err := q.Order("changed DESC, id DESC").Offset((page - 1) * size).Limit(size).Find(&rows).Error
+	err := q.Offset((page - 1) * size).Limit(size).Find(&rows).Error
 	return rows, total, err
 }
 

@@ -384,6 +384,62 @@ func TestDealsPipeline(t *testing.T) {
 }
 
 /*
+TestDealsMerchantPage
+@Description 按筛选后的首次发现时间排列商家和卡内活动，展开时复用同一筛选范围。
+@Create OpenCode 2026-12-16
+*/
+func TestDealsMerchantPage(t *testing.T) {
+	db := openDealsTestDB(t)
+	ctx, now := context.Background(), time.Now().UTC()
+	p, err := service.Open(db, service.Settings{}, "", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	add := func(merchant, key, source string, age time.Duration) {
+		t.Helper()
+		c := model.Campaign{Key: key, MerchantID: merchant, Merchant: "同名商家", Title: key, State: model.Active,
+			FirstSeen: now.Add(-age), Confirmed: now, Changed: now.Add(age)}
+		if err := db.Create(&c).Error; err != nil {
+			t.Fatal(err)
+		}
+		o := model.Offer{Key: key, CampaignID: c.ID, MerchantID: merchant, Terms: model.OfferTerms{Plan: key}}
+		if err := db.Create(&o).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Create(&model.SourceEvidence{Key: key, DealID: o.ID, Kind: source, SeenAt: now}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	add("a", "old", "website", 5*time.Hour)
+	add("b", "middle", "website", 3*time.Hour)
+	add("a", "second", "website", time.Hour)
+	add("a", "first", "website", time.Hour)
+	add("b", "newest", "community", time.Minute)
+
+	f := request.ListDealsRequest{Page: 1, PageSize: 1, GroupBy: "merchant"}
+	items, total, err := p.List(ctx, f, now)
+	if err != nil || total != 2 || len(items) != 2 || items[0].Title != "newest" || items[1].Title != "middle" {
+		t.Fatalf("all: %+v total=%d err=%v", items, total, err)
+	}
+	f.Source = "website"
+	items, total, err = p.List(ctx, f, now)
+	if err != nil || total != 2 || len(items) != 2 || items[0].MerchantID != "a" || items[0].MerchantTotal != 3 ||
+		items[0].Title != "first" || items[1].Title != "second" {
+		t.Fatalf("preview: %+v total=%d err=%v", items, total, err)
+	}
+	f.Page = 2
+	items, total, err = p.List(ctx, f, now)
+	if err != nil || total != 2 || len(items) != 1 || items[0].Title != "middle" || items[0].MerchantTotal != 1 {
+		t.Fatalf("page 2: %+v total=%d err=%v", items, total, err)
+	}
+	f.GroupBy, f.MerchantID, f.Page, f.PageSize = "", "a", 1, 10
+	items, total, err = p.List(ctx, f, now)
+	if err != nil || total != 3 || len(items) != 3 || items[0].Title != "first" || items[2].Title != "old" {
+		t.Fatalf("expanded: %+v total=%d err=%v", items, total, err)
+	}
+}
+
+/*
 TestDealsPublicList
 @Description 验证公开活动分页和管理接口的未登录限制。
 @Create ShirakawaTyu 2026-12-09 23:51:40

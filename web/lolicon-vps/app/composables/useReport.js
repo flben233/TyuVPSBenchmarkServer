@@ -22,7 +22,7 @@ export function useReport() {
     return { success: false, message: "任务执行超时，请稍后重试" };
   }
 
-  async function listReports(page = 1, pageSize = 10) {
+  function listReports(page = 1, pageSize = 10) {
       return useFetch(`${backendUrl}/report/data/list`, {
         method: "GET",
         query: { page: page, page_size: pageSize },

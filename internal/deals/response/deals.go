@@ -10,18 +10,20 @@ import (
 // Deal 一条公开活动及其报价和证据。
 type Deal struct {
 	model.OfferTerms                        // 套餐及结算条款
-	ID               uint                   `json:"id"`                    // 记录标识
-	Merchant         string                 `json:"merchant"`              // 商家名称
-	ExpiresAt        *time.Time             `json:"expires_at,omitempty"`  // 明确的截止时间
-	VerifiedAt       *time.Time             `json:"verified_at,omitempty"` // 最近核验时间
-	Verification     string                 `json:"verification"`          // 对外核验状态
-	UpdatedAt        time.Time              `json:"updated_at"`            // 最近更新时间
-	Affiliate        bool                   `json:"affiliate"`             // 购买链接是否使用推广规则
-	Sources          []model.SourceEvidence `json:"sources"`               // 关联来源列表
-	Title            string                 `json:"title"`                 // 活动或条目标题
-	Method           string                 `json:"method,omitempty"`      // 核验方式
-	FirstSeen        time.Time              `json:"first_seen"`            // 首次发现时间
-	Options          []Option               `json:"options"`               // 活动下的套餐明细
+	ID               uint                   `json:"id"`                       // 记录标识
+	Merchant         string                 `json:"merchant"`                 // 商家名称
+	MerchantID       string                 `json:"merchant_id"`              // 商家注册标识
+	MerchantTotal    int64                  `json:"merchant_total,omitempty"` // 商家分组下符合筛选条件的活动数
+	ExpiresAt        *time.Time             `json:"expires_at,omitempty"`     // 明确的截止时间
+	VerifiedAt       *time.Time             `json:"verified_at,omitempty"`    // 最近核验时间
+	Verification     string                 `json:"verification"`             // 对外核验状态
+	UpdatedAt        time.Time              `json:"updated_at"`               // 最近更新时间
+	Affiliate        bool                   `json:"affiliate"`                // 购买链接是否使用推广规则
+	Sources          []model.SourceEvidence `json:"sources"`                  // 关联来源列表
+	Title            string                 `json:"title"`                    // 活动或条目标题
+	Method           string                 `json:"method,omitempty"`         // 核验方式
+	FirstSeen        time.Time              `json:"first_seen"`               // 首次发现时间
+	Options          []Option               `json:"options"`                  // 活动下的套餐明细
 }
 
 // Option 活动下可单独追踪库存和价格的明细。

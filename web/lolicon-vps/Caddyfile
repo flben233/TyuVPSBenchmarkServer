@@ -9,7 +9,6 @@
 
 :3010 {
   @pathgroup {
-    path /
     path /looking-glass
     path /report/*
     path /slide/*
