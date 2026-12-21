@@ -161,7 +161,7 @@ collectSource
 @Param box *mailbox 共享只读邮箱会话，网页源传空
 @Return err error 失败原因，成功为 nil
 @Modify description 主动切换配置时不记录来源故障。
-@Modify description 官网只登记一条入口候选，整页由 Agent 访问。
+@Modify description 官网先由 Go 抓取并比较内容指纹，仅变化时生成发现候选。
 */
 func (p *Pipeline) collectSource(ctx context.Context, source Source, now time.Time, box *mailbox) error {
 	// 先检查来源和商家开关，停用期间不推进游标或下次轮询时间。
@@ -172,25 +172,7 @@ func (p *Pipeline) collectSource(ctx context.Context, source Source, now time.Ti
 	if state.Disabled || now.Before(state.NextPoll) || p.store.Disabled(ctx, source.Merchant) {
 		return nil
 	}
-	if source.Kind == "page" {
-		// 官网以入口为单位。未完成的发现任务保留原版次，防止慢任务被后续轮询覆盖。
-		key := hashText("discover", source.ID)
-		c, err := p.store.GetCandidate(ctx, key)
-		if err != nil {
-			return err
-		}
-		if c.Key == "" || c.Hash == c.ProcessedHash {
-			c = model.Candidate{Key: key, SourceID: source.ID, ItemID: "discover", Title: source.Name,
-				Document: model.Document{URL: source.URL, Official: true}, Hash: hashText(key, now.UTC().String()), CollectedAt: now.UTC()}
-			if err = p.store.SaveCandidate(ctx, c); err != nil {
-				return err
-			}
-		}
-		// 生成入口并不证明官网可访问，只有 Agent 结果对账才能更新官网健康状态。
-		state.NextPoll = now.Add(source.pollInterval(p.update))
-		return p.store.ScheduleDiscovery(ctx, state)
-	}
-	// 其余来源由 Go 读取增量内容。即便末尾出错，也先保存这一轮已取到的条目。
+	// 所有来源都由 Go 读取公开内容。即便末尾出错，也先保存这一轮已取到的条目。
 	var items []sourceItem
 	var cursor string
 	var fetchErr error
@@ -253,18 +235,19 @@ func (p *Pipeline) collectSource(ctx context.Context, source Source, now time.Ti
 
 /*
 keepItem
-@Description RSS/Atom 按帖子首次入池，邮件和 Telegram 沿用可更新的快照。
+@Description RSS/Atom 按帖子首次入池，邮件、Telegram 和官网沿用可更新的内容快照。
 @Create OpenCode 2026-12-15
 @Param ctx context.Context 采集上下文
 @Param source Source 来源
 @Param item sourceItem 订阅条目
 @Param now time.Time 轮询时间
 @Return err error 保存错误
+@Modify description 官网按页面内容哈希检测变化，未变化不生成新候选版本。
 */
 func (p *Pipeline) keepItem(ctx context.Context, source Source, item sourceItem, now time.Time) error {
 	next := model.Candidate{Key: hashText(source.ID, item.ID), SourceID: source.ID, ItemID: item.ID,
 		Title: item.Title, Author: item.Author, PublishedAt: item.PublishedAt, Document: item.Document, CollectedAt: now}
-	next.Document.Official = source.Merchant != "" && source.Kind != "telegram" && source.Kind != "email"
+	next.Document.Official = source.Kind == "page" || (source.Merchant != "" && source.Kind != "telegram" && source.Kind != "email")
 	if source.Kind == "rss" {
 		// 只保存订阅自带内容。图片在实际投递前下载，重复轮询不读取详情或海报。
 		link := canonicalURL(item.Document.URL)
@@ -273,12 +256,25 @@ func (p *Pipeline) keepItem(ctx context.Context, source Source, item sourceItem,
 		next.Hash = next.Key
 		return p.store.SaveCandidate(ctx, next)
 	}
+	if source.Kind == "page" {
+		// 保留官网入口的既有候选键，旧任务和进度可以自然衔接。
+		next.Key = hashText("discover", source.ID)
+	}
 	previous, err := p.store.GetCandidate(ctx, next.Key)
 	if err != nil {
 		return err
 	}
 	if source.Kind == "telegram" && previous.Key == "" && !item.PublishedAt.IsZero() && item.PublishedAt.Before(now.Add(-14*24*time.Hour)) {
 		return nil
+	}
+	if source.Kind == "page" {
+		// 页面图片由 Agent 实际访问时处理；这里只用清洗后的内容指纹判断是否变化。
+		next.Hash = hashText(hashDocument(next.Document, next.Author), source.Workflow)
+		next.PreviewHash = next.Hash
+		if next.Hash == previous.Hash {
+			return nil
+		}
+		return p.store.SaveCandidate(ctx, next)
 	}
 	next.PreviewHash = hashText(hashDocument(next.Document, next.Author), source.Workflow, source.ContentSelector)
 	p.refreshImages(ctx, source, &next, previous)

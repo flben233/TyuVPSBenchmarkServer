@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -135,7 +136,14 @@ func TestDealsSnapshotQuotesAndStock(t *testing.T) {
 	})
 	defer api.Close()
 	cfg := service.Settings{Sources: []service.Source{{ID: "shop", Name: "Shop", Kind: "page", URL: root, Browser: true}}}
-	p, err := service.Open(db, cfg, api.URL, "internal", nil)
+	client := &http.Client{Transport: dealsTransport(func(req *http.Request) (*http.Response, error) {
+		body := "<main>Specials KVM $21.99/yr Tokyo 0 Available</main>"
+		if restocked.Load() {
+			body = "<main>Specials KVM $21.99/yr Tokyo $20/year in stock</main>"
+		}
+		return &http.Response{StatusCode: http.StatusOK, Request: req, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}
+	p, err := service.Open(db, cfg, api.URL, "internal", client)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -516,7 +524,7 @@ func TestDealsAgentCancellation(t *testing.T) {
 	}))
 	defer api.Close()
 	cfg := service.Settings{Merchants: []service.Merchant{{ID: "shop", Name: "Shop", Hosts: []string{"shop.test"}}}, Sources: []service.Source{{ID: "sale", Kind: "page", Merchant: "shop", Name: "Sale", URL: "https://shop.test/"}}}
-	p, err := service.Open(db, cfg, api.URL, "internal", nil)
+	p, err := service.Open(db, cfg, api.URL, "internal", htmlClient(`<main>Sale</main>`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -772,7 +780,7 @@ func TestDealsQueueCapacity(t *testing.T) {
 		id := fmt.Sprintf("sale%d", n)
 		cfg.Sources = append(cfg.Sources, service.Source{ID: id, Kind: "page", Name: id, URL: "https://" + id + ".test/"})
 	}
-	p, err := service.Open(db, cfg, api.URL, "internal", nil)
+	p, err := service.Open(db, cfg, api.URL, "internal", htmlClient(`<main>Sale</main>`))
 	must(err)
 	for _, src := range cfg.Sources {
 		must(db.Create(&model.Campaign{Key: src.ID, State: model.Active, MerchantID: "auto:" + src.ID + ".test", Confirmed: now, Title: "Sale"}).Error)

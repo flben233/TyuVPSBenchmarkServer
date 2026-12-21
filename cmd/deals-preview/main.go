@@ -72,12 +72,9 @@ func main() {
 		log.Fatal("choose -source from the registry")
 	}
 	cfg.Sources = cfg.Sources[i : i+1]
-	// 离线样本只接管 Go 的公网采集。page 类型由远端 Agent 读取，不能靠本地 HTML 回放。
+	// 离线样本只接管 Go 的公网采集；官网也先由 Go 抓取页面检测变化，再按需交给远端 Agent。
 	var client *http.Client
 	if *fixture != "" {
-		if cfg.Sources[0].Kind == "page" {
-			log.Fatal("page discovery requires -agent and remote MCP")
-		}
 		if cfg.Sources[0].Kind == "email" {
 			log.Fatal("IMAP cannot be replayed as HTML")
 		}
