@@ -9,7 +9,7 @@
 }
 .plain-link { color: inherit; text-decoration: none; }
 .plain-link:hover, .content-link { color: var(--el-color-primary-dark-2); }
-.home-switcher .plain-link:hover { color: inherit; }
+.home-switcher .plain-link:hover, .el-menu-item .plain-link:hover { color: inherit; }
 .content-link { text-decoration: none; }
 .content-link:hover { text-decoration: underline; }
 .catalog-page { min-width: 0; padding: 16px; overflow-y: auto; overflow-wrap: anywhere; }

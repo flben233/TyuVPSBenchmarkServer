@@ -196,6 +196,11 @@ const avatarNav = (command) => {
   margin-left: auto;
 }
 
+/* 覆盖全局 plain-link 的悬停变色，使侧边栏链接文字与普通菜单项保持一致 */
+.plain-link:hover {
+  color: inherit;
+}
+
 #m-root:not(.el-menu--collapse) {
   width: 200px;
 }
