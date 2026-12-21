@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -172,7 +173,12 @@ func TestDealsCatalogPublication(t *testing.T) {
 		}
 	}))
 	defer api.Close()
-	p, err := service.Open(db, service.Settings{Sources: []service.Source{{ID: "shop", Name: "Shop", Kind: "page", URL: page}}}, api.URL, "internal", nil)
+	revision := 0
+	client := &http.Client{Transport: dealsTransport(func(req *http.Request) (*http.Response, error) {
+		revision++
+		return &http.Response{StatusCode: http.StatusOK, Request: req, Body: io.NopCloser(strings.NewReader(fmt.Sprintf("<main>Storage plans rev %d</main>", revision)))}, nil
+	})}
+	p, err := service.Open(db, service.Settings{Sources: []service.Source{{ID: "shop", Name: "Shop", Kind: "page", URL: page}}}, api.URL, "internal", client)
 	if err != nil {
 		t.Fatal(err)
 	}

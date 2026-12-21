@@ -43,6 +43,12 @@ const (
 	testAFF     = "https://billing.vendor.test/cart.php?pid=42&promocode=VPS10&aff=ours"
 )
 
+func htmlClient(body string) *http.Client {
+	return &http.Client{Transport: dealsTransport(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Request: req, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}
+}
+
 /*
 openDealsTestDB
 @Description 创建单连接的临时 SQLite 库，并在用例结束后关闭连接。
@@ -94,7 +100,8 @@ func TestDealsRackNerdDiscoverySelector(t *testing.T) {
 	})
 	defer api.Close()
 	db := openDealsTestDB(t)
-	pipeline, err := service.Open(db, registry, api.URL, "internal", nil)
+	client := htmlClient(`<div id="plans"><article class="sn-plan">KVM $21.99/year</article></div>`)
+	pipeline, err := service.Open(db, registry, api.URL, "internal", client)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -110,8 +117,12 @@ func TestDealsRackNerdDiscoverySelector(t *testing.T) {
 		t.Fatalf("discovery without MCP evidence must retry: %v", err)
 	}
 	var progress model.SourceProgress
-	if err := db.First(&progress).Error; err != nil || progress.LastSuccess != nil || progress.Failures != 1 {
-		t.Fatalf("false discovery success: %v", err)
+	if err := db.First(&progress).Error; err != nil || progress.LastSuccess == nil || progress.Failures != 0 {
+		t.Fatalf("page fetch health should remain successful: %+v %v", progress, err)
+	}
+	var candidate model.Candidate
+	if err := db.First(&candidate, "source_id = ?", source.ID).Error; err != nil || candidate.Hash == candidate.ProcessedHash || candidate.RetryFailures == 0 {
+		t.Fatalf("failed discovery should keep the candidate retrying: %+v %v", candidate, err)
 	}
 }
 
@@ -214,6 +225,123 @@ func TestDealsRSSOnce(t *testing.T) {
 }
 
 /*
+TestDealsPageChangeDetection
+@Description 官网先由 Go 抓取比较内容指纹，未变化和抓取失败时不调用模型，内容变化后再交给 Agent。
+@Create OpenCode 2026-12-21
+@Param t *testing.T 测试上下文
+*/
+func TestDealsPageChangeDetection(t *testing.T) {
+	t.Setenv("DEALS_UPDATE_INTERVAL", "1m")
+	ctx, db, now := context.Background(), openDealsTestDB(t), time.Now().UTC()
+	const sale = "https://shop.test/sale"
+	page := `<html><body><div id="banner">Banner A</div><main id="plans"><article class="card">KVM $10 / year</article><script>var rev = 1;</script></main><footer>Footer A</footer></body></html>`
+	fail := false
+	client := &http.Client{Transport: dealsTransport(func(req *http.Request) (*http.Response, error) {
+		code := http.StatusOK
+		if fail {
+			code = http.StatusServiceUnavailable
+		}
+		return &http.Response{StatusCode: code, Request: req, Body: io.NopCloser(strings.NewReader(page))}, nil
+	})}
+	price := "10"
+	calls := 0
+	api := taskServer(t, func(b testBatch, item testItem) (any, []model.Document) {
+		calls++
+		if b.Type != "discover" || b.Selector != ".card" || len(item.URLs) != 1 || item.URLs[0] != sale {
+			t.Errorf("unexpected page discovery: %+v", b)
+		}
+		quote := "KVM $" + price + " / year"
+		return []map[string]any{{"merchant": "Shop", "campaign": "Sale", "plan": "KVM", "price": price, "currency": "USD", "billing_months": 12, "quote": quote, "evidence_url": sale}}, []model.Document{{URL: sale, Text: quote}}
+	})
+	defer api.Close()
+	cfg := service.Settings{
+		Merchants: []service.Merchant{{ID: "shop", Name: "Shop", Hosts: []string{"shop.test"}}},
+		Sources:   []service.Source{{ID: "sale", Kind: "page", Name: "Shop", URL: sale, Merchant: "shop", ContentSelector: "#plans", ItemSelector: ".card", Interval: "1m", Workflow: "extract plans"}},
+	}
+	p, err := service.Open(db, cfg, api.URL, "internal", client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := func(at time.Time) {
+		t.Helper()
+		p.Collect(ctx, at)
+		if err := p.Publish(ctx, at); err != nil {
+			t.Fatal(err)
+		}
+		syncTasks(t, p)
+	}
+	run(now)
+	if calls != 1 {
+		t.Fatalf("initial page should invoke agent once: calls=%d", calls)
+	}
+	var candidate model.Candidate
+	if err := db.First(&candidate, "source_id = ?", "sale").Error; err != nil || candidate.ItemID != "discover" || candidate.Hash == "" || candidate.Hash != candidate.ProcessedHash {
+		t.Fatalf("initial candidate not processed: %+v %v", candidate, err)
+	}
+	// 选择器外内容与脚本变化不应触发新的发现任务。
+	page = strings.Replace(page, "Banner A", "Banner B", 1)
+	page = strings.Replace(page, "var rev = 1;", "var rev = 2;", 1)
+	page = strings.Replace(page, "Footer A", "Footer B", 1)
+	run(now.Add(2 * time.Minute))
+	if calls != 1 {
+		t.Fatalf("unchanged selected content invoked agent: calls=%d", calls)
+	}
+	var progress model.SourceProgress
+	if err := db.First(&progress, "source_id = ?", "sale").Error; err != nil || progress.LastSuccess == nil || progress.Failures != 0 {
+		t.Fatalf("unchanged page should keep source healthy: %+v %v", progress, err)
+	}
+	// 选中区域出现新价格后才生成新版本并调用模型。
+	price = "12"
+	page = strings.Replace(page, "KVM $10 / year", "KVM $12 / year", 1)
+	run(now.Add(4 * time.Minute))
+	if calls != 2 {
+		t.Fatalf("changed page should invoke agent once: calls=%d", calls)
+	}
+	deals, total, err := p.List(ctx, request.ListDealsRequest{Page: 1, PageSize: 10}, now.Add(4*time.Minute))
+	if err != nil || total != 1 || deals[0].Options[0].Price != "12" {
+		t.Fatalf("changed page result missing: %+v total=%d err=%v", deals, total, err)
+	}
+	var taskCount int64
+	if err := db.Model(&model.AgentTask{}).Count(&taskCount).Error; err != nil || taskCount != 2 {
+		t.Fatalf("expected two discovery tasks, got %d %v", taskCount, err)
+	}
+	if err := db.First(&candidate, "source_id = ?", "sale").Error; err != nil || candidate.Hash != candidate.ProcessedHash {
+		t.Fatalf("changed page candidate not processed: %+v %v", candidate, err)
+	}
+	processedHash := candidate.Hash
+	// 抓取失败不创建候选或调用模型，连续失败进入告警状态并保留上一版结果。
+	fail = true
+	for i := range 3 {
+		p.Collect(ctx, now.Add(time.Duration(5+i)*time.Minute))
+	}
+	if calls != 2 {
+		t.Fatalf("fetch failure invoked agent: calls=%d", calls)
+	}
+	if err := db.First(&progress, "source_id = ?", "sale").Error; err != nil || progress.Failures != 3 || !strings.Contains(progress.Problem, "连续采集失败") {
+		t.Fatalf("fetch failures not recorded: %+v %v", progress, err)
+	}
+	if err := db.First(&candidate, "source_id = ?", "sale").Error; err != nil || candidate.Hash != processedHash || candidate.Hash != candidate.ProcessedHash {
+		t.Fatalf("fetch failure changed candidate: %+v %v", candidate, err)
+	}
+	deals, total, err = p.List(ctx, request.ListDealsRequest{Page: 1, PageSize: 10}, now.Add(8*time.Minute))
+	if err != nil || total != 1 || deals[0].Options[0].Price != "12" {
+		t.Fatalf("fetch failure overwrote published campaign: %+v total=%d err=%v", deals, total, err)
+	}
+	// 恢复抓取且内容变化后继续处理，不因连续失败永久停更。
+	fail = false
+	price = "14"
+	page = strings.Replace(page, "KVM $12 / year", "KVM $14 / year", 1)
+	run(now.Add(10 * time.Minute))
+	if calls != 3 {
+		t.Fatalf("recovered page change did not invoke agent: calls=%d", calls)
+	}
+	deals, total, err = p.List(ctx, request.ListDealsRequest{Page: 1, PageSize: 10}, now.Add(10*time.Minute))
+	if err != nil || total != 1 || deals[0].Options[0].Price != "14" {
+		t.Fatalf("recovered page result missing: %+v total=%d err=%v", deals, total, err)
+	}
+}
+
+/*
 TestDealsPipeline
 @Description 验证采集到发布的完整路径及来源异常时的行为。
 @Create ShirakawaTyu 2026-12-09 23:51:40
@@ -243,6 +371,15 @@ func TestDealsPipeline(t *testing.T) {
 <description><![CDATA[<p>Edge VPS $12.99 / year</p><p>Starter VPS $3 / month</p>
 <a href="` + strings.ReplaceAll(testProduct, "&", "&amp;") + `">Buy Edge</a>]]></description></item></channel></rss>`
 		switch req.URL.Hostname() {
+		case "billing.vendor.test":
+			text := "Edge VPS $12.99 / year"
+			if updated.Load() {
+				text = "Edge VPS $14.99 / year"
+			}
+			if soldOut.Load() {
+				text = "Edge VPS Sold out"
+			}
+			body = "<main>" + text + "</main>"
 		case "t.me":
 			body = `<div class="tgme_widget_message" data-post="vendor/41">
 <time datetime="2026-12-08T12:00:00Z"></time>
@@ -510,7 +647,8 @@ func TestDealsExampleSourcesAndAffiliateFallback(t *testing.T) {
 	})
 	defer api.Close()
 	cfg := service.Settings{Sources: []service.Source{{ID: "sale", Name: "Vendor", Kind: "page", URL: sale}}}
-	p, err := service.Open(db, cfg, api.URL, "internal", nil)
+	client := htmlClient(`<main>Edge VPS10</main>`)
+	p, err := service.Open(db, cfg, api.URL, "internal", client)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -519,7 +657,7 @@ func TestDealsExampleSourcesAndAffiliateFallback(t *testing.T) {
 		if err := db.Model(&model.Vendor{}).Where("id=?", "auto:vendor.test").Update("affiliate", rule).Error; err != nil {
 			t.Fatal(err)
 		}
-		p, err = service.Open(db, service.Settings{}, api.URL, "internal", nil)
+		p, err = service.Open(db, service.Settings{}, api.URL, "internal", client)
 		if err != nil {
 			t.Fatal(err)
 		}

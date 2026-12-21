@@ -145,7 +145,7 @@ func (c collector) fetch(ctx context.Context, rawURL string, hosts []string) ([]
 
 /*
 items
-@Description 订阅统一读 RSS/Atom，频道按 Telegram 游标读取。
+@Description 官网抓取整页快照，订阅统一读 RSS/Atom，频道按 Telegram 游标读取。
 @Create ShirakawaTyu 2026-12-09 23:51:40
 @Param ctx context.Context 请求上下文和取消信号
 @Param source Source 当前来源配置
@@ -153,11 +153,20 @@ items
 @Return items []sourceItem 解析成功的候选条目
 @Return cursor string 本轮成功后可提交的游标
 @Return err error 失败原因，成功为 nil
+@Modify description 官网来源同样由 Go 抓取，供后续内容变化检测。
 */
 func (c collector) items(ctx context.Context, source Source, cursor string) ([]sourceItem, string, error) {
 	data, base, err := c.fetch(ctx, source.URL, source.allowedHosts())
 	if err != nil {
 		return nil, cursor, err
+	}
+	// 官网只产出一个入口条目，内容未变化时由调用方按哈希跳过保存。
+	if source.Kind == "page" {
+		item, err := pageItem(source, data, base)
+		if err != nil {
+			return nil, cursor, err
+		}
+		return []sourceItem{item}, cursor, nil
 	}
 	// RSS 只保存首次出现的条目；Telegram 用旧游标决定是否向前翻页。
 	switch source.Kind {
@@ -169,6 +178,35 @@ func (c collector) items(ctx context.Context, source Source, cursor string) ([]s
 	default:
 		return nil, cursor, errors.New("unsupported feed source")
 	}
+}
+
+/*
+pageItem
+@Description 按内容选择器提取官网正文、链接和图片，供变化检测计算指纹。
+@Create OpenCode 2026-12-21
+@Param source Source 官网来源配置
+@Param data []byte 原始响应内容
+@Param base *url.URL 页面最终地址，用于解析相对链接
+@Return item sourceItem 入口条目及页面快照
+@Return err error 解析失败原因
+*/
+func pageItem(source Source, data []byte, base *url.URL) (sourceItem, error) {
+	document, err := goquery.NewDocumentFromReader(bytes.NewReader(data))
+	if err != nil {
+		return sourceItem{}, err
+	}
+	// 优先检测正文区域；配置的选择器失效时退回整页，避免因改版漏掉后续变动。
+	selection := document.Find("body")
+	for _, selector := range []string{source.ContentSelector, source.ItemSelector} {
+		if selector == "" {
+			continue
+		}
+		if found := document.Find(selector); found.Length() > 0 {
+			selection = found
+			break
+		}
+	}
+	return sourceItem{ID: "discover", Title: source.Name, Document: makeDocument(base, "", selection)}, nil
 }
 
 /*

@@ -9,11 +9,11 @@
 | 来源 | 采集方式 | 来源标记 |
 |---|---|---|
 | 论坛与其他 RSS/Atom | 只读取订阅自带标题、正文、日期、链接和图片。按 GUID、Atom ID 或规范原帖地址首次入池，正文编辑、回复、海报和分类变化不重新采集 | 已确认账号标「商家发布」，其余标「网友分享」 |
-| 固定数十家商家官网 | 为每家配置活动页、公告页或特价商品页；检查价格、库存和活动正文的变化 | 「官网」 |
+| 固定数十家商家官网 | 为每家配置活动页、公告页或特价商品页；Go 先抓取页面并按内容指纹检测变化，变化后才交给 Agent 检查价格、库存和活动正文 | 「官网」 |
 | 商家官方 Telegram | 登记经官网链接或人工确认的公开公告频道；按消息 ID 增量读取，保留单条消息链接 | 「官方 Telegram」 |
 | 商家邮件 | 现有邮箱 IMAP over TLS 只读拉取，按发件地址与可信收件服务的 DMARC 结果筛选 | 官方邮件，展示脱敏摘录 |
 
-公开来源请求统一使用桌面 Chrome 的 User-Agent。RSS 每帖一次，Telegram 按消息增量采集，官网默认跟随上新周期。各来源独立记录进度和失败。商家由一手来源或社区报价的实际链接自动登记。新商家 ID 按公共后缀表计算注册域，例如 `billing.example.co.uk` 对应 `auto:example.co.uk`。旧子域自动档案启动时合并，保留旧键、价格历史、禁用状态及人工资料；规则冲突留给管理员处理。没有启用的一手来源、追踪活动或待补货套餐时，自动商家可回收；人工确认和停用记录保留。
+公开来源请求统一使用桌面 Chrome 的 User-Agent。RSS 每帖一次，Telegram 按消息增量采集，官网默认跟随上新周期并由 Go 抓取清洗后的正文、链接和图片地址计算内容指纹；内容未变化或抓取失败时不调用 Agent，首次或内容变化才生成新的发现候选。纯前端渲染站点配置返回数据的 API 地址作为 `page` 来源即可。各来源独立记录进度和失败。商家由一手来源或社区报价的实际链接自动登记。新商家 ID 按公共后缀表计算注册域，例如 `billing.example.co.uk` 对应 `auto:example.co.uk`。旧子域自动档案启动时合并，保留旧键、价格历史、禁用状态及人工资料；规则冲突留给管理员处理。没有启用的一手来源、追踪活动或待补货套餐时，自动商家可回收；人工确认和停用记录保留。
 
 ## LLM 模块拆包与配置
 
@@ -35,7 +35,7 @@ Go 复用 `internal/common/cron.go` 每分钟检查到期任务。SQLite 持久�
 
 上新和复查分别最多保留 6 个自动在途批次，满载时留在候选或到期活动表。复查按同商家、同来源、输入字节数、活动数和套餐数分批。100 个套餐是合批参考值，超过时整场单独提交，价格、库存及验券结论仍按同一修订号落库。上新失败从 15 分钟开始翻倍退避，最长 24 小时。输入格式或模型参数被拒时，混合批次先拆单，单项仍被拒则暂停自动重试，可在修正后手动重试。候选换版、活动更新或人工复查可解除暂停。
 
-Agent 根据订阅提供的发布时间、原文和核验时间解释相对日期，不把顶帖时间当作首发日期。订阅摘要不足时可由 Agent 访问原帖。采集去重不影响失败任务重试或已发布活动的独立复查。
+Agent 根据订阅提供的发布时间、原文和核验时间解释相对日期，不把顶帖时间当作首发日期。订阅摘要不足时可由 Agent 访问原帖。采集去重不影响失败任务重试或已发布活动的独立复查。官网来源的健康状态由 Go 抓取维护，Agent 发现失败通过候选退避重试、任务监控和积压检测处理。
 
 每个套餐记录商家、套餐标识、机房、配置、**实付金额和周期**、续费价、优惠码、适用条件、截止时间、购买链接和来源证据。原文没写的字段留空；首购价和续费价分别记录。
 
@@ -106,14 +106,14 @@ Go 提供只读 Streamable HTTP MCP：`POST /internal/deals/mcp`。Python 使用
 导入是**全量替换来源**。成功后无需重启，旧任务中断，新任务使用新配置。未列出的源停止采集；来源删除或采集规则变化时清理受影响的候选和游标，保留已处理 RSS 的去重记录。仅修改 RSS 工作流时沿用原候选。只改名称或间隔不清空候选。保留同 ID 的启停开关、累计用量、活动、证据和价格历史。上传 `{"sources":[]}` 可清空来源。旧库启动或上传旧清单时，将 `merchants` 和 `merchant` 绑定一次性迁入 SQLite 商家档案及来源的 `official_host`，保留原 ID；旧备份不能覆盖已迁移或后台确认的资料。跨库搬迁商家档案需备份数据库。
 
 - `sources`：`id`、`name`、`kind` 必填；非邮件使用公开 HTTPS `url`。新增论坛只需配置 `kind: "rss"` 和订阅地址。可选 `forum` 用于官方账号匹配和跨订阅共享条目标识。不同订阅也按规范原帖地址去重。旧 `kind: "forum"` 同样按订阅解析，原 HTML 列表地址需改为 RSS/Atom。
-- `page` 默认按入口域名登记，邮件默认按已认证发件域归属。可选 `official_host` 表示管理员已确认渠道所属的官网，例如商家 RSS、官方 Telegram 或不同发信域的邮件。不填时 Telegram 和普通 RSS 按社区来源处理。`hosts` 用于 Go 采集的额外主机；一手网页来源上的 `hosts` 也确认这些域名归同一商家。普通社区来源无需列出外链域名。
+- `page` 默认按入口域名登记，由 Go 直接抓取 HTML 并按清洗后的内容判断变化；纯前端渲染页面填写返回数据的 API 地址。邮件默认按已认证发件域归属。可选 `official_host` 表示管理员已确认渠道所属的官网，例如商家 RSS、官方 Telegram 或不同发信域的邮件。不填时 Telegram 和普通 RSS 按社区来源处理。`hosts` 用于 Go 采集的额外主机；一手网页来源上的 `hosts` 也确认这些域名归同一商家。普通社区来源无需列出外链域名。
 - 后台「商家注册表」支持 `profile` 完整编辑名称、附加域名、别名、已确认论坛账号、商品参数及 AFF 规则；`merge` 将 `key` 并入 `target`，保留原活动、套餐、价格历史和去重键。停用商家和冲突 AFF 规则不能合并。
 - `campaign_name`：可选，仅用于明确属于单个活动的商家 `page` 专页。论坛、Telegram 等引用同一官网 URL 作为证据时共用该名称，期次和券码仍独立。承载多个活动的入口请留空。
 - `interval` 控制轮询频率，至少 `1m`；未设置时官网页及商家 RSS 跟随上新周期，其余默认 `5m`。`workflow` 是来源的 Markdown 操作步骤（上限 16,000 字节），按任务生成独立虚拟 `SKILL.md`。`max_fetch` 未填或为 0 时每批默认 64 次页面访问；显式配置 1–64 时按条目累加，每批最多 64 次。`image_hosts` 可添加图片域名，海报识别需图文模型。历史 `browser`、`cart`、`views` 只兼容读写，不控制浏览器或验券。
 
 | `kind` | `item_selector` | `content_selector` |
 |---|---|---|
-| `page` | 作为页面结构提示传给模型，例如 `article.sn-plan`，由一个任务提取整页 | 无 `item_selector` 时用作结构提示 |
+| `page` | 作为页面结构提示传给模型，例如 `article.sn-plan`，由一个任务提取整页；也是 Go 变化检测的次选区域 | 优先作为 Go 变化检测的内容区域；未配置或页面中匹配不到时依次回退 `item_selector` 和整页 `body` |
 | `rss` | 不使用选择器、`index_url` 或 `categories` | 直接解析 XML 条目 |
 | `telegram` | 含 `data-post` 的消息容器 | 单条消息内的正文和海报 |
 | `email` | 不使用 CSS，按 `senders` 匹配 | 由 MIME 解析 |
@@ -144,13 +144,13 @@ Go 提供只读 Streamable HTTP MCP：`POST /internal/deals/mcp`。Python 使用
 
 1. 保持 `DEALS_LLM_BASE_URL`、`DEALS_LLM_API_KEY`、`DEALS_LLM_MODEL` 使用同一私有模型。Compose 读取部署目录 `.env`，`DEALS_INTERNAL_TOKEN` 供 Go 和 Python 内网通信。
 2. 在 `.env` 填写 `DEALS_FETCH_MCP_URL`、`DEALS_FETCH_MCP_TOKEN`、`DEALS_PLAYWRIGHT_MCP_URL`、`DEALS_PLAYWRIGHT_MCP_TOKEN`。使用 [ModelScope Fetch](https://www.modelscope.cn/mcp/servers/@modelcontextprotocol/fetch) 和 [Microsoft Playwright MCP](https://github.com/microsoft/playwright-mcp) **实例的连接地址**，不是详情页。默认读取 [独立配置模板](../../deploy/llm/deals-mcp.example.json)。若实例使用 SSE、不同认证头、无需令牌或自部署，复制为 `deploy/llm/deals-mcp.json`，设 `DEALS_MCP_FILE=./llm/deals-mcp.json`，修改 `transport`、`url`、`headers`；无认证时删除对应 `headers`。未填占位符的工具视作未配置。
-3. 所有启用的来源均使用 Agent。升级时同时更新 Go 和 Python，保留任务目录及 SQLite。历史对照任务会被取消，不能发布；如需暂停某一来源，使用后台来源开关。
+3. 需要模型处理的来源内容均使用 Agent；官网等内容先由 Go 检测变化，未变化时不投递。升级时同时更新 Go 和 Python，保留任务目录及 SQLite。历史对照任务会被取消，不能发布；如需暂停某一来源，使用后台来源开关。
 4. 在部署目录执行 `docker compose -f docker-compose.yml.server -f docker-compose.yml.dev up -d llm backend`。dev 连接线上 MCP，无需额外启动浏览器容器。进入「优惠管理 → Agent 任务与执行时间线 → 检查 MCP」检查认证和工具列表，再用单源预览验收实际页面。
 5. Python 只启动一个服务进程，`DEALS_AGENT_CONCURRENCY=2` 控制进程内并发数。`./llm/data` 挂载到 `/app/data`，保存任务、事件、证据与 LangGraph SQLite 断点，不在多个进程间共享。最多排队 64 批，上新和复查轮流取任务，通道内按入队顺序执行。排队不计执行时限，Go 在投递和轮询时撤销整批失效的任务。单次 MCP 最多 45 秒，模型请求超时 150 秒。`DEALS_AGENT_TIMEOUT=600` 从首次执行开始计算，恢复不重置。后台区分 10 秒心跳、45 秒失联和 120 秒无进展，支持取消及仅重试未通过的条目。
 
 `DEALS_AGENT_TOKENS=0` 暂时关闭单任务额度，`DEALS_DAILY_TOKENS` 单独生效。正数额度在每次推理开始前检查，执行中的调用可能超出阈值。升级时先更新执行器再设置 0，旧版会立即判超额。已有 Compose 显式写入 `120000` 时需同步改配置并重建 `llm`。管理页按类型和状态统计最近 100 批中已结束且有用量的任务，展示输入、输出合计及单批总量 P50、P95、最高值。基于网关返回的 usage 计数，不含未返回 usage 的消耗。
 
-Agent 通过 LangChain MCP 适配器直接使用服务端的工具名、说明和参数。`page` 源用原生 `fetch` 读取整页，截断时可用 `start_index` 续读。旧 Skill 如使用 `use_selector`、`browser` 或 `check_coupon`，请改用原生工具，见[示例清单](sources.example.json)。订阅及邮件保留增量发现，每批最多 10 条、邮件最多 5 封，按图片和字节限制拆分。复查按商家及来源组批。
+Agent 通过 LangChain MCP 适配器直接使用服务端的工具名、说明和参数。`page` 源在 Go 检测到首次或内容变化后才会创建 `discover` 任务，Agent 用原生 `fetch` 读取整页，截断时可用 `start_index` 续读。旧 Skill 如使用 `use_selector`、`browser` 或 `check_coupon`，请改用原生工具，见[示例清单](sources.example.json)。订阅及邮件保留增量发现，每批最多 10 条、邮件最多 5 封，按图片和字节限制拆分。复查按商家及来源组批。
 
 发现、提取和复查分别加载对应指令，复查指令包含匿名试券流程。邮件提取不连接 MCP。连续 3 次或累计 6 次工具故障、连续 6 轮模型调用无新证据时，后续只允许提交 `BatchResult`。相同快照保留访问记录但不视为进展。SQLite 按访问顺序追加快照，首次启动时迁移旧内联记录，重启恢复计数与证据，ACK 后清理快照与断点。
 
@@ -169,7 +169,7 @@ Agent 通过 LangChain MCP 适配器直接使用服务端的工具名、说明�
 
 ## 验收
 
-单源预览使用内存 SQLite，默认只采集，官网页仅登记入口。`-fixtures` 可为 RSS、论坛、Telegram 指定 URL→正文样本，采集器不访问真实网络。官网发现需要 `-agent`。
+单源预览使用内存 SQLite，默认只采集；官网和其他网页来源一样由 Go 抓取并生成变化候选。`-fixtures` 可为 RSS、论坛、Telegram 和官网指定 URL→正文样本，采集器不访问真实网络。官网候选交给远端 Agent 处理需要 `-agent`。
 
 ```sh
 go run ./cmd/deals-preview -config docs/deals/sources.example.json -source racknerd-sale

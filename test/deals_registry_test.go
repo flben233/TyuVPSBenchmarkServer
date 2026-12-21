@@ -165,7 +165,7 @@ func TestDealsRegistryUpload(t *testing.T) {
 		w.WriteHeader(http.StatusUnprocessableEntity)
 	}))
 	defer api.Close()
-	p, err := service.Open(db, service.Settings{}, api.URL, "internal", nil)
+	p, err := service.Open(db, service.Settings{}, api.URL, "internal", htmlClient(`<main><div class="offer">Sale $10</div></main>`))
 	if err != nil {
 		t.Fatal(err)
 	}

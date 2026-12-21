@@ -43,18 +43,6 @@ func (s *Store) SaveSourceProgress(ctx context.Context, state model.SourceProgre
 }
 
 /*
-ScheduleDiscovery
-@Description 官网轮询只更新下次调度时间，健康状态由任务对账更新。
-@Create ShirakawaTyu 2026-12-13
-@Param ctx context.Context 本轮采集上下文
-@Param state model.SourceProgress 官网来源及下次轮询时间
-@Return err error 进度写入错误
-*/
-func (s *Store) ScheduleDiscovery(ctx context.Context, state model.SourceProgress) error {
-	return s.db.WithContext(ctx).Clauses(clause.OnConflict{DoUpdates: clause.AssignmentColumns([]string{"next_poll"})}).Create(&state).Error
-}
-
-/*
 Backlogged
 @Description 检查指定来源是否仍有早于阈值的未处理版本。
 @Create ShirakawaTyu 2026-12-12 15:44:19

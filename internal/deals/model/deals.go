@@ -22,7 +22,7 @@ type Document struct {
 
 // Candidate 一个来源条目的当前版本、处理进度和重试状态。
 // Key 在正文变化后保持不变。Hash != ProcessedHash 表示仍有工作，能否入队还取决于
-// 上新截止时间、RetryAfter 和 TaskClaim。官网发现只保存入口，按轮询生成新版本。
+// 上新截止时间、RetryAfter 和 TaskClaim。官网按抓取内容哈希生成新版本。
 type Candidate struct {
 	Key           string    `gorm:"primaryKey"` // 业务去重键
 	SourceID      string    `gorm:"index"`      // 所属采集源 ID

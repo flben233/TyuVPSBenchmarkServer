@@ -221,16 +221,6 @@ func (s *Store) SyncTask(ctx context.Context, old model.AgentTask, next *model.A
 			if err := apply(&local); err != nil {
 				return err
 			}
-			// 官网入口仅由 Agent 访问，生成发现候选本身不算成功。
-			if next.Kind == "discover" && next.State != "cancelled" {
-				updates := map[string]any{"failures": gorm.Expr("failures + 1"), "problem": "Agent 官网核验未完成"}
-				if next.State == "succeeded" {
-					updates = map[string]any{"last_success": next.Finished, "failures": 0, "problem": ""}
-				}
-				if err := tx.Model(&model.SourceProgress{}).Where("source_id = ?", next.Source).Updates(updates).Error; err != nil {
-					return err
-				}
-			}
 			// 只释放本任务持有的键。后续计费或保存失败会一起回滚；远端 ACK 在提交之后单独重试。
 			if err := tx.Where("task_id = ?", next.ID).Delete(&model.TaskClaim{}).Error; err != nil {
 				return err

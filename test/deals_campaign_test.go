@@ -23,7 +23,7 @@ import (
 
 /*
 TestDealsExampleWorkflowsReplay
-@Description 验证示例来源离线采集、官网入口登记与跨订阅去重。
+@Description 验证示例来源离线采集、官网内容抓取与跨订阅去重。
 @Create ShirakawaTyu 2026-12-12 15:44:19
 @Param t *testing.T 测试上下文
 @Modify description 验证同一页面的不同商品编号分别生成候选。
@@ -72,11 +72,11 @@ func TestDealsExampleWorkflowsReplay(t *testing.T) {
 		pages[src.ID] = src.Kind == "page"
 	}
 	for _, s := range sources {
-		if s.Failures != 0 || (s.LastSuccess == nil) != pages[s.SourceID] {
+		if s.Failures != 0 || s.LastSuccess == nil {
 			t.Errorf("poll failed: %s", s.SourceID)
 		}
 	}
-	// 每个官网只登记一个入口，实际页面由 MCP 读取。
+	// 每个官网只保留一个入口候选，同时保存 Go 抓取清洗后的页面内容。
 	if len(rows) != 11 {
 		t.Fatalf("got %d candidates", len(rows))
 	}
@@ -84,8 +84,8 @@ func TestDealsExampleWorkflowsReplay(t *testing.T) {
 		if strings.Contains(c.Document.Text, "unrelated plan") {
 			t.Fatal("reply leaked into first post")
 		}
-		if pages[c.SourceID] && (c.ItemID != "discover" || c.Document.URL == "") {
-			t.Fatal("missing discovery entry")
+		if pages[c.SourceID] && (c.ItemID != "discover" || c.Document.URL == "" || c.Document.Text == "" || !c.Document.Official) {
+			t.Fatal("missing page content snapshot")
 		}
 		if c.SourceID == "dmit-news" && !strings.Contains(c.Document.Text, "Winter promotion") {
 			t.Fatal("missing RSS announcement")
@@ -140,7 +140,8 @@ func TestDealsCampaignLifecycle(t *testing.T) {
 	})
 	defer api.Close()
 	cfg := service.Settings{Merchants: []service.Merchant{{ID: "shop", Name: "Shop", Hosts: []string{"shop.example"}}}, Sources: []service.Source{{ID: "news", Kind: "page", URL: url, Merchant: "shop", Name: "Shop"}}}
-	p, err := service.Open(db, cfg, api.URL, "internal", nil)
+	client := htmlClient(`<main>Winter VPS Sale Tokyo $18 / year in stock</main>`)
+	p, err := service.Open(db, cfg, api.URL, "internal", client)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -286,7 +287,10 @@ func TestDealsSameProductDifferentCampaigns(t *testing.T) {
 		return offers, docs
 	})
 	defer api.Close()
-	p, err := service.Open(db, service.Settings{Sources: []service.Source{{ID: "shop", Kind: "page", URL: url, Name: "Shop", Merchant: "shop"}}, Merchants: []service.Merchant{{ID: "shop", Name: "Shop", Hosts: []string{"shop.test"}}}}, api.URL, "test", nil)
+	client := &http.Client{Transport: dealsTransport(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Request: req, Body: io.NopCloser(strings.NewReader("<main>" + page + "</main>"))}, nil
+	})}
+	p, err := service.Open(db, service.Settings{Sources: []service.Source{{ID: "shop", Kind: "page", URL: url, Name: "Shop", Merchant: "shop"}}, Merchants: []service.Merchant{{ID: "shop", Name: "Shop", Hosts: []string{"shop.test"}}}}, api.URL, "test", client)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -359,7 +363,7 @@ func TestDealsCartRequiresMatchingTerms(t *testing.T) {
 		return store.Review{Verdict: verdict, Reason: "模型依据本地语言判定", Quote: "割引適用済み", Coupons: []store.CouponVerification{check}, Options: []store.OptionReview{{ID: 999, Price: "1"}}}, nil
 	})
 	defer api.Close()
-	p, err := service.Open(db, settings, api.URL, "test", nil)
+	p, err := service.Open(db, settings, api.URL, "test", htmlClient(`<main>Winter VPS SAVE25 $15 / year</main>`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -450,13 +454,18 @@ func TestDealsCartInventoryAndProductHistory(t *testing.T) {
 	defer api.Close()
 	var p *service.Pipeline
 	var original model.Offer
+	page := "KVM SAVE $15 / year. Value SAVE $15 / year"
+	client := &http.Client{Transport: dealsTransport(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Request: req, Body: io.NopCloser(strings.NewReader("<main>" + page + "</main>"))}, nil
+	})}
 	for n := range 2 {
-		// 第二次导入时为同一个商品配置更高优先级的业务参数。
+		// 第二次导入时为同一个商品配置更高优先级的业务参数，并通过页面变化触发重新提取。
 		if n == 1 {
 			settings.Merchants[0].ProductParams = []string{"bundle"}
+			page += " Updated terms"
 		}
 		var err error
-		p, err = service.Open(db, settings, api.URL, "test", nil)
+		p, err = service.Open(db, settings, api.URL, "test", client)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -603,8 +612,9 @@ func TestDealsNewsTaskRecovery(t *testing.T) {
 		return []map[string]any{{"campaign": "Winter", "merchant": "Shop", "plan": "All", "coupon": "SAVE30", "quote": "Save 30% with SAVE30", "evidence_url": details}}, []model.Document{{URL: news, Text: "Winter sale", Links: []string{details}}, {URL: details, Text: "Save 30% with SAVE30"}}
 	})
 	defer api.Close()
+	client := htmlClient(`<main>Winter sale <a href="https://shop.example/offer">offer</a></main>`)
 	open := func() *service.Pipeline {
-		p, err := service.Open(db, cfg, api.URL, "internal", nil)
+		p, err := service.Open(db, cfg, api.URL, "internal", client)
 		if err != nil {
 			t.Fatal(err)
 		}
