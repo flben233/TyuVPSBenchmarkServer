@@ -14,13 +14,13 @@ var productValue = regexp.MustCompile(`^[a-zA-Z0-9_.-]{1,128}$`)
 var privateParam = regexp.MustCompile(`(?i)token|session|password|email|user|customer|account|recipient|subscriber|contact|auth|track|utm_|click|affiliate|^(?:aff|ref|uid|sid|cid)$|secret|signature`)
 
 /*
-directProduct
+DirectProductURL
 @Description 从已观察到的原商品链接剔除推广和跟踪参数，保留实际配置选项。
 @Create OpenCode 2026-12-13
 @Param raw string 原始购买链接
 @Return direct string 供复查使用的直链
 */
-func (m Merchant) directProduct(raw string) string {
+func DirectProductURL(raw string) string {
 	u, valid := publicURL(raw)
 	if !valid {
 		return ""
@@ -48,7 +48,7 @@ productID
 @Return id string 商家内的稳定标识
 */
 func (m Merchant) productID(raw, sku, evidence string) string {
-	u, ok := publicURL(m.directProduct(raw))
+	u, ok := publicURL(DirectProductURL(raw))
 	if ok {
 		keys := m.ProductParams
 		q := u.Query()

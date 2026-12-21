@@ -181,7 +181,7 @@ func (m Merchant) validate() error {
 		return fmt.Errorf("merchant requires id, name and hosts")
 	}
 	for _, host := range m.Hosts {
-		if !validHost(host) {
+		if !ValidHost(host) {
 			return fmt.Errorf("invalid or shared merchant host %q", host)
 		}
 	}
@@ -208,7 +208,7 @@ validateAuthority
 func (s Source) validateAuthority() error {
 	community := s.Kind == "forum" || s.Forum != ""
 	host := s.OfficialHost
-	if s.Kind == "page" && community || host != "" && (community || s.Merchant != "" || host == "t.me" || !validHost(host)) {
+	if s.Kind == "page" && community || host != "" && (community || s.Merchant != "" || host == "t.me" || !ValidHost(host)) {
 		return fmt.Errorf("invalid official_host for %s", s.ID)
 	}
 	return nil
@@ -231,7 +231,7 @@ func (source Source) validateWorkflow() error {
 		}
 	}
 	for _, host := range slices.Concat(source.Images, source.Hosts) {
-		if !validHost(host) {
+		if !ValidHost(host) {
 			return fmt.Errorf("invalid host %q for source %q", host, source.ID)
 		}
 	}
@@ -264,7 +264,7 @@ func (source Source) validateMail(merchant Merchant) error {
 	}
 	for _, sender := range source.Senders {
 		name, domain, ok := strings.Cut(sender, "@")
-		if !ok || name == "" || sender != strings.ToLower(sender) || strings.ContainsAny(name, "* \t\r\n") || !validHost(domain) {
+		if !ok || name == "" || sender != strings.ToLower(sender) || strings.ContainsAny(name, "* \t\r\n") || !ValidHost(domain) {
 			return fmt.Errorf("email source %s requires exact lowercase sender addresses", source.ID)
 		}
 		if source.OfficialHost == "" && source.Merchant == "" && !strings.HasSuffix(source.Senders[0], "@"+domain) {
@@ -368,13 +368,13 @@ var productParamName = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,24}$`)
 var publicHostname = regexp.MustCompile(`^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$`)
 
 /*
-validHost
+ValidHost
 @Description 拒绝 IP、非小写域名和含 URL 分隔符的主机名。
 @Create ShirakawaTyu 2026-12-09 23:51:40
 @Param host string 待校验的域名
 @Return valid bool 是否符合主机名约束
 */
-func validHost(host string) bool {
+func ValidHost(host string) bool {
 	return len(host) <= 253 && publicHostname.MatchString(host) &&
 		!slices.ContainsFunc([]string{".localhost", ".local", ".internal", ".home.arpa", ".lan", ".onion"}, func(suffix string) bool {
 			return strings.HasSuffix(host, suffix)
@@ -397,7 +397,7 @@ func publicURL(raw string) (*url.URL, bool) {
 	parsed, err := url.Parse(raw)
 	if err != nil || parsed.Scheme != "https" || parsed.User != nil ||
 		(parsed.Port() != "" && parsed.Port() != "443") ||
-		!validHost(strings.ToLower(parsed.Hostname())) {
+		!ValidHost(strings.ToLower(parsed.Hostname())) {
 		return nil, false
 	}
 	parsed.Host = strings.ToLower(parsed.Hostname())

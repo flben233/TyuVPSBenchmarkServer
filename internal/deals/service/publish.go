@@ -144,7 +144,7 @@ func (p *registry) resolveProduct(source Source, document model.Document, path [
 				merchant = known
 			} else {
 				host = u.Hostname()
-				id := autoID(host)
+				id := AutoID(host)
 				merchant = Merchant{ID: id, Name: strings.TrimSpace(draft.Merchant), Hosts: []string{host}, PreviousIDs: p.legacyIDs[id]}
 			}
 			if target, valid := publicURL(draft.PurchaseURL); !valid || !sameSite(merchant.Hosts, target.Hostname()) {

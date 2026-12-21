@@ -374,7 +374,7 @@ reviewOptions
 func (i *agentItem) reviewOptions(options []model.Offer, m Merchant) bool {
 	for _, o := range options {
 		terms := o.Terms
-		terms.PurchaseURL = m.directProduct(terms.PurchaseURL)
+		terms.PurchaseURL = DirectProductURL(terms.PurchaseURL)
 		i.addReviewURL(terms.PurchaseURL)
 		i.Options = append(i.Options, reviewOption{o.ID, terms, o.Availability})
 	}

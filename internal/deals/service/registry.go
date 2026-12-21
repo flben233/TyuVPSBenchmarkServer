@@ -169,13 +169,13 @@ func vendorProfile(v model.Vendor) Merchant {
 }
 
 /*
-autoID
+AutoID
 @Description 按注册域归并商家，兼容历史自动商家前缀和后台标识长度限制。
 @Create OpenCode 2026-12-13
 @Param host string 合法主机名
 @Return id string 注册表主键
 */
-func autoID(host string) string {
+func AutoID(host string) string {
 	key := model.SiteRoot(host)
 	if len(key) > 155 {
 		key = hashText(key)
@@ -200,7 +200,7 @@ func (p *Pipeline) normalizeVendors(ctx context.Context) error {
 		byID[v.ID] = v
 	}
 	for _, old := range rows {
-		id := autoID(old.Host)
+		id := AutoID(old.Host)
 		if !strings.HasPrefix(old.ID, "auto:") || id == old.ID {
 			continue
 		}
@@ -271,7 +271,7 @@ func (p *Pipeline) restoreLegacyVendors(ctx context.Context) error {
 		host := u.Hostname()
 		id := firstText(owners[host], p.byRoot[model.SiteRoot(host)].ID)
 		if id == "" {
-			id = autoID(host)
+			id = AutoID(host)
 		}
 		v := vendors[id]
 		if v.ID == "" {
@@ -419,7 +419,7 @@ func sourceRegistry(raw Settings, rows []model.Vendor) (runtime *registry, updat
 		root := model.SiteRoot(host)
 		id := firstText(update.Owners[host], roots[root])
 		if id == "" {
-			id = autoID(host)
+			id = AutoID(host)
 		}
 		roots[root] = id
 		v := byID[id]

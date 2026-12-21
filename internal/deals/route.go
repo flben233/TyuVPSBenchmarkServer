@@ -7,7 +7,6 @@ import (
 	"VPSBenchmarkBackend/internal/auth"
 	"VPSBenchmarkBackend/internal/common"
 	"VPSBenchmarkBackend/internal/deals/handler"
-	"VPSBenchmarkBackend/internal/deals/service"
 
 	"github.com/gin-gonic/gin"
 )
@@ -37,7 +36,7 @@ func RegisterRoute(base string, r *gin.Engine) {
 	r.GET(base+"/deals/merchants/:host", handler.MerchantPage)
 	r.GET(base+"/deals/:id", handler.DealPage)
 	// 内网只读工具独立鉴权，不经公开列表缓存。
-	r.POST("/internal/deals/mcp", gin.WrapH(service.CatalogMCP(common.GetDB(), os.Getenv("DEALS_INTERNAL_TOKEN"))))
+	r.POST("/internal/deals/mcp", gin.WrapH(handler.CatalogMCP(common.GetDB(), os.Getenv("DEALS_INTERNAL_TOKEN"))))
 	admin := r.Group(base+"/admin/deals", auth.GetJWTMiddleware(), auth.GetAdminMiddleware())
 	admin.GET("", handler.Overview)
 	admin.GET("/campaigns", handler.AdminCampaigns)

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"VPSBenchmarkBackend/internal/deals/handler"
 	"VPSBenchmarkBackend/internal/deals/model"
 	"VPSBenchmarkBackend/internal/deals/request"
 	"VPSBenchmarkBackend/internal/deals/service"
@@ -46,7 +47,7 @@ func TestDealsCatalogMCP(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	h := service.CatalogMCP(db, "internal")
+	h := handler.CatalogMCP(db, "internal")
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, httptest.NewRequest("POST", "/internal/deals/mcp", nil))
 	if w.Code != 401 {

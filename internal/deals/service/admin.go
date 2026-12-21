@@ -242,8 +242,8 @@ func (p *Pipeline) manageVendor(ctx context.Context, actor int64, r request.Mana
 	// 辅助域名与主域名使用相同的唯一归属约束。
 	if r.Action == "register" {
 		r.Host = strings.ToLower(strings.TrimSpace(r.Host))
-		r.Key = autoID(r.Host)
-		if !validHost(r.Host) || slices.ContainsFunc(rows, func(v model.Vendor) bool { return v.ID == r.Key || sameSite(vendorProfile(v).Hosts, r.Host) }) {
+		r.Key = AutoID(r.Host)
+		if !ValidHost(r.Host) || slices.ContainsFunc(rows, func(v model.Vendor) bool { return v.ID == r.Key || sameSite(vendorProfile(v).Hosts, r.Host) }) {
 			return errors.New("invalid merchant")
 		}
 		rows = append(rows, model.Vendor{ID: r.Key, Name: r.Merchant, Host: r.Host})
