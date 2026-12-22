@@ -403,7 +403,6 @@ func sourceRegistry(raw Settings, rows []model.Vendor) (runtime *registry, updat
 		runtime.feeds[i].Browser, runtime.feeds[i].Cart = false, false
 		if src.Kind == "rss" || src.Kind == "forum" {
 			runtime.feeds[i].Kind = "rss"
-			runtime.feeds[i].Categories = nil
 			runtime.feeds[i].ItemSelector, runtime.feeds[i].ContentSelector, runtime.feeds[i].IndexURL = "", "", ""
 		}
 		host := src.OfficialHost

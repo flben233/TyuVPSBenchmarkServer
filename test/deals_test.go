@@ -225,6 +225,57 @@ func TestDealsRSSOnce(t *testing.T) {
 }
 
 /*
+TestDealsRSSCategories
+@Description RSS 和 Atom 按条目级分类白名单过滤，未配置白名单的来源保持原有行为。
+@Create OpenCode 2026-12-22
+@Param t *testing.T 测试上下文
+*/
+func TestDealsRSSCategories(t *testing.T) {
+	db := openDealsTestDB(t)
+	rss := `<rss><channel><category>promotion</category>
+<item><guid>keep</guid><title>RSS Keep</title><link>https://news.test/thread/1</link><category>promotion</category></item>
+<item><guid>drop</guid><title>RSS Drop</title><link>https://news.test/thread/2</link><category>daily</category></item>
+<item><guid>none</guid><title>RSS None</title><link>https://news.test/thread/3</link></item>
+<item><guid>case</guid><title>RSS Case</title><link>https://news.test/thread/4</link><category>  Promotion  </category></item>
+</channel></rss>`
+	atom := `<feed>
+<entry><id>keep</id><title>Atom Keep</title><link href="https://atom.test/thread/1"/><category term="promotion"/></entry>
+<entry><id>drop</id><title>Atom Drop</title><link href="https://atom.test/thread/2"/><category term="tech"/></entry>
+</feed>`
+	all := `<rss><channel>
+<item><guid>a</guid><title>All A</title><link>https://all.test/thread/1</link></item>
+<item><guid>b</guid><title>All B</title><link>https://all.test/thread/2</link><category>daily</category></item>
+</channel></rss>`
+	client := &http.Client{Transport: dealsTransport(func(r *http.Request) (*http.Response, error) {
+		body := map[string]string{"news.test": rss, "atom.test": atom, "all.test": all}[r.URL.Hostname()]
+		return &http.Response{Request: r, StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}
+	cfg := service.Settings{Sources: []service.Source{
+		{ID: "news", Name: "News", Kind: "rss", URL: "https://news.test/feed", Forum: "news", Categories: []string{"promotion"}},
+		{ID: "atom", Name: "Atom", Kind: "rss", URL: "https://atom.test/feed", Categories: []string{"promotion"}},
+		{ID: "all", Name: "All", Kind: "rss", URL: "https://all.test/feed", Forum: "all"},
+	}}
+	p, err := service.Open(db, cfg, "", "", client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Collect(context.Background(), time.Now().UTC())
+	var rows []model.Candidate
+	if err = db.Order("title").Find(&rows).Error; err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"All A", "All B", "Atom Keep", "RSS Case", "RSS Keep"}
+	if len(rows) != len(want) {
+		t.Fatalf("filtered candidates: %+v", rows)
+	}
+	for i, title := range want {
+		if rows[i].Title != title {
+			t.Fatalf("candidate %d = %q, want %q", i, rows[i].Title, title)
+		}
+	}
+}
+
+/*
 TestDealsPageChangeDetection
 @Description 官网先由 Go 抓取比较内容指纹，未变化和抓取失败时不调用模型，内容变化后再交给 Agent。
 @Create OpenCode 2026-12-21

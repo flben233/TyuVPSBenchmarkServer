@@ -105,7 +105,7 @@ Go 提供只读 Streamable HTTP MCP：`POST /internal/deals/mcp`。Python 使用
 
 导入是**全量替换来源**。成功后无需重启，旧任务中断，新任务使用新配置。未列出的源停止采集；来源删除或采集规则变化时清理受影响的候选和游标，保留已处理 RSS 的去重记录。仅修改 RSS 工作流时沿用原候选。只改名称或间隔不清空候选。保留同 ID 的启停开关、累计用量、活动、证据和价格历史。上传 `{"sources":[]}` 可清空来源。旧库启动或上传旧清单时，将 `merchants` 和 `merchant` 绑定一次性迁入 SQLite 商家档案及来源的 `official_host`，保留原 ID；旧备份不能覆盖已迁移或后台确认的资料。跨库搬迁商家档案需备份数据库。
 
-- `sources`：`id`、`name`、`kind` 必填；非邮件使用公开 HTTPS `url`。新增论坛只需配置 `kind: "rss"` 和订阅地址。可选 `forum` 用于官方账号匹配和跨订阅共享条目标识。不同订阅也按规范原帖地址去重。旧 `kind: "forum"` 同样按订阅解析，原 HTML 列表地址需改为 RSS/Atom。
+- `sources`：`id`、`name`、`kind` 必填；非邮件使用公开 HTTPS `url`。新增论坛只需配置 `kind: "rss"` 和订阅地址。可选 `forum` 用于官方账号匹配和跨订阅共享条目标识。不同订阅也按规范原帖地址去重。旧 `kind: "forum"` 同样按订阅解析，原 HTML 列表地址需改为 RSS/Atom。RSS/Atom 可选 `categories` 作为条目级分类白名单，忽略大小写和首尾空格后精确匹配；不配置或为空时不过滤，配置后没有分类或未命中的条目不创建候选。
 - `page` 默认按入口域名登记，由 Go 直接抓取 HTML 并按清洗后的内容判断变化；纯前端渲染页面填写返回数据的 API 地址。邮件默认按已认证发件域归属。可选 `official_host` 表示管理员已确认渠道所属的官网，例如商家 RSS、官方 Telegram 或不同发信域的邮件。不填时 Telegram 和普通 RSS 按社区来源处理。`hosts` 用于 Go 采集的额外主机；一手网页来源上的 `hosts` 也确认这些域名归同一商家。普通社区来源无需列出外链域名。
 - 后台「商家注册表」支持 `profile` 完整编辑名称、附加域名、别名、已确认论坛账号、商品参数及 AFF 规则；`merge` 将 `key` 并入 `target`，保留原活动、套餐、价格历史和去重键。停用商家和冲突 AFF 规则不能合并。
 - `campaign_name`：可选，仅用于明确属于单个活动的商家 `page` 专页。论坛、Telegram 等引用同一官网 URL 作为证据时共用该名称，期次和券码仍独立。承载多个活动的入口请留空。
@@ -114,7 +114,7 @@ Go 提供只读 Streamable HTTP MCP：`POST /internal/deals/mcp`。Python 使用
 | `kind` | `item_selector` | `content_selector` |
 |---|---|---|
 | `page` | 作为页面结构提示传给模型，例如 `article.sn-plan`，由一个任务提取整页；也是 Go 变化检测的次选区域 | 优先作为 Go 变化检测的内容区域；未配置或页面中匹配不到时依次回退 `item_selector` 和整页 `body` |
-| `rss` | 不使用选择器、`index_url` 或 `categories` | 直接解析 XML 条目 |
+| `rss` | 不使用选择器或 `index_url`；可选 `categories` 白名单按条目 `<category>` 过滤 | 直接解析 XML 条目 |
 | `telegram` | 含 `data-post` 的消息容器 | 单条消息内的正文和海报 |
 | `email` | 不使用 CSS，按 `senders` 匹配 | 由 MIME 解析 |
 

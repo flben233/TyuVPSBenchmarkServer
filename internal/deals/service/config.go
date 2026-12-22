@@ -34,7 +34,7 @@ type Source struct {
 	Merchant        string            `json:"merchant,omitempty"`      // 兼容旧清单；新清单加载后按域名解析
 	OfficialHost    string            `json:"official_host,omitempty"` // 经管理员确认的渠道官网；独立于采集域名
 	Forum           string            `json:"forum"`                   // 跨订阅共用的论坛标识
-	Categories      []string          `json:"categories,omitempty"`    // 仅兼容旧订阅，不参与筛选
+	Categories      []string          `json:"categories,omitempty"`    // RSS/Atom 条目分类白名单，空配置不过滤
 	Hosts           []string          `json:"hosts"`                   // 允许访问的域名
 	Interval        string            `json:"interval"`                // 独立轮询时长
 	ContentSelector string            `json:"content_selector"`        // 商品区域或单条 Telegram 内容

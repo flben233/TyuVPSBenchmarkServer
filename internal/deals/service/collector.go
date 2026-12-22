@@ -171,7 +171,7 @@ func (c collector) items(ctx context.Context, source Source, cursor string) ([]s
 	// RSS 只保存首次出现的条目；Telegram 用旧游标决定是否向前翻页。
 	switch source.Kind {
 	case "rss":
-		items, err := feedItems(data, base)
+		items, err := feedItems(data, base, source.Categories)
 		return items, firstItemID(items, cursor), err
 	case "telegram":
 		return c.telegram(ctx, source, data, base, cursor)
@@ -231,32 +231,85 @@ type feedLink struct {
 	Rel  string `xml:"rel,attr"`  // 链接关系类型
 }
 
+// feedCategory 兼容 RSS 文本分类和 Atom term 属性。
+type feedCategory struct {
+	Term string `xml:"term,attr"` // Atom 分类标识
+	Text string `xml:",chardata"` // RSS 分类正文
+}
+
 // feedEntry 归一化前的 RSS 或 Atom 条目。
 type feedEntry struct {
-	ID          string     `xml:"id"`          // 记录标识
-	GUID        string     `xml:"guid"`        // RSS 条目唯一标识
-	Links       []feedLink `xml:"link"`        // 正文中可追溯的链接
-	Title       string     `xml:"title"`       // 活动或条目标题
-	Description string     `xml:"description"` // RSS 摘要
-	Summary     string     `xml:"summary"`     // Atom 摘要
-	Content     string     `xml:"content"`     // Atom 正文
-	Encoded     string     `xml:"encoded"`     // RSS 扩展正文
-	Creator     string     `xml:"creator"`     // RSS 创建者
-	Author      string     `xml:"author>name"` // 原文发布账号
-	PubDate     string     `xml:"pubDate"`     // RSS 发布日期原文
-	Published   string     `xml:"published"`   // Atom 发布日期原文
+	ID          string         `xml:"id"`          // 记录标识
+	GUID        string         `xml:"guid"`        // RSS 条目唯一标识
+	Links       []feedLink     `xml:"link"`        // 正文中可追溯的链接
+	Title       string         `xml:"title"`       // 活动或条目标题
+	Description string         `xml:"description"` // RSS 摘要
+	Summary     string         `xml:"summary"`     // Atom 摘要
+	Content     string         `xml:"content"`     // Atom 正文
+	Encoded     string         `xml:"encoded"`     // RSS 扩展正文
+	Categories  []feedCategory `xml:"category"`    // RSS 或 Atom 条目分类
+	Creator     string         `xml:"creator"`     // RSS 创建者
+	Author      string         `xml:"author>name"` // 原文发布账号
+	PubDate     string         `xml:"pubDate"`     // RSS 发布日期原文
+	Published   string         `xml:"published"`   // Atom 发布日期原文
+}
+
+/*
+feedCategoryFilter
+@Description 将配置的分类白名单规范化为小写集合，空配置返回 nil 表示不过滤。
+@Create OpenCode 2026-12-22
+@Param categories []string 来源配置的分类白名单
+@Return allowed map[string]bool 规范化后的白名单
+*/
+func feedCategoryFilter(categories []string) map[string]bool {
+	if len(categories) == 0 {
+		return nil
+	}
+	allowed := make(map[string]bool, len(categories))
+	for _, category := range categories {
+		if category = strings.ToLower(strings.TrimSpace(category)); category != "" {
+			allowed[category] = true
+		}
+	}
+	if len(allowed) == 0 {
+		return nil
+	}
+	return allowed
+}
+
+/*
+feedCategoryAllowed
+@Description 判断条目的 RSS 文本分类或 Atom term 是否命中白名单。
+@Create OpenCode 2026-12-22
+@Param categories []feedCategory 条目的分类列表
+@Param allowed map[string]bool 规范化后的白名单，nil 表示不过滤
+@Return ok bool 是否保留该条目
+*/
+func feedCategoryAllowed(categories []feedCategory, allowed map[string]bool) bool {
+	if allowed == nil {
+		return true
+	}
+	for _, category := range categories {
+		value := strings.ToLower(firstText(strings.TrimSpace(category.Term), strings.TrimSpace(category.Text)))
+		if allowed[value] {
+			return true
+		}
+	}
+	return false
 }
 
 /*
 feedItems
-@Description 解析 RSS 和 Atom，保留订阅提供的发布时间。
+@Description 解析 RSS 和 Atom，按可选分类白名单过滤并保留发布时间。
 @Create ShirakawaTyu 2026-12-09 23:51:40
 @Param data []byte 原始响应内容
 @Param base *url.URL 页面最终地址，用于解析相对链接
+@Param categories []string 条目分类白名单，空配置不过滤
 @Return items []sourceItem 解析成功的候选条目
 @Return err error 失败原因，成功为 nil
+@Modify description 支持来源分类白名单过滤。
 */
-func feedItems(data []byte, base *url.URL) ([]sourceItem, error) {
+func feedItems(data []byte, base *url.URL, categories []string) ([]sourceItem, error) {
 	// 两种订阅格式共用条目解析逻辑，根节点用于排除错误页。
 	var feed struct {
 		XMLName xml.Name    // rss 或 feed
@@ -269,8 +322,13 @@ func feedItems(data []byte, base *url.URL) ([]sourceItem, error) {
 	if feed.XMLName.Local != "rss" && feed.XMLName.Local != "feed" {
 		return nil, errors.New("not an RSS or Atom feed")
 	}
+	allowed := feedCategoryFilter(categories)
 	items := make([]sourceItem, 0)
 	for _, entry := range append(feed.Items, feed.Entries...) {
+		// 白名单只匹配条目级分类，频道级分类不是帖子版块。
+		if !feedCategoryAllowed(entry.Categories, allowed) {
+			continue
+		}
 		// Atom 的 self 等链接可能指向订阅自身；只接受正文链接。
 		var link string
 		for _, candidate := range entry.Links {

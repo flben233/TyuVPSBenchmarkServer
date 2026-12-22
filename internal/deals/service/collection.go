@@ -209,9 +209,9 @@ func (p *Pipeline) collectSource(ctx context.Context, source Source, now time.Ti
 		state.Failures = 0
 		state.Cursor = cursor
 	}
-	// 收件箱和论坛没有新消息很常见；稳定输出条目的站点连续为空才提示检查选择器。
+	// 收件箱、论坛和配置分类过滤的订阅可能整轮无匹配；其余站点连续为空才提示检查页面结构。
 	state.Problem = ""
-	if fetchErr == nil && len(items) == 0 && source.Kind != "email" && source.Forum == "" {
+	if fetchErr == nil && len(items) == 0 && source.Kind != "email" && source.Forum == "" && (source.Kind != "rss" || len(source.Categories) == 0) {
 		state.EmptyPolls++
 	} else {
 		state.EmptyPolls = 0
