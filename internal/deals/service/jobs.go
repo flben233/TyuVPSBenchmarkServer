@@ -26,8 +26,8 @@ init
 func init() {
 	common.RegisterDBInitializer(InitializeDeals)
 	// 分钟级入口负责挑选到期工作；来源轮询、上新截止时间和活动复查各有自己的持久化时钟。
-	common.RegisterCronJob(time.Minute, recheckDeals)
-	common.RegisterCronJob(time.Minute, publishDeals)
+	common.RegisterCronJob(5*time.Minute, recheckDeals)
+	common.RegisterCronJob(5*time.Minute, publishDeals)
 	// 对账独立于上新周期，短任务不用等到下次采集才发布。监控只告警，不替执行器判定终态。
 	common.RegisterCronJob(3*time.Second, syncDeals)
 	common.RegisterCronJob(time.Minute, monitorTasks)
