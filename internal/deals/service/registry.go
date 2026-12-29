@@ -398,12 +398,9 @@ func sourceRegistry(raw Settings, rows []model.Vendor) (runtime *registry, updat
 	}
 	// page 默认就是管理员指定的官网。邮件使用已认证的发件域；共享渠道须显式确认归属。
 	for i, src := range raw.Sources {
-		// 旧视图仅用于导入导出，不参与实际采集、游标重置和工具授权。
-		runtime.feeds[i].Views = nil
-		runtime.feeds[i].Browser, runtime.feeds[i].Cart = false, false
 		if src.Kind == "rss" || src.Kind == "forum" {
 			runtime.feeds[i].Kind = "rss"
-			runtime.feeds[i].ItemSelector, runtime.feeds[i].ContentSelector, runtime.feeds[i].IndexURL = "", "", ""
+			runtime.feeds[i].ItemSelector, runtime.feeds[i].ContentSelector = "", ""
 		}
 		host := src.OfficialHost
 		if host == "" && src.Kind == "page" {

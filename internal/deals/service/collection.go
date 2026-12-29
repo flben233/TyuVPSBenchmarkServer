@@ -63,6 +63,7 @@ func Open(db *gorm.DB, settings Settings, modelURL, modelToken string, sourceCli
 	if err := settings.validate(); err != nil {
 		return nil, err
 	}
+	settings = settings.normalize()
 	dealStore, err := store.Open(db)
 	if err != nil {
 		return nil, err

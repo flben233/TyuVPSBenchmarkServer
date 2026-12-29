@@ -24,9 +24,8 @@ type testBatch struct {
 	ID             string `json:"task_id"`
 	Type, Selector string
 	Affiliates     map[string]model.AffiliateRule // 任务内的商家推广配置
-	Cart           bool
-	Hosts          []string  // 复查与试券域名
-	AsOf           time.Time `json:"as_of"`
+	Hosts          []string                       // 复查与试券域名
+	AsOf           time.Time                      `json:"as_of"`
 	Items          []testItem
 }
 
@@ -135,7 +134,7 @@ func TestDealsSnapshotQuotesAndStock(t *testing.T) {
 		]`), []model.Document{doc}
 	})
 	defer api.Close()
-	cfg := service.Settings{Sources: []service.Source{{ID: "shop", Name: "Shop", Kind: "page", URL: root, Browser: true}}}
+	cfg := service.Settings{Sources: []service.Source{{ID: "shop", Name: "Shop", Kind: "page", URL: root}}}
 	client := &http.Client{Transport: dealsTransport(func(req *http.Request) (*http.Response, error) {
 		body := "<main>Specials KVM $21.99/yr Tokyo 0 Available</main>"
 		if restocked.Load() {
@@ -270,7 +269,7 @@ func TestDealsUnlistedLinks(t *testing.T) {
 	const entry, sale, product = "https://blog.test/post", "https://vendor.test/sale", "https://shop.vendor.test/plan"
 	cfg := service.Settings{Sources: []service.Source{{ID: "forum", Name: "Forum", Kind: "rss", Forum: "let", URL: "https://forum.test/feed"}}}
 	api := taskServer(t, func(b testBatch, item testItem) (any, []model.Document) {
-		if b.Cart || len(b.Hosts) != 0 {
+		if len(b.Hosts) != 0 {
 			t.Error("community batch was granted merchant permissions")
 		}
 		var docs []model.Document
@@ -839,7 +838,7 @@ func TestDealsReviewScheduling(t *testing.T) {
 	p, err := service.Open(db, service.Settings{Sources: []service.Source{
 		{ID: "news", Kind: "rss", Name: "Forum", URL: "https://forum.test/feed"},
 		{ID: "paused", Kind: "rss", Name: "Paused", URL: "https://paused.test/feed"},
-		{ID: "coupon", Kind: "rss", Name: "Cart", URL: "https://promo.test/feed", OfficialHost: "promo.test", Browser: true, Cart: true},
+		{ID: "coupon", Kind: "rss", Name: "Cart", URL: "https://promo.test/feed", OfficialHost: "promo.test"},
 	}}, api.URL, "internal", nil)
 	must(err)
 	must(db.Create(&model.SourceProgress{SourceID: "paused", Disabled: true}).Error)

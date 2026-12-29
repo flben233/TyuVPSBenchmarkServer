@@ -344,7 +344,7 @@ func TestDealsCartRequiresMatchingTerms(t *testing.T) {
 	const product = "https://shop.test/products/vps?bundle=abc&aff=other"
 	const direct = "https://shop.test/products/vps?bundle=abc"
 	t.Setenv("DEALS_RECHECK_INTERVAL", "1m")
-	settings := service.Settings{Merchants: []service.Merchant{{ID: "shop", Name: "Shop", Hosts: []string{"shop.test"}, ProductParams: []string{"bundle"}}}, Sources: []service.Source{{ID: "sale", Name: "Shop", URL: sale, Merchant: "shop", Browser: true, Cart: true, Kind: "page"}}}
+	settings := service.Settings{Merchants: []service.Merchant{{ID: "shop", Name: "Shop", Hosts: []string{"shop.test"}, ProductParams: []string{"bundle"}}}, Sources: []service.Source{{ID: "sale", Name: "Shop", URL: sale, Merchant: "shop", Kind: "page"}}}
 	verdict := "unknown"
 	api := taskServer(t, func(b testBatch, item testItem) (any, []model.Document) {
 		if b.Type == "discover" {
@@ -427,7 +427,7 @@ func TestDealsCartInventoryAndProductHistory(t *testing.T) {
 	const other = "https://shop.test/plans/value"
 	settings := service.Settings{
 		Merchants: []service.Merchant{{ID: "shop", Name: "Shop", Hosts: []string{"shop.test"}}},
-		Sources:   []service.Source{{ID: "sale", Name: "Shop", Kind: "page", URL: sale, Merchant: "shop", Browser: true, Cart: true}},
+		Sources:   []service.Source{{ID: "sale", Name: "Shop", Kind: "page", URL: sale, Merchant: "shop"}},
 	}
 	api := taskServer(t, func(b testBatch, item testItem) (any, []model.Document) {
 		if b.Type == "discover" {

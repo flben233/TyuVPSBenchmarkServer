@@ -109,16 +109,41 @@ Go 提供只读 Streamable HTTP MCP：`POST /internal/deals/mcp`。Python 使用
 - `page` 默认按入口域名登记，由 Go 直接抓取 HTML 并按清洗后的内容判断变化；纯前端渲染页面填写返回数据的 API 地址。邮件默认按已认证发件域归属。可选 `official_host` 表示管理员已确认渠道所属的官网，例如商家 RSS、官方 Telegram 或不同发信域的邮件。不填时 Telegram 和普通 RSS 按社区来源处理。`hosts` 用于 Go 采集的额外主机；一手网页来源上的 `hosts` 也确认这些域名归同一商家。普通社区来源无需列出外链域名。
 - 后台「商家注册表」支持 `profile` 完整编辑名称、附加域名、别名、已确认论坛账号、商品参数及 AFF 规则；`merge` 将 `key` 并入 `target`，保留原活动、套餐、价格历史和去重键。停用商家和冲突 AFF 规则不能合并。
 - `campaign_name`：可选，仅用于明确属于单个活动的商家 `page` 专页。论坛、Telegram 等引用同一官网 URL 作为证据时共用该名称，期次和券码仍独立。承载多个活动的入口请留空。
-- `interval` 控制轮询频率，至少 `1m`；未设置时官网页及商家 RSS 跟随上新周期，其余默认 `5m`。`workflow` 是来源的 Markdown 操作步骤（上限 16,000 字节），按任务生成独立虚拟 `SKILL.md`。`max_fetch` 未填或为 0 时每批默认 64 次页面访问；显式配置 1–64 时按条目累加，每批最多 64 次。`image_hosts` 可添加图片域名，海报识别需图文模型。历史 `browser`、`cart`、`views` 只兼容读写，不控制浏览器或验券。
+- `interval` 控制轮询频率，至少 `1m`；未设置时官网页及商家 RSS 跟随上新周期，其余默认 `5m`。`workflow` 是来源的 Markdown 操作步骤（上限 16,000 字节），按任务生成独立虚拟 `SKILL.md`。`max_fetch` 未填或为 0 时每批默认 64 次页面访问；显式配置 1–64 时按条目累加，每批最多 64 次。`image_hosts` 可添加图片域名，海报识别需图文模型。旧导出中的 `browser`、`cart`、`views`、`index_url` 导入时忽略且不再导出；RSS 来源的旧正文和列表选择器也会清空。
 
 | `kind` | `item_selector` | `content_selector` |
 |---|---|---|
 | `page` | 作为页面结构提示传给模型，例如 `article.sn-plan`，由一个任务提取整页；也是 Go 变化检测的次选区域 | 优先作为 Go 变化检测的内容区域；未配置或页面中匹配不到时依次回退 `item_selector` 和整页 `body` |
-| `rss` | 不使用选择器或 `index_url`；可选 `categories` 白名单按条目 `<category>` 过滤 | 直接解析 XML 条目 |
+| `rss` | 不使用选择器；可选 `categories` 白名单按条目 `<category>` 过滤 | 直接解析 XML 条目 |
 | `telegram` | 含 `data-post` 的消息容器 | 单条消息内的正文和海报 |
 | `email` | 不使用 CSS，按 `senders` 匹配 | 由 MIME 解析 |
 
 示例仅配置 11 个公开来源。GreenCloud 的选择器只通过离线样本验证，实站曾返回 403。邮箱发件规则和 AFF 应按实际站点或账号配置。
+
+### 商家配置与导入
+
+`GET /api/admin/deals/merchants` 下载人工确认或编辑过的商家，`POST /api/admin/deals/merchants` 上传 `merchants.json`（管理员 Bearer 认证，`multipart/form-data` 的 `file`，最大 1 MiB）。顶层为 `merchants` 数组，每个商家只包含以下可移植字段：
+
+```json
+{
+  "merchants": [
+    {
+      "name": "示例云",
+      "host": "example.com",
+      "hosts": ["billing.example.com"],
+      "affiliate": {
+        "url": "https://example.com/aff/raw",
+        "rule": "把推广参数加入商品直链，保留原套餐、地区和账期。"
+      }
+    }
+  ]
+}
+```
+
+- `host` 必填，用于按官网注册域匹配已有商家（同站子域视为同一商家）；已有商家的主域名保持不变，声明的主域名属于同站其他子域时记入附加域名。新商家 ID 继续按注册域自动生成，并标记为人工确认。
+- `name`：新商家必填；已有商家省略时保留原名。`hosts`：省略时保留原附加域名，出现时整体替换，`[]` 清空。`affiliate`：省略时保留原规则，`null` 关闭 AFF，对象必须同时包含公开 HTTPS `url` 和不超过 4,000 字符的 `rule`。
+- 导入是**新增或局部更新**，不删除未列出的商家，保留禁用状态、别名、论坛账号、商品参数、来源绑定和历史活动；只更新出现的字段。名称变化会同步活动和套餐展示名并推进修订号，提交后热更新索引。
+- 文件内域名冲突、占用其他商家或来源授权域名、无效 AFF 规则会拒绝整份导入，不做部分写入。相同内容重复导入不写入、不推进版本也不增加审计。导出包含空 `hosts` 数组和 `affiliate: null`，可直接修改后回导。
 
 ### 可选：收信
 
