@@ -46,4 +46,6 @@ func RegisterRoute(base string, r *gin.Engine) {
 	admin.POST("", handler.Manage)
 	admin.GET("/sources", handler.ExportSources)
 	admin.POST("/sources", handler.ImportSources)
+	admin.GET("/merchants", handler.ExportMerchants)
+	admin.POST("/merchants", handler.ImportMerchants)
 }

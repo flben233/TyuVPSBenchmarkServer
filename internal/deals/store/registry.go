@@ -130,6 +130,47 @@ func (s *Store) ReplaceRegistry(ctx context.Context, actor int64, update Registr
 }
 
 /*
+ImportVendors
+@Description 在一个事务中批量保存导入的商家，同步活动展示名、推进修订号并写入一次审计。
+@Create OpenCode 2026-12-29
+@Param ctx context.Context 操作上下文
+@Param actor int64 执行导入的管理员 ID
+@Param vendors []model.Vendor 已校验的新增或更新商家
+@Param created int 新增商家数量
+@Param updated int 更新商家数量
+@Return err error 事务失败原因
+*/
+func (s *Store) ImportVendors(ctx context.Context, actor int64, vendors []model.Vendor, created, updated int) error {
+	if len(vendors) == 0 {
+		return nil
+	}
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		for _, v := range vendors {
+			// Save 保留调用方加载的完整档案，只更新本次导入涉及的列和标记。
+			if err := tx.Save(&v).Error; err != nil {
+				return err
+			}
+			if err := tx.Model(&model.Offer{}).Where("merchant_id = ?", v.ID).Update("merchant", v.Name).Error; err != nil {
+				return err
+			}
+			// 与单商家编辑一致，任何档案变更都推进活动修订号，使旧复查结果失效。
+			changes := map[string]any{"merchant": v.Name, "revision": gorm.Expr("revision + 1")}
+			if err := tx.Model(&model.Campaign{}).Where("merchant_id = ?", v.ID).Updates(changes).Error; err != nil {
+				return err
+			}
+		}
+		if err := reports.SyncMerchants(tx, "", ""); err != nil {
+			return err
+		}
+		if actor == 0 {
+			return nil
+		}
+		return tx.Create(&model.Audit{Actor: actor, Action: "import", Target: "merchants.json",
+			Detail: fmt.Sprintf("新增 %d 个，更新 %d 个", created, updated)}).Error
+	})
+}
+
+/*
 MarkVendorsMigrated
 @Description 所有历史关联提交成功后才设置标志，中断时仍可幂等重跑。
 @Create OpenCode 2026-12-14

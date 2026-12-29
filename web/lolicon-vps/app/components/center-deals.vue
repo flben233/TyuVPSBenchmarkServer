@@ -13,6 +13,8 @@ const campaignsURL = "/admin/deals/campaigns";
 const form = ref(null);
 const sourceFile = ref(null);
 const sourcesURL = "/admin/deals/sources";
+const merchantFile = ref(null);
+const merchantsURL = "/admin/deals/merchants";
 const effort = ref("default");
 const efforts = {
   default: "跟随部署配置", none: "关闭 (none)", minimal: "最低 (minimal)",
@@ -56,6 +58,46 @@ async function exportSources() {
     URL.revokeObjectURL(link.href);
   } catch {
     ElMessage.error("来源导出失败");
+  }
+}
+
+async function importMerchants(event) {
+  const file = event.target.files[0];
+  event.target.value = "";
+  if (!file) return;
+  if (file.size > 1024 * 1024) return ElMessage.error("商家文件不能超过 1 MiB");
+  try {
+    await ElMessageBox.confirm(
+      `用 ${file.name} 新增或更新商家配置？文件中已有商家只更新出现的字段，未列出的商家、禁用状态、别名和论坛账号等会保留。`,
+      "导入商家配置", { confirmButtonText: "导入商家", cancelButtonText: "取消" });
+  } catch { return; }
+  busy.value = true;
+  try {
+    const body = new FormData();
+    body.append("file", file);
+    const response = await fetchWithAuth(merchantsURL, { method: "POST", body });
+    const result = await response.json();
+    if (!response.ok || result.code !== 0) return ElMessage.error(result.message || "商家导入失败");
+    ElMessage.success("商家配置已更新");
+    await load();
+  } catch {
+    ElMessage.error("商家导入失败，请检查网络或登录状态");
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function exportMerchants() {
+  try {
+    const response = await fetchWithAuth(merchantsURL);
+    if (!response.ok) throw new Error();
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(await response.blob());
+    link.download = "merchants.json";
+    link.click();
+    URL.revokeObjectURL(link.href);
+  } catch {
+    ElMessage.error("商家导出失败");
   }
 }
 const states = {
@@ -221,7 +263,10 @@ onMounted(load);
         <center-deals-tasks />
       </el-collapse-item>
       <el-collapse-item title="商家注册表">
+        <input ref="merchantFile" type="file" accept=".json,application/json" hidden @change="importMerchants" />
         <el-button @click="form={action:'register'}">新增商家</el-button>
+        <el-button type="primary" @click="merchantFile.click()">上传 merchants.json</el-button>
+        <el-button @click="exportMerchants">导出商家</el-button>
         <el-table :data="data.merchants" row-key="ID">
           <el-table-column prop="Name" label="名称" />
           <el-table-column label="主域名 / 关联来源" min-width="160"><template #default="{row}">

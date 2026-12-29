@@ -120,6 +120,31 @@ Go 提供只读 Streamable HTTP MCP：`POST /internal/deals/mcp`。Python 使用
 
 示例仅配置 11 个公开来源。GreenCloud 的选择器只通过离线样本验证，实站曾返回 403。邮箱发件规则和 AFF 应按实际站点或账号配置。
 
+### 商家配置与导入
+
+`GET /api/admin/deals/merchants` 下载人工确认或编辑过的商家，`POST /api/admin/deals/merchants` 上传 `merchants.json`（管理员 Bearer 认证，`multipart/form-data` 的 `file`，最大 1 MiB）。顶层为 `merchants` 数组，每个商家只包含以下可移植字段：
+
+```json
+{
+  "merchants": [
+    {
+      "name": "示例云",
+      "host": "example.com",
+      "hosts": ["billing.example.com"],
+      "affiliate": {
+        "url": "https://example.com/aff/raw",
+        "rule": "把推广参数加入商品直链，保留原套餐、地区和账期。"
+      }
+    }
+  ]
+}
+```
+
+- `host` 必填，用于按官网注册域匹配已有商家（同站子域视为同一商家）；已有商家的主域名保持不变，声明的主域名属于同站其他子域时记入附加域名。新商家 ID 继续按注册域自动生成，并标记为人工确认。
+- `name`：新商家必填；已有商家省略时保留原名。`hosts`：省略时保留原附加域名，出现时整体替换，`[]` 清空。`affiliate`：省略时保留原规则，`null` 关闭 AFF，对象必须同时包含公开 HTTPS `url` 和不超过 4,000 字符的 `rule`。
+- 导入是**新增或局部更新**，不删除未列出的商家，保留禁用状态、别名、论坛账号、商品参数、来源绑定和历史活动；只更新出现的字段。名称变化会同步活动和套餐展示名并推进修订号，提交后热更新索引。
+- 文件内域名冲突、占用其他商家或来源授权域名、无效 AFF 规则会拒绝整份导入，不做部分写入。相同内容重复导入不写入、不推进版本也不增加审计。导出包含空 `hosts` 数组和 `affiliate: null`，可直接修改后回导。
+
 ### 可选：收信
 
 在部署环境配置 `DEALS_IMAP_ADDR`（如 `imap.example.org:993`）、`DEALS_IMAP_USER`、`DEALS_IMAP_PASSWORD`（应用密码）、`DEALS_IMAP_FOLDER`（默认 `INBOX`）和 `DEALS_IMAP_AUTHSERV`（收件服务生成的第一条 `Authentication-Results` 中分号前的认证服务器 ID）。收件服务应覆盖伪造的同名认证头。在自定义清单的 `sources` 数组追加以下形式的来源，替换为确切的订阅发件地址：
