@@ -95,7 +95,7 @@ func TestDealsRegistryUpload(t *testing.T) {
 		return serve(user, req, want)
 	}
 	const empty = `{"merchants":[],"sources":[]}`
-	const initial = `{"merchants":[{"id":"shop","name":"Shop","hosts":["shop.test"]}],"sources":[{"kind":"page","id":"sale","name":"Sale","url":"https://shop.test/","merchant":"shop","item_selector":".card","browser":true,"views":{"annual":"button.year"},"workflow":"annual"}]}`
+	const initial = `{"merchants":[{"id":"shop","name":"Shop","hosts":["shop.test"]}],"sources":[{"kind":"page","id":"sale","name":"Sale","url":"https://shop.test/","merchant":"shop","item_selector":".card","index_url":"https://shop.test/","browser":true,"cart":true,"views":{"annual":"button.year"},"workflow":"annual"}]}`
 	call(11, "", 403)
 	call(11, initial, 403)
 	start, err := service.ParseSettings([]byte(call(22, "", 200)))
@@ -106,6 +106,11 @@ func TestDealsRegistryUpload(t *testing.T) {
 	saved := call(22, "", 200)
 	if strings.Contains(saved, `"merchants"`) || strings.Contains(saved, `"merchant"`) {
 		t.Fatalf("legacy merchant configuration leaked into export: %s", saved)
+	}
+	for _, legacy := range []string{`"index_url"`, `"browser"`, `"cart"`, `"views"`, "button.year"} {
+		if strings.Contains(saved, legacy) {
+			t.Fatalf("legacy source field %s leaked into export: %s", legacy, saved)
+		}
 	}
 	ctx := context.Background()
 	setEffort := func(user int64, effort string, want int) {
@@ -144,8 +149,8 @@ func TestDealsRegistryUpload(t *testing.T) {
 	if err = service.InitializeDeals(""); err != nil {
 		t.Fatal(err)
 	}
-	if got := call(22, "", 200); got != saved || !strings.Contains(got, "button.year") {
-		t.Fatalf("lost persisted registry: %s", got)
+	if got := call(22, "", 200); got != saved || strings.Contains(got, "button.year") {
+		t.Fatalf("lost or exposed legacy registry: %s", got)
 	}
 	overview, err := service.AdminOverview(ctx)
 	if err != nil || overview.ReasoningEffort != "max" || len(overview.Merchants) != 2 || len(overview.Sources) != 1 || !overview.Sources[0].State.Disabled || overview.Sources[0].Pending != 1 {
@@ -272,6 +277,41 @@ func TestDealsRegistryUpload(t *testing.T) {
 	var promoted model.Vendor
 	if err := db.Where("host = ?", "promote.test").First(&promoted).Error; err != nil || !promoted.Managed || !promoted.Manual {
 		t.Fatalf("promotion failed: %+v %v", promoted, err)
+	}
+}
+
+/*
+TestDealsSourceLegacyCleanup
+@Description 旧导出字段导入时忽略且不再导出，RSS 旧选择器清空，页面选择器保留。
+@Create OpenCode 2026-12-22
+@Param t *testing.T 测试上下文
+*/
+func TestDealsSourceLegacyCleanup(t *testing.T) {
+	raw := `{"sources":[` +
+		`{"id":"news","kind":"rss","name":"News","url":"https://news.test/feed","hosts":["www.news.test"],"content_selector":".post","item_selector":"a","index_url":"https://news.test/","browser":true,"cart":true,"views":{"annual":"button.year"},"workflow":"extract"},` +
+		`{"id":"sale","kind":"page","name":"Sale","url":"https://shop.test/sale","content_selector":"#plans","item_selector":".card"}]}`
+	settings, err := service.ParseSettings([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, legacy := range []string{`"index_url"`, `"browser"`, `"cart"`, `"views"`, "button.year"} {
+		if strings.Contains(string(encoded), legacy) {
+			t.Fatalf("legacy field %s leaked into export: %s", legacy, encoded)
+		}
+	}
+	if settings.Sources[0].ContentSelector != "" || settings.Sources[0].ItemSelector != "" {
+		t.Fatalf("RSS selectors kept: %+v", settings.Sources[0])
+	}
+	if settings.Sources[1].ContentSelector != "#plans" || settings.Sources[1].ItemSelector != ".card" {
+		t.Fatalf("page selectors lost: %+v", settings.Sources[1])
+	}
+	// 旧字段被容忍，但其他未知字段仍需严格拒绝。
+	if _, err := service.ParseSettings([]byte(strings.Replace(raw, `"content_selector":".post"`, `"contentselector":".post"`, 1))); err == nil {
+		t.Fatal("accepted unknown source field")
 	}
 }
 

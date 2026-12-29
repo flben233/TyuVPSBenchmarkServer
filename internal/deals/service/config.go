@@ -27,27 +27,52 @@ type Settings struct {
 
 // Source 一条发现入口及其提取和访问约束。
 type Source struct {
-	ID              string            `json:"id"`                      // 记录标识
-	Name            string            `json:"name"`                    // 展示名称
-	Kind            string            `json:"kind"`                    // 来源类别
-	URL             string            `json:"url"`                     // 公开来源链接
-	Merchant        string            `json:"merchant,omitempty"`      // 兼容旧清单；新清单加载后按域名解析
-	OfficialHost    string            `json:"official_host,omitempty"` // 经管理员确认的渠道官网；独立于采集域名
-	Forum           string            `json:"forum"`                   // 跨订阅共用的论坛标识
-	Categories      []string          `json:"categories,omitempty"`    // RSS/Atom 条目分类白名单，空配置不过滤
-	Hosts           []string          `json:"hosts"`                   // 允许访问的域名
-	Interval        string            `json:"interval"`                // 独立轮询时长
-	ContentSelector string            `json:"content_selector"`        // 商品区域或单条 Telegram 内容
-	ItemSelector    string            `json:"item_selector"`           // 区域内的套餐卡、列表链接或 Telegram 消息容器
-	IndexURL        string            `json:"index_url,omitempty"`     // 仅兼容旧订阅，不抓取索引
-	Workflow        string            `json:"workflow"`                // 运营者维护的来源 Skill 正文
-	CampaignName    string            `json:"campaign_name,omitempty"` // 单活动官网页的固定名称，跨来源引用该页时共用
-	Browser         bool              `json:"browser,omitempty"`       // 旧清单渲染偏好，不控制浏览器权限
-	Cart            bool              `json:"cart,omitempty"`          // 兼容历史清单，不控制验券
-	Images          []string          `json:"image_hosts"`             // 允许加载图片的附加域名
-	Senders         []string          `json:"senders"`                 // 邮件来源的精确发件地址
-	Views           map[string]string `json:"views"`                   // 仅兼容已保存的来源清单，不向 MCP 提供点击选择器
-	MaxFetch        int               `json:"max_fetch"`               // 跟进链接的数量上限
+	ID              string   `json:"id"`                         // 记录标识
+	Name            string   `json:"name"`                       // 展示名称
+	Kind            string   `json:"kind"`                       // 来源类别
+	URL             string   `json:"url"`                        // 公开来源链接
+	Merchant        string   `json:"merchant,omitempty"`         // 兼容旧清单；新清单加载后按域名解析
+	OfficialHost    string   `json:"official_host,omitempty"`    // 经管理员确认的渠道官网；独立于采集域名
+	Forum           string   `json:"forum,omitempty"`            // 跨订阅共用的论坛标识
+	Categories      []string `json:"categories,omitempty"`       // RSS/Atom 条目分类白名单，空配置不过滤
+	Hosts           []string `json:"hosts,omitempty"`            // 允许访问的域名
+	Interval        string   `json:"interval,omitempty"`         // 独立轮询时长
+	ContentSelector string   `json:"content_selector,omitempty"` // 商品区域或单条 Telegram 内容
+	ItemSelector    string   `json:"item_selector,omitempty"`    // 区域内的套餐卡、列表链接或 Telegram 消息容器
+	Workflow        string   `json:"workflow"`                   // 运营者维护的来源 Skill 正文
+	CampaignName    string   `json:"campaign_name,omitempty"`    // 单活动官网页的固定名称，跨来源引用该页时共用
+	Images          []string `json:"image_hosts,omitempty"`      // 允许加载图片的附加域名
+	Senders         []string `json:"senders,omitempty"`          // 邮件来源的精确发件地址
+	MaxFetch        int      `json:"max_fetch,omitempty"`        // 跟进链接的数量上限
+}
+
+// legacySourceFields 是旧版本导出文件中已废弃的来源字段，仅在导入时忽略。
+var legacySourceFields = []string{"index_url", "browser", "cart", "views"}
+
+/*
+UnmarshalJSON
+@Description 解码来源并忽略历史清单中的废弃字段，其余未知字段仍严格拒绝。
+@Create OpenCode 2026-12-22
+@Param data []byte 来源对象的 JSON 原文
+@Return err error 解码错误
+*/
+func (source *Source) UnmarshalJSON(data []byte) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	// 删除已废弃字段后再走严格解码，确保旧导出文件可用且拼错字段仍会报错。
+	for _, field := range legacySourceFields {
+		delete(fields, field)
+	}
+	clean, err := json.Marshal(fields)
+	if err != nil {
+		return err
+	}
+	type plain Source
+	decoder := json.NewDecoder(bytes.NewReader(clean))
+	decoder.DisallowUnknownFields()
+	return decoder.Decode((*plain)(source))
 }
 
 // Merchant 人工确认的商家身份、域名及推广规则。
@@ -106,7 +131,28 @@ func ParseSettings(data []byte) (Settings, error) {
 	if settings.Sources == nil {
 		return Settings{}, fmt.Errorf("必须包含 sources 数组")
 	}
-	return settings, settings.validate()
+	if err := settings.validate(); err != nil {
+		return Settings{}, err
+	}
+	return settings.normalize(), nil
+}
+
+/*
+normalize
+@Description 清理来源中不适用于当前类型的旧配置值，避免再次存储或导出。
+@Create OpenCode 2026-12-22
+@Return settings Settings 规范化后的设置副本
+*/
+func (settings Settings) normalize() Settings {
+	sources := slices.Clone(settings.Sources)
+	for i := range sources {
+		// RSS/Atom 直接解析订阅全文，不使用旧的正文或列表选择器。
+		if sources[i].Kind == "rss" || sources[i].Kind == "forum" {
+			sources[i].ContentSelector, sources[i].ItemSelector = "", ""
+		}
+	}
+	settings.Sources = sources
+	return settings
 }
 
 /*
@@ -216,7 +262,7 @@ func (s Source) validateAuthority() error {
 
 /*
 validateWorkflow
-@Description 核对采集预算、入口、轮询间隔及旧浏览器视图约束。
+@Description 核对采集预算、轮询间隔及图片域名约束。
 @Create OpenCode 2026-12-14
 @Return err error 采集配置错误
 */
@@ -235,14 +281,9 @@ func (source Source) validateWorkflow() error {
 			return fmt.Errorf("invalid host %q for source %q", host, source.ID)
 		}
 	}
-	// 工作流最终作为 Skill 发送。旧 views 字段仍可往返导入，但不会自动触发浏览器操作。
-	if len(source.Workflow) > 16000 || len(source.Views) > 15 {
+	// 工作流最终作为 Skill 发送，限制正文长度避免超出模型上下文。
+	if len(source.Workflow) > 16000 {
 		return fmt.Errorf("workflow too large for %s", source.ID)
-	}
-	for name, selector := range source.Views {
-		if name == "" || name == "cart" || name == "default" || len(name) > 160 || len(selector) > 300 || strings.TrimSpace(selector) == "" {
-			return fmt.Errorf("invalid browser view for %s", source.ID)
-		}
 	}
 	return nil
 }
