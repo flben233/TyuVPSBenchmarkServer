@@ -1,6 +1,28 @@
 <script setup>
-  const activePath = computed(() => {
-    return useRoute().path;
+  const route = useRoute();
+  const activePath = computed(() => route.path);
+  const site = useSiteConfig();
+  const canonical = computed(() => new URL(canonicalPath(route), site.url).href);
+  const image = new URL("/logo-full.png", site.url).href;
+  useHead(() => ({ link: [{ rel: "canonical", href: canonical.value }] }));
+  useSeoMeta({ ogUrl: canonical, ogImage: image, ogSiteName: "Lolicon VPS", twitterCard: "summary", twitterImage: image });
+  const tools = {
+    "/tools/ipquery": "IP 查询",
+    "/tools/traceroute": "路由追踪",
+    "/tools/whois": "WHOIS 查询",
+    "/looking-glass": "Looking Glass",
+  };
+  usePageSchema((url, absolute) => {
+    const name = tools[route.path];
+    if (name) return [
+      { "@type": "WebApplication", name, url, applicationCategory: "UtilitiesApplication", operatingSystem: "Web" },
+      breadcrumbs(absolute, [[name, route.path]]),
+    ];
+    if (route.path !== "/") return [];
+    return [
+      { "@type": "Organization", "@id": absolute("/#organization"), name: "Lolicon VPS", url: absolute("/"), logo: image },
+      { "@type": "WebSite", name: "Lolicon VPS", url: absolute("/"), inLanguage: "zh-CN", publisher: { "@id": absolute("/#organization") } },
+    ];
   });
   const excludePaths = ["/slide/", "/inspector"];
 

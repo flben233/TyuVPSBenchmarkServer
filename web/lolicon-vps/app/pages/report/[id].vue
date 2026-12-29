@@ -2,23 +2,19 @@
 import MonitorWidget from "~/components/monitor-widget.vue";
 
 const route = useRoute();
-const { getReportDetails } = useReport();
 const { getStatistics } = useMonitor();
 const reportId = route.params.id;
 
-const report = ref(null);
-const resp = await getReportDetails(reportId);
-let data = { data: null };
-if (resp.data.value && resp.data.value.code === 0) {
-  data = resp.data.value;
-}
+const report = shallowRef(await usePublicPage("/report/data/details", { id: reportId, images: "links" }));
+const merchant = report.value.merchant;
+const summary = reportSummary(report.value);
 
 // Dynamic metadata based on report data
 const reportTitle = computed(
   () => report.value?.title || `测试报告 #${reportId}`,
 );
 const reportDescription = computed(() => {
-  if (!report.value) return "VPS性能测试报告详情";
+  if (summary) return summary;
   return `${report.value.title || `测试报告 #${reportId}`} - 查看详细的VPS性能测试数据，包括CPU、内存、磁盘、网络速度、回程路由、流媒体解锁等信息`;
 });
 
@@ -43,7 +39,15 @@ useHead({
 const speedTestLabels = ["大陆三网多线程", "大陆三网单线程", "国际方向多线程"];
 const diskLabels = ["测试项目", "读速度 (MB/s)", "写速度 (MB/s)"];
 const monitorData = ref(null);
-report.value = data.data;
+usePageSchema((url, absolute) => [
+  { "@type": "Article", headline: reportTitle.value, description: reportDescription.value,
+    mainEntityOfPage: url, datePublished: report.value.created_at, dateModified: report.value.updated_at,
+    publisher: { "@type": "Organization", name: "Lolicon VPS", url: absolute("/") },
+    ...(merchant && { about: { "@type": "Organization", name: merchant.name, url: `https://${merchant.host}/` } }),
+  },
+  breadcrumbs(absolute, [["测试记录", "/?tab=reports"], [reportTitle.value, `/report/${reportId}`]]),
+]);
+useSeoMeta({ articlePublishedTime: report.value.created_at, articleModifiedTime: report.value.updated_at });
 
 let intervalId;
 onMounted(async () => {
@@ -63,7 +67,7 @@ onUnmounted(() => {
 
 const formatDate = (dateStr) => {
   if (!dateStr) return "N/A";
-  return new Date(dateStr).toLocaleString("zh-CN");
+  return new Date(dateStr).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai" });
 };
 
 const getStatusColor = (status) => {
@@ -129,6 +133,7 @@ const goBack = () => {
         <el-button @click="goBack" style="margin-bottom: 16px">
           ← 返回
         </el-button>
+        <NuxtLink class="content-link" to="/?tab=reports" style="margin-left:12px">测试记录</NuxtLink>
       </el-col>
     </el-row>
 
@@ -145,8 +150,11 @@ const goBack = () => {
             >更新时间: {{ formatDate(report.updated_at) }}</el-tag
           >
         </div>
-        <div v-if="report.link" class="report-link">
-          <el-link :href="report.link" target="_blank" type="primary">
+        <p v-if="summary" class="test-summary">{{ summary }}</p>
+        <div v-if="report.link || merchant" class="report-link catalog-meta">
+          <NuxtLink v-if="merchant" class="content-link" :to="`/merchant/${merchant.host}`">{{ merchant.name }} 优惠与实测</NuxtLink>
+          <NuxtLink v-if="merchant?.report_count > 1" class="content-link" :to="`/merchant/${merchant.host}#reports`">其他实测（{{ merchant.report_count - 1 }}）</NuxtLink>
+          <el-link v-if="report.link" :href="report.link" target="_blank" rel="sponsored noopener" type="primary">
             商家链接
           </el-link>
         </div>
@@ -681,7 +689,8 @@ const goBack = () => {
           <h3>全国 Ping</h3>
           <img
             :src="report.itdog.ping"
-            alt="Ping Result"
+            loading="lazy" decoding="async"
+            :alt="`${reportTitle} Ping 测试结果`"
             style="max-width: 100%"
           />
         </div>
@@ -694,18 +703,18 @@ const goBack = () => {
             style="margin-bottom: 16px"
           >
             <h4>路由 {{ index + 1 }}</h4>
-            <img :src="routeImg" alt="Route Result" style="max-width: 100%" />
+            <img :src="routeImg" :alt="`${reportTitle} 去程路由 ${index + 1}`" loading="lazy" decoding="async" style="max-width: 100%" />
           </div>
         </div>
       </div>
+      <RelatedDeals v-if="merchant" :merchant-id="merchant.id" />
     </div>
-
-    <el-empty v-else description="未找到报告数据" />
   </div>
 </template>
 
 <style scoped>
 #report-root {
+  min-width: 0;
   padding: 16px;
   box-sizing: border-box;
   overflow-x: hidden;
@@ -715,15 +724,26 @@ const goBack = () => {
 #report-header {
   margin-bottom: 16px;
 }
+.test-summary {
+  padding: 12px 16px;
+  border-left: 3px solid var(--el-color-primary);
+  line-height: 1.8;
+  background: var(--el-color-primary-light-9);
+  overflow-wrap: anywhere;
+}
 
 #report-header h1 {
-  font-size: 32px;
+  font-size: clamp(24px, 4vw, 32px);
+  overflow-wrap: anywhere;
   font-weight: 600;
   margin: 0 0 16px 0;
   color: #303133;
 }
 
 .report-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 0;
   margin-bottom: 12px;
 }
 
@@ -825,7 +845,7 @@ const goBack = () => {
 
 .card-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(350px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(350px, 100%), 1fr));
   gap: 16px;
 }
 
@@ -851,6 +871,8 @@ const goBack = () => {
 :deep(.el-descriptions__label) {
   font-weight: 600;
 }
+:deep(.el-descriptions__body) { overflow-x: auto; }
+:deep(.el-descriptions__content) { overflow-wrap: anywhere; }
 
 :deep(.el-statistic__head) {
   font-size: 14px;

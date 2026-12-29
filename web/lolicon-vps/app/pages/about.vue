@@ -1,12 +1,14 @@
 <script setup>
-useHead({
-  title: '关于 - Lolicon VPS',
+const description = "了解 Lolicon VPS 的作者、VPS 实测与优惠信息服务。";
+useSeoMeta({
+  title: "关于 - Lolicon VPS", description,
+  ogTitle: "关于 - Lolicon VPS", ogDescription: description, ogType: "website",
 });
 </script>
 
 <template>
   <div id="about-root">
-    <div id="about-title">关于</div>
+    <h1 id="about-title">关于</h1>
 
     <el-card shadow="never" class="about-section">
       <template #header>作者信息</template>

@@ -18,6 +18,19 @@ services:
       - GIN_MODE=release
       - TZ=Asia/Shanghai
       - SERVER_STATUS_IFACE=eth0
+      - DEALS_ENABLED=${DEALS_ENABLED:-0}
+      - DEALS_UPDATE_INTERVAL=${DEALS_UPDATE_INTERVAL:-30m}
+      - DEALS_RECHECK_INTERVAL=${DEALS_RECHECK_INTERVAL:-6h}
+      - DEALS_HIDE_AFTER=${DEALS_HIDE_AFTER:-168h}
+      - DEALS_DAILY_TOKENS=${DEALS_DAILY_TOKENS:-0}
+      - DEALS_NOTIFY_URL=${DEALS_NOTIFY_URL:-}
+      - DEALS_IMAP_ADDR=${DEALS_IMAP_ADDR:-}
+      - DEALS_IMAP_USER=${DEALS_IMAP_USER:-}
+      - DEALS_IMAP_PASSWORD=${DEALS_IMAP_PASSWORD:-}
+      - DEALS_IMAP_FOLDER=${DEALS_IMAP_FOLDER:-INBOX}
+      - DEALS_IMAP_AUTHSERV=${DEALS_IMAP_AUTHSERV:-}
+      - DEALS_LLM_URL=${DEALS_LLM_URL:-http://llm:18000}
+      - DEALS_INTERNAL_TOKEN=${DEALS_INTERNAL_TOKEN:-}
       - QUESTDB_HOST=
       - QUESTDB_HTTP_PORT=
       - QUESTDB_PG_PORT=
@@ -83,12 +96,31 @@ services:
       - "127.0.0.1:18000:18000"
     volumes:
       - ./llm/apis.json:/app/apis.json
+      - ./llm/data:/app/data
+      - ${DEALS_MCP_FILE:-./llm/deals-mcp.example.json}:/app/deals-mcp.json:ro
     environment:
       - MCP_SERVER_URL=http://host.docker.internal:19000
       - REDIS_URL=redis://redis:6379/0
       - REDIS_PASS=
       - FREE_API_DAILY_LIMIT=20
       - APIS_CONFIG_PATH=apis.json
+      - DEALS_LLM_BASE_URL=${DEALS_LLM_BASE_URL:-}
+      - DEALS_LLM_API_KEY=${DEALS_LLM_API_KEY:-}
+      - DEALS_LLM_MODEL=${DEALS_LLM_MODEL:-}
+      - DEALS_LLM_STREAM=${DEALS_LLM_STREAM:-0}
+      - DEALS_LLM_REASONING_EFFORT=${DEALS_LLM_REASONING_EFFORT:-}
+      - DEALS_EXTRACT_TEXT_ONLY=${DEALS_EXTRACT_TEXT_ONLY:-0}
+      - DEALS_MCP_CONFIG_PATH=/app/deals-mcp.json
+      - DEALS_CATALOG_MCP_URL=${DEALS_CATALOG_MCP_URL:-http://backend:12345/internal/deals/mcp}
+      - DEALS_FETCH_MCP_URL=${DEALS_FETCH_MCP_URL:-}
+      - DEALS_FETCH_MCP_TOKEN=${DEALS_FETCH_MCP_TOKEN:-}
+      - DEALS_PLAYWRIGHT_MCP_URL=${DEALS_PLAYWRIGHT_MCP_URL:-}
+      - DEALS_PLAYWRIGHT_MCP_TOKEN=${DEALS_PLAYWRIGHT_MCP_TOKEN:-}
+      - DEALS_AGENT_TIMEOUT=${DEALS_AGENT_TIMEOUT:-600}
+      - DEALS_AGENT_TOKENS=${DEALS_AGENT_TOKENS:-0}
+      - DEALS_AGENT_CONCURRENCY=${DEALS_AGENT_CONCURRENCY:-2}
+      - DEALS_DAILY_TOKENS=${DEALS_DAILY_TOKENS:-0}
+      - DEALS_INTERNAL_TOKEN=${DEALS_INTERNAL_TOKEN:-}
       - TZ=Asia/Shanghai
     depends_on:
       - redis
@@ -100,7 +132,7 @@ services:
     ports:
       - "3000:3000"
     environment:
-      - NUXT_SITE_URL=https://vps.lolicon.llc
+      - NUXT_SITE_URL=https://lolicon.llc
       - NUXT_SITE_NAME=Lolicon VPS
       - NUXT_BACKEND_URL=http://backend:12345/api
       - NUXT_PUBLIC_GITHUB_CLIENT_ID=${NUXT_PUBLIC_GITHUB_CLIENT_ID:-}

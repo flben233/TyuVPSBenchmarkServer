@@ -19,6 +19,7 @@ func RegisterRoute(base string, r *gin.Engine) {
 		reportAPI := r.Group(base + "/data")
 		reportAPI.GET("/list", handler.ListReports)
 		reportAPI.GET("/details", handler.GetReportDetails)
+		reportAPI.GET("/image", handler.GetReportImage)
 		reportAPI.POST("/search", handler.SearchReports)
 		reportAPI.GET("/media-names", handler.GetAllMediaNames)
 		reportAPI.GET("/virtualizations", handler.GetAllVirtualizations)

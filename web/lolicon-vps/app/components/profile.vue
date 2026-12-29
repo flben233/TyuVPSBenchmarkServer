@@ -16,7 +16,7 @@
           <img src="/bilibili-mark.svg" alt="Bilibili Icon" class="a-icon" />
           <div style="font-size: 13px">Bilibili</div>
         </el-link>
-        <el-link :underline="'never'" @click="useRouter().push('/about')">
+        <el-link :underline="'never'" href="/about">
           <el-icon><InfoFilled /></el-icon>
           <div style="font-size: 12px; margin-left: 1px">关于本站</div>
         </el-link>

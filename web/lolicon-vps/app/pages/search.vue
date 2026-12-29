@@ -196,10 +196,6 @@ watch(page, async (newPage) => {
   await handleSearch(false); // Don't reset page when pagination triggers
 });
 
-// Navigate to detail
-const gotoDetail = (reportId) => {
-  useRouter().push(`/report/${reportId}`);
-};
 </script>
 
 <template>
@@ -529,10 +525,12 @@ const gotoDetail = (reportId) => {
                   :key="report.id"
                   shadow="never"
                   class="report-item"
-                  @click="gotoDetail(report.id)"
+                  tag="article"
                 >
-                  <div class="report-item-header">{{ report.name }}</div>
-                  <div>创建时间: {{ report.date }}</div>
+                  <NuxtLink :to="`/report/${report.id}`" class="plain-link" style="display:block">
+                    <div class="report-item-header">{{ report.name }}</div>
+                    <div>创建时间: {{ report.date }}</div>
+                  </NuxtLink>
                 </el-card>
                 <reactive-pagination
                   v-if="total > 0"

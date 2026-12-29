@@ -1,0 +1,70 @@
+package service
+
+import (
+	"net/url"
+	"regexp"
+	"slices"
+	"strings"
+)
+
+// 参数名只用于提取原链接中存在的公开标识，不能据此拼接购物车或推断实际账期。
+// 保留 pid 在默认列表中的优先级，让存量套餐继续使用同一商品键和比价历史。
+var productKeys = []string{"pid", "product_id", "product", "plan_id", "sku"}
+var productValue = regexp.MustCompile(`^[a-zA-Z0-9_.-]{1,128}$`)
+var privateParam = regexp.MustCompile(`(?i)token|session|password|email|user|customer|account|recipient|subscriber|contact|auth|track|utm_|click|affiliate|^(?:aff|ref|uid|sid|cid)$|secret|signature`)
+
+/*
+DirectProductURL
+@Description 从已观察到的原商品链接剔除推广和跟踪参数，保留实际配置选项。
+@Create OpenCode 2026-12-13
+@Param raw string 原始购买链接
+@Return direct string 供复查使用的直链
+*/
+func DirectProductURL(raw string) string {
+	u, valid := publicURL(raw)
+	if !valid {
+		return ""
+	}
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return ""
+	}
+	for k := range q {
+		if privateParam.MatchString(k) {
+			q.Del(k)
+		}
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+/*
+productID
+@Description 优先使用明确的商品参数，再用有证据的 SKU 或独立详情页。无法区分时由调用方按套餐名称归并。
+@Create OpenCode 2026-12-13
+@Param raw string 已在文档中核实的地址
+@Param sku string 经核实的商品编号
+@Param evidence string 原活动页，不能作为所有卡片的共同商品 ID
+@Return id string 商家内的稳定标识
+*/
+func (m Merchant) productID(raw, sku, evidence string) string {
+	u, ok := publicURL(DirectProductURL(raw))
+	if ok {
+		keys := m.ProductParams
+		q := u.Query()
+		for _, k := range slices.Concat(keys, productKeys) {
+			if v := q[k]; len(v) == 1 && productValue.MatchString(v[0]) && !privateParam.MatchString(k) {
+				return k + ":" + labelKey(v[0])
+			}
+		}
+	}
+	if sku != "" {
+		return "sku:" + labelKey(sku)
+	}
+	// 不用带未知查询参数的地址或共享购物车页面做商品身份。
+	if ok && u.RawQuery == "" && u.Fragment == "" &&
+		strings.Contains(strings.Trim(u.Path, "/"), "/") && canonicalURL(u.String()) != canonicalURL(evidence) {
+		return "url:" + hashText(u.Host, strings.TrimRight(u.Path, "/"))
+	}
+	return ""
+}

@@ -48,8 +48,15 @@ node_modules/
 .ace-tool/
 .claude/
 .omc/
+.memory/
 AGENT.md
 AGENTS.md
+MEMORY.md
 
 config.json
 /llm/apis.json
+deals-mcp.json
+.opencode/
+.superpowers/
+.zvec-grep/
+.ssh/

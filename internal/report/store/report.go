@@ -11,22 +11,24 @@ import (
 )
 
 type benchmarkResult struct {
-	ID        uint      `gorm:"primaryKey"`
-	ReportID  string    `gorm:"uniqueIndex;size:255"`
-	Title     string    `gorm:"size:500"`
-	Time      time.Time `gorm:"index:,sort:desc"`
-	Link      string    `gorm:"size:1000"`
-	SpdTest   common.JSONField[[]model.SpeedtestResults]
-	ECS       common.JSONField[model.ECSResult]
-	Media     common.JSONField[model.MediaResults]
-	BestTrace common.JSONField[[]model.BestTraceResult]
-	Itdog     common.JSONField[model.ItdogResult]
-	Disk      common.JSONField[model.TyuDiskResult]
-	IPQuality common.JSONField[model.IPQualityResult]
-	MonitorID *int64 `gorm:"size:255"` // Optional monitor ID for association
-	OtherInfo string `gorm:"size:4096"`
-	CreatedAt time.Time
-	UpdatedAt time.Time
+	ID             uint      `gorm:"primaryKey"`
+	ReportID       string    `gorm:"uniqueIndex;size:255"`
+	Title          string    `gorm:"size:500"`
+	Time           time.Time `gorm:"index:,sort:desc"`
+	Link           string    `gorm:"size:1000"`
+	SpdTest        common.JSONField[[]model.SpeedtestResults]
+	ECS            common.JSONField[model.ECSResult]
+	Media          common.JSONField[model.MediaResults]
+	BestTrace      common.JSONField[[]model.BestTraceResult]
+	Itdog          common.JSONField[model.ItdogResult]
+	Disk           common.JSONField[model.TyuDiskResult]
+	IPQuality      common.JSONField[model.IPQualityResult]
+	MonitorID      *int64 `gorm:"size:255"` // Optional monitor ID for association
+	OtherInfo      string `gorm:"size:4096"`
+	MerchantID     string `gorm:"index"`
+	MerchantManual bool   `gorm:"not null;default:false"`
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
 }
 
 var db *gorm.DB
@@ -61,49 +63,71 @@ func InitReportStore(dbPath string) error {
 func modelToDBModel(report *model.BenchmarkResult) *benchmarkResult {
 	reportTime, _ := time.Parse("2006-01-02 15:04:05", report.Time)
 	return &benchmarkResult{
-		ReportID:  report.ReportID,
-		Title:     report.Title,
-		Time:      reportTime,
-		Link:      report.Link,
-		SpdTest:   *common.NewJSONField(&report.SpdTest),
-		ECS:       *common.NewJSONField(report.ECS),
-		Media:     *common.NewJSONField(report.Media),
-		BestTrace: *common.NewJSONField(&report.BestTrace),
-		Itdog:     *common.NewJSONField(report.Itdog),
-		Disk:      *common.NewJSONField(report.Disk),
-		IPQuality: *common.NewJSONField(report.IPQuality),
-		MonitorID: report.MonitorID,
-		OtherInfo: report.OtherInfo,
-		CreatedAt: report.CreatedAt,
-		UpdatedAt: report.UpdatedAt,
+		ReportID:       report.ReportID,
+		Title:          report.Title,
+		Time:           reportTime,
+		Link:           report.Link,
+		SpdTest:        *common.NewJSONField(&report.SpdTest),
+		ECS:            *common.NewJSONField(report.ECS),
+		Media:          *common.NewJSONField(report.Media),
+		BestTrace:      *common.NewJSONField(&report.BestTrace),
+		Itdog:          *common.NewJSONField(report.Itdog),
+		Disk:           *common.NewJSONField(report.Disk),
+		IPQuality:      *common.NewJSONField(report.IPQuality),
+		MonitorID:      report.MonitorID,
+		OtherInfo:      report.OtherInfo,
+		MerchantID:     report.MerchantID,
+		MerchantManual: report.MerchantManual,
+		CreatedAt:      report.CreatedAt,
+		UpdatedAt:      report.UpdatedAt,
 	}
 }
 
 func dbModelToModel(dbModel *benchmarkResult) *model.BenchmarkResult {
 	reportTime := dbModel.Time.Format("2006-01-02 15:04:05")
 	return &model.BenchmarkResult{
-		ReportID:  dbModel.ReportID,
-		Title:     dbModel.Title,
-		Time:      reportTime,
-		Link:      dbModel.Link,
-		SpdTest:   *dbModel.SpdTest.GetValue(),
-		ECS:       dbModel.ECS.GetValue(),
-		Media:     dbModel.Media.GetValue(),
-		BestTrace: *dbModel.BestTrace.GetValue(),
-		Itdog:     dbModel.Itdog.GetValue(),
-		Disk:      dbModel.Disk.GetValue(),
-		IPQuality: dbModel.IPQuality.GetValue(),
-		MonitorID: dbModel.MonitorID,
-		OtherInfo: dbModel.OtherInfo,
-		CreatedAt: dbModel.CreatedAt,
-		UpdatedAt: dbModel.UpdatedAt,
+		ReportID:       dbModel.ReportID,
+		Title:          dbModel.Title,
+		Time:           reportTime,
+		Link:           dbModel.Link,
+		SpdTest:        sliceValue(dbModel.SpdTest),
+		ECS:            dbModel.ECS.GetValue(),
+		Media:          dbModel.Media.GetValue(),
+		BestTrace:      sliceValue(dbModel.BestTrace),
+		Itdog:          dbModel.Itdog.GetValue(),
+		Disk:           dbModel.Disk.GetValue(),
+		IPQuality:      dbModel.IPQuality.GetValue(),
+		MonitorID:      dbModel.MonitorID,
+		OtherInfo:      dbModel.OtherInfo,
+		MerchantID:     dbModel.MerchantID,
+		MerchantManual: dbModel.MerchantManual,
+		CreatedAt:      dbModel.CreatedAt,
+		UpdatedAt:      dbModel.UpdatedAt,
 	}
+}
+
+func sliceValue[T any](field common.JSONField[[]T]) []T {
+	if v := field.GetValue(); v != nil {
+		return *v
+	}
+	return nil
+}
+
+func ReportImages(ctx context.Context, id string) (*model.ItdogResult, error) {
+	row, err := benchmarkResults.Select("itdog").Where("report_id = ?", id).First(ctx)
+	return row.Itdog.GetValue(), err
 }
 
 // SaveReport saves a new benchmark report to database
 func SaveReport(report *model.BenchmarkResult, mi []model.MediaIndex, si []model.SpeedtestIndex, ei *model.InfoIndex, bi []model.BacktraceIndex) error {
 	ctx := context.Background()
-	err := benchmarkResults.Create(ctx, modelToDBModel(report))
+	err := db.Transaction(func(tx *gorm.DB) error {
+		row := modelToDBModel(report)
+		if err := resolveMerchant(tx, row); err != nil {
+			return err
+		}
+		return tx.Create(row).Error
+	})
 	for _, m := range mi {
 		if err == nil {
 			err = mediaIndex.Create(ctx, &m)
@@ -171,14 +195,14 @@ func ListReports(page, pageSize int) ([]model.BenchmarkResult, int64, error) {
 	offset := (page - 1) * pageSize
 
 	// Get paginated results
-	dbResults, err := benchmarkResults.Order("time DESC").Offset(offset).Limit(pageSize).Find(ctx)
+	dbResults, err := benchmarkResults.Select("report_id", "title", "time").Order("time DESC, id DESC").Offset(offset).Limit(pageSize).Find(ctx)
 	if err != nil {
 		return nil, 0, fmt.Errorf("failed to list reports: %w", err)
 	}
 
 	results := make([]model.BenchmarkResult, len(dbResults))
 	for i, dbResult := range dbResults {
-		results[i] = *dbModelToModel(&dbResult)
+		results[i] = model.BenchmarkResult{ReportID: dbResult.ReportID, Title: dbResult.Title, Time: dbResult.Time.Format("2006-01-02 15:04:05")}
 	}
 	return results, total, nil
 }
@@ -190,7 +214,15 @@ func GetReportByID(reportID string) (*model.BenchmarkResult, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to get report: %w", err)
 	}
-	return dbModelToModel(&result), nil
+	report := dbModelToModel(&result)
+	if report.MerchantID != "" {
+		merchants, err := Merchants(db, []string{report.MerchantID})
+		if err != nil {
+			return nil, err
+		}
+		report.Merchant = merchants[report.MerchantID]
+	}
+	return report, nil
 }
 
 // SearchReports searches reports based on various criteria
@@ -414,10 +446,20 @@ func GetAllBackRouteTypes() ([]string, error) {
 	return routeTypes, nil
 }
 
-func UpdateReport(reportID string, monitorID *int64, otherInfo string) error {
-	err := db.Model(&benchmarkResult{}).Where("report_id = ?", reportID).Updates(map[string]interface{}{
-		"monitor_id": monitorID,
-		"other_info": otherInfo,
-	}).Error
-	return err
+func UpdateReport(reportID string, monitorID *int64, otherInfo string, merchantID *string) error {
+	return db.Transaction(func(tx *gorm.DB) error {
+		changes := map[string]any{"monitor_id": monitorID, "other_info": otherInfo}
+		if merchantID != nil {
+			var row benchmarkResult
+			if err := tx.Select("link").Where("report_id = ?", reportID).First(&row).Error; err != nil {
+				return err
+			}
+			row.MerchantID, row.MerchantManual = *merchantID, *merchantID != ""
+			if err := resolveMerchant(tx, &row); err != nil {
+				return err
+			}
+			changes["merchant_id"], changes["merchant_manual"] = row.MerchantID, row.MerchantManual
+		}
+		return tx.Model(&benchmarkResult{}).Where("report_id = ?", reportID).Updates(changes).Error
+	})
 }

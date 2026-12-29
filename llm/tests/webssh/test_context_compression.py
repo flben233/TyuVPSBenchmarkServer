@@ -1,11 +1,11 @@
 from unittest.mock import MagicMock
 
-from context_compression import (
+from webssh.context_compression import (
     build_candidate_context_messages,
     compress_context_messages,
 )
-from thinking_parser import split_thinking_content
-from tool import TOOL_MESSAGE_TRUNCATED_NOTICE, truncate_tool_message_content
+from webssh.thinking_parser import split_thinking_content
+from webssh.tool import TOOL_MESSAGE_TRUNCATED_NOTICE, truncate_tool_message_content
 
 
 def test_truncate_tool_message_content_appends_notice_when_too_long():

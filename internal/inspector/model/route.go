@@ -26,6 +26,7 @@ type InspectRouteRecord struct {
 	HostID    int64     `gorm:"uniqueIndex:idx_route_host_isp_hash" json:"host_id"`
 	ISP       string    `gorm:"uniqueIndex:idx_route_host_isp_hash;size:16" json:"isp"` // telecom|unicom|mobile
 	Target    string    `gorm:"size:45" json:"target"`
+	TargetTTL int       `json:"-"` // 到达目标的跳数；0 仅精确匹配，NULL 为待归并的旧记录
 	RouteHash string    `gorm:"uniqueIndex:idx_route_host_isp_hash;size:64" json:"route_hash"`
 	Hops      string    `gorm:"type:text" json:"hops"` // RouteHop数组的JSON
 	FirstTime time.Time `json:"first_time"`

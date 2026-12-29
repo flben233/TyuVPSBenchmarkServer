@@ -47,6 +47,20 @@ NextTrace 随 Agent 安装到 `/usr/local/libexec/inspector/nexttrace`，容器�
 
 `images.env` 也提供 `EXPORTER_IMAGE`。测试由 exporter 发起的可用性 Ping 或工具页路由追踪时，可启动 exporter 并在它的 `config.json` 中设置可访问的测试 `rabbitMqUrl`。任务通过 RabbitMQ 下发，后端的 `exporterUrl` 留空即可。正式 `install_agent.sh` 继续指向正式域名和正式 GitHub Release。
 
+## VPS 优惠
+
+所有来源统一使用异步 Deep Agent。按[Agent 配置](../docs/deals/spec.md#deep-agent-配置)填写线上 Fetch 和 Playwright MCP 连接。部署时同步 `llm/deals-mcp.example.json`，保留 `llm/data` 持久目录。升级时同时重建 `backend` 和 `llm`，移除旧浏览器容器及其覆盖配置。
+
+开发环境可从 [dev.env.example](dev.env.example) 复制配置；已有 `.env` 只需追加其中的「VPS 优惠」部分。填写 `DEALS_INTERNAL_TOKEN`、`DEALS_LLM_BASE_URL`、`DEALS_LLM_API_KEY` 和 `DEALS_LLM_MODEL`，再设 `DEALS_ENABLED=1`。新库没有采集来源。管理员在「个人中心 → 优惠管理 → 来源与采集状态」上传[示例清单](../docs/deals/sources.example.json)或自定义清单，SQLite 保存后立即生效。邮件、浏览器和通知均可选，详见 [Deals 部署配置](../docs/deals/spec.md#部署配置)。
+
+同步新的 Compose 文件，先用[单源预览](../docs/deals/spec.md#验收)检查清单，再在测试服务器部署目录运行：
+
+```sh
+docker compose -f docker-compose.yml.server -f docker-compose.yml.dev up -d backend llm
+```
+
+`DEALS_LLM_REASONING_EFFORT` 设置思考强度默认值，留空使用模型默认。管理员可在「优惠管理 → Agent 任务与执行时间线」为新任务设置覆盖值，也可恢复跟随部署配置。
+
 ## 正式切换和发布
 
 1. **首次合并前**，保留生产现有的 Compose 项目名、Watchtower、代理路由、配置和数据挂载。将 `NUXT_PUBLIC_GITHUB_CLIENT_ID` 设置为生产 `config.json` 里的 `clientId`，重建前端容器以应用该变量。检查各服务实际跟踪的 `:latest` 镜像地址；本流程将 Souin 发布到 `ghcr.io/flben233/lolicon-vps/souin`。

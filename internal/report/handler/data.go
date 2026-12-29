@@ -4,10 +4,12 @@ import (
 	"VPSBenchmarkBackend/internal/common"
 	"VPSBenchmarkBackend/internal/report/request"
 	"VPSBenchmarkBackend/internal/report/service"
+	"errors"
 	"net/http"
 	"strconv"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
 
 // ListReports handles GET /report/data/list
@@ -41,6 +43,7 @@ func ListReports(ctx *gin.Context) {
 // @Accept json
 // @Produce json
 // @Param id query string true "Report ID"
+// @Param images query string false "links 将内嵌 PNG 截图替换为独立图片 URL"
 // @Success 200 {object} common.APIResponse[model.BenchmarkResult]
 // @Failure 400 {object} common.APIResponse[any]
 // @Failure 404 {object} common.APIResponse[any]
@@ -55,11 +58,48 @@ func GetReportDetails(ctx *gin.Context) {
 
 	report, err := service.GetReportDetails(reportID)
 	if err != nil {
-		ctx.JSON(http.StatusNotFound, common.Error(404, err.Error()))
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			ctx.JSON(http.StatusNotFound, common.Error(404, "report not found"))
+		} else {
+			ctx.JSON(http.StatusInternalServerError, common.Error(common.InternalErrorCode, "could not load report"))
+		}
 		return
 	}
 
+	if ctx.Query("images") == "links" {
+		service.LinkReportImages(report)
+	}
 	ctx.JSON(http.StatusOK, common.Success(report))
+}
+
+// GetReportImage 按需读取报告内嵌截图。
+// @Summary 获取公开报告的 PNG 截图
+// @Tags report
+// @Produce png
+// @Param id query string true "报告 ID"
+// @Param index query int true "0 表示 Ping，其余从 1 开始表示去程路由截图"
+// @Success 200 {file} file
+// @Failure 404,500 {object} common.APIResponse[any]
+// @Router /report/data/image [get]
+func GetReportImage(ctx *gin.Context) {
+	id := ctx.Query("id")
+	index, err := strconv.Atoi(ctx.Query("index"))
+	if err != nil || id == "" || index < 0 {
+		ctx.Status(http.StatusNotFound)
+		return
+	}
+	image, err := service.GetReportImage(ctx.Request.Context(), id, index)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		ctx.Status(http.StatusNotFound)
+		return
+	}
+	if err != nil {
+		ctx.Status(http.StatusInternalServerError)
+		return
+	}
+	ctx.Header("Cache-Control", "public, max-age=3600")
+	ctx.Header("X-Content-Type-Options", "nosniff")
+	ctx.Data(http.StatusOK, "image/png", image)
 }
 
 // SearchReports handles GET /report/data/search

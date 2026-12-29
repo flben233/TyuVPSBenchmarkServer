@@ -130,6 +130,7 @@ func TestRouteHash(t *testing.T) {
 		{name: "same path with different rtt has same hash", a: telecom, b: telecomJitter, same: true},
 		{name: "changed ip changes hash", a: telecom, b: telecomRerouted, same: false},
 		{name: "changed asn changes hash", a: telecom, b: telecomOtherASN, same: false},
+		{name: "same IPs at different TTLs", a: telecom, b: []model.RouteHop{telecom[0], {Hop: 3, IP: telecom[1].IP, ASN: telecom[1].ASN}}, same: false},
 		{name: "hop order matters", a: telecom, b: []model.RouteHop{telecom[1], telecom[0]}, same: false},
 		{name: "all-timeout path hashes same as empty path", a: timeouts, b: []model.RouteHop{}, same: true},
 		{name: "same successful hops with different timeout hops has same hash", a: telecomTimeout3, b: telecomTimeout4, same: true},
@@ -144,8 +145,8 @@ func TestRouteHash(t *testing.T) {
 	}
 
 	t.Run("stable digest for known two-hop path", func(t *testing.T) {
-		// 序列化结果为 "1.1.1.1|13335\n2.2.2.2|4837\n" 的SHA-256
-		want := "328e131f51d93ed917c657e9c3bc556c2672d4a7c09f9a286ba98cf659011fa3"
+		// 序列化结果为 "1|1.1.1.1|13335\n2|2.2.2.2|4837\n" 的SHA-256
+		want := "c1302241aeecabb2106e91ccef692e5abe00ef6d52c35d411c23eca62c8a8dd0"
 		got := util.RouteHash([]model.RouteHop{
 			{Hop: 1, IP: "1.1.1.1", ASN: "13335", RTT: "0.50", Latency: 0.5},
 			{Hop: 2, IP: "2.2.2.2", ASN: "4837", RTT: "20.01", Latency: 20.01},
@@ -164,8 +165,8 @@ func TestRouteHash(t *testing.T) {
 	})
 
 	t.Run("stable digest skips timeout hops", func(t *testing.T) {
-		// 超时跳被跳过，序列化结果为 "1.1.1.1|13335\n" 的SHA-256
-		want := "8b550903ac5cbaf780e1824e86772691119e46d237c0a71f65891bcc39b5b9b2"
+		// 超时跳被跳过，序列化结果为 "1|1.1.1.1|13335\n" 的SHA-256
+		want := "d5833d961078f7cc00cc4ddac16bc29186f4fb6ea21259963f5beb380aa3c6d5"
 		got := util.RouteHash([]model.RouteHop{
 			{Hop: 1, IP: "1.1.1.1", ASN: "13335", RTT: "0.50", Latency: 0.5},
 			{Hop: 2, IP: "", RTT: "", Latency: 0},

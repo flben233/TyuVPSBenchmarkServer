@@ -75,7 +75,7 @@ func DeleteReport(ctx *gin.Context) {
 
 // UpdateReport handles POST /report/admin/update
 // @Summary Update Report Metadata (Admin)
-// @Description Update the bound monitor ID and other info of a report by ID. Requires admin authentication.
+// @Description Update a report's monitor, merchant association and notes. Requires admin authentication.
 // @Tags report
 // @Accept json
 // @Produce json
@@ -94,14 +94,14 @@ func UpdateReport(ctx *gin.Context) {
 	}
 
 	if req.ID == "" {
-		ctx.JSON(http.StatusBadRequest, common.Error(common.BadRequestCode, "report ID and monitor ID are required"))
+		ctx.JSON(http.StatusBadRequest, common.Error(common.BadRequestCode, "report ID is required"))
 		return
 	}
 
-	if err := service.UpdateReport(req.ID, req.MonitorID, req.OtherInfo); err != nil {
+	if err := service.UpdateReport(req.ID, req.MonitorID, req.OtherInfo, req.MerchantID); err != nil {
 		common.DefaultErrorHandler(ctx, err)
 		return
 	}
 
-	ctx.JSON(http.StatusOK, common.SuccessWithMessage[any]("Report monitor ID updated successfully", nil))
+	ctx.JSON(http.StatusOK, common.SuccessWithMessage[any]("Report updated successfully", nil))
 }

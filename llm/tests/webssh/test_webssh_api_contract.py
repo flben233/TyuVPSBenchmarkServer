@@ -8,6 +8,8 @@ from langchain_core.tools import StructuredTool
 from openai import OpenAI
 
 import main
+from webssh import free_api_pool
+from webssh import router as webssh_routes
 
 
 def completion_delta(**delta):
@@ -21,6 +23,16 @@ def completion_delta(**delta):
     return f"data: {json.dumps(chunk)}\n\n".encode()
 
 
+def test_relative_api_pool_config_resolves_to_application_root(monkeypatch, tmp_path):
+    (tmp_path / "apis.json").write_text(
+        json.dumps([{"apiBase": "https://model.test/v1", "apiKey": "test-only", "model": "test-model"}]),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(free_api_pool, "__file__", str(tmp_path / "webssh" / "free_api_pool.py"))
+    monkeypatch.setenv("APIS_CONFIG_PATH", "apis.json")
+    assert free_api_pool.FreeAPIPool().has_endpoints
+
+
 class ModelStream(httpx.SyncByteStream):
     def __init__(self, chunks):
         self.chunks = chunks
@@ -28,11 +40,6 @@ class ModelStream(httpx.SyncByteStream):
     def __iter__(self):
         yield from self.chunks
         yield b"data: [DONE]\n\n"
-
-
-@pytest.fixture
-def anyio_backend():
-    return "asyncio"
 
 
 @pytest.fixture
@@ -71,12 +78,12 @@ def model_api(monkeypatch, tmp_path):
 
     monkeypatch.setenv("MCP_SERVER_URL", "http://mcp.test")
     monkeypatch.setenv("APIS_CONFIG_PATH", str(tmp_path / "empty.json"))
-    monkeypatch.setattr(main, "settings", None)
-    monkeypatch.setattr(main, "pool", None)
-    monkeypatch.setattr(main, "conversation_runtimes", {})
-    monkeypatch.setattr(main, "ssh_session_to_conversation_ids", {})
-    monkeypatch.setattr(main, "load_mcp_tools", load_tools)
-    monkeypatch.setattr(main, "OpenAI", make_client)
+    monkeypatch.setattr(webssh_routes, "settings", None)
+    monkeypatch.setattr(webssh_routes, "pool", None)
+    monkeypatch.setattr(webssh_routes, "conversation_runtimes", {})
+    monkeypatch.setattr(webssh_routes, "ssh_session_to_conversation_ids", {})
+    monkeypatch.setattr(webssh_routes, "load_mcp_tools", load_tools)
+    monkeypatch.setattr(webssh_routes, "OpenAI", make_client)
     yield turns, tool_calls
     for client in model_clients:
         client.close()

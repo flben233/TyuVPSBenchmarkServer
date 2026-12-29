@@ -76,16 +76,20 @@ const activeStatusMetrics = computed(() => {
 });
 
 function onMetricChipClick(item, event) {
-  if (!item.toggleable) {
+  if (!expanded.value) {
     return;
   }
 
   event.stopPropagation();
-  if (!expanded.value || activeTab.value !== "resources") {
+  if (!item.toggleable) {
+    activeTab.value = "overview";
+    return;
+  }
+
+  if (activeTab.value !== "resources") {
     for (const metric of Object.keys(activeCharts)) {
       activeCharts[metric] = metric === item.metric;
     }
-    expanded.value = true;
     activeTab.value = "resources";
     return;
   }
@@ -164,8 +168,8 @@ const detailItems = computed(() => {
 </script>
 
 <template>
-  <el-card shadow="never" class="inspector-host-card">
-    <div class="compact-row" @click="expanded = !expanded">
+  <el-card shadow="never" class="inspector-host-card" :class="{ collapsed: !expanded }" @click="expanded = true">
+    <div class="compact-row" @click.stop="expanded = !expanded">
       <div class="host-identity">
         <span class="status-dot" :class="{ online: isOnline }"></span>
         <div class="host-text">
@@ -174,21 +178,19 @@ const detailItems = computed(() => {
       </div>
 
       <div class="compact-metrics">
-        <div
+        <component
           v-for="item in compactMetrics"
           :key="item.label"
+          :is="expanded ? 'button' : 'div'"
+          :type="expanded ? 'button' : undefined"
           class="metric-chip"
-          :class="{ toggleable: item.toggleable, active: expanded && activeTab === 'resources' && activeCharts[item.metric] }"
-          :role="item.toggleable ? 'button' : undefined"
-          :tabindex="item.toggleable ? 0 : undefined"
-          :aria-pressed="item.toggleable ? expanded && activeTab === 'resources' && activeCharts[item.metric] : undefined"
+          :class="{ toggleable: expanded, active: expanded && activeTab === 'resources' && activeCharts[item.metric] }"
+          :aria-pressed="expanded && item.toggleable ? activeTab === 'resources' && activeCharts[item.metric] : undefined"
           @click="onMetricChipClick(item, $event)"
-          @keydown.enter="onMetricChipClick(item, $event)"
-          @keydown.space.prevent="onMetricChipClick(item, $event)"
         >
           <span class="metric-label">{{ item.label }}</span>
           <span class="metric-value">{{ item.value }}</span>
-        </div>
+        </component>
       </div>
 
       <el-icon class="expand-indicator">
@@ -278,6 +280,15 @@ const detailItems = computed(() => {
 </template>
 
 <style scoped>
+.inspector-host-card.collapsed {
+  cursor: pointer;
+}
+
+button.metric-chip {
+  font: inherit;
+  text-align: left;
+}
+
 .inspector-host-card {
   border-radius: 6px;
   background: rgba(255, 255, 255, 0.72);

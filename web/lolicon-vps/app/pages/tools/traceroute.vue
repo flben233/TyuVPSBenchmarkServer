@@ -52,7 +52,7 @@ const handleReset = () => {
 <template>
   <div id="tool-root">
     <el-row>
-      <el-col :span="24" id="tool-title"> 路由追踪 </el-col>
+      <el-col tag="h1" :span="24" id="tool-title"> 路由追踪 </el-col>
       <el-col :span="17" :xs="24">
         <div class="tool-form-card">
           <el-form label-width="120px" label-position="left">

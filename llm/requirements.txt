@@ -1,4 +1,21 @@
-﻿annotated-doc==0.0.4
+﻿aiosqlite==0.22.1
+anthropic==2.20.0
+bracex==3.2.4
+deepagents==0.7.44
+docstring-parser==0.18.0
+filelock==4.6.0
+filetype==1.2.0
+google-auth==2.63.5
+google-genai==3.9.0
+langchain-anthropic==1.7.13
+langchain-google-genai==4.5.4
+langgraph-checkpoint-sqlite==3.2.0
+meteorjson==3.13.0
+pyasn1==0.6.5
+pyasn1-modules==0.4.2
+sqlite-vec==0.1.9
+wcmatch==13.0
+annotated-doc==0.0.4
 annotated-types==0.7.0
 anyio==4.14.2
 appnope==1.0.0; sys_platform == "darwin"
@@ -101,6 +118,7 @@ redis==7.4.0
 referencing==0.37.0
 regex==2026.4.4
 requests==2.33.1
+requests-file==3.0.1
 requests-toolbelt==1.0.0
 rich==14.3.3
 rich-toolkit==0.19.7
@@ -117,6 +135,7 @@ starlette==1.10.0
 tenacity==9.1.4
 tiktoken==0.12.0
 tinycss2==1.4.0
+tldextract==5.3.0
 tornado==6.6.2
 tqdm==4.67.3
 traitlets==5.14.3
