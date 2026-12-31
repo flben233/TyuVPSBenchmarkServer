@@ -38,7 +38,7 @@ def sample():
 @pytest.mark.anyio
 @pytest.mark.parametrize("tool", ["fetch", "browser_navigate"])
 async def test_root_location_and_redirects(tmp_path, tool):
-    """Same-site paths, queries and redirects are allowed; unrelated sites are not."""
+    """Public HTTPS paths, queries and redirects are allowed; non-HTTPS targets are not."""
     batch = sample()
     batch.max_fetch = 10
     root = "https://shop.test"
@@ -48,16 +48,22 @@ async def test_root_location_and_redirects(tmp_path, tool):
     try:
         run = Run(q, batch.task_id)
         for original, actual, allowed in [(root, root + "/", True), (root, root + "/?x", True),
-                                          (root, "https://other.test/", False),
+                                          (root, "https://other.test/", True),
+                                          (root, "http://other.test/", False),
                                           (root + "/sale", root + "/sale/", True)]:
             journal = evidence.Evidence(batch, run)
             async def read(request):
                 text = f"Contents of {actual}:\n$10" if tool == "fetch" else f"- Page URL: {actual}\n$10"
                 return CallToolResult(content=[TextContent(type="text", text=text)])
             result = await journal(SimpleNamespace(name=tool, args={"url": original}), read)
-            assert result.isError == (not allowed)
-            if allowed and tool == "fetch":
-                assert list(run.documents.values())[-1]["url"] == actual
+            if tool == "fetch":
+                assert result.isError == (not allowed)
+                if allowed:
+                    assert list(run.documents.values())[-1]["url"] == actual
+            else:
+                assert not result.isError
+                if not allowed:
+                    assert "non-public or error page" in result.content[-1].text
     finally:
         q.db.close()
 
@@ -106,6 +112,7 @@ async def test_agent_stops_repeated_failed_reads_after_resume(tmp_path, monkeypa
 
 @pytest.mark.anyio
 async def test_dynamic_observed_links_resume_and_denials(tmp_path):
+    """Public HTTPS destinations are allowed without domain whitelists; private/local targets stay blocked."""
     batch = sample()
     batch.hosts = []
     batch.max_fetch = 20
@@ -122,12 +129,12 @@ async def test_dynamic_observed_links_resume_and_denials(tmp_path):
         return CallToolResult(content=[TextContent(type="text", text=f"[next]({urls[urls.index(url)+1]})")])
 
     try:
-        # Resumed graphs recover site grants from prior evidence, including paths beyond four hops.
         for i in range(4):
             journal = evidence.Evidence(batch, Run(q, batch.task_id))
             async def visit(url):
                 return await journal(SimpleNamespace(name="fetch", args={"url": url}), fetch)
-            for invalid in [*batch.items[0].document.links[1:4], urls[i+1]]:
+            # 私有 IP、内网后缀和字面 IP 仍然禁止访问。
+            for invalid in batch.items[0].document.links[1:4]:
                 assert (await visit(invalid)).isError
             assert not (await visit(urls[i])).isError
         assert journal.destination(urls[4]) == urls[4]
@@ -365,7 +372,7 @@ async def test_catalog_is_scoped_read_only_and_recovered(tmp_path, monkeypatch):
         async with mcp_tools.task_tools(batch, run) as native:
             tools = {t.name: t for t in native}
             assert set(tools) == mcp_tools.CATALOG_TOOLS
-            assert "failed" in str(await tools["search_campaigns"].ainvoke({"domain": "other.test"}))
+            assert "failed" in str(await tools["search_campaigns"].ainvoke({"domain": "127.0.0.1"}))
             assert "old sale" in str(await tools["search_campaigns"].ainvoke({"domain": "billing.shop.test"}))
         assert calls == [{"domain": "billing.shop.test"}]
         assert not run.documents and not run.page_calls and not run.usage["browser_calls"]
@@ -599,7 +606,7 @@ async def test_native_tools_follow_observed_links_and_share_one_session(tmp_path
             if name == "fetch":
                 return native_tools("fetch")
             return native_tools("browser_navigate", "browser_snapshot", "browser_select_option",
-                                "browser_take_screenshot", "browser_run_code_unsafe", "browser_type")
+                                "browser_take_screenshot", "browser_run_code_unsafe", "browser_tabs", "browser_type")
 
         async def call_tool(tool, args, **kwargs):
             calls.append((tool, args))
@@ -617,7 +624,7 @@ async def test_native_tools_follow_observed_links_and_share_one_session(tmp_path
         assert set(tools) == {"fetch", "browser_navigate", "browser_snapshot", "browser_select_option", "browser_type"}
         assert tools["fetch"].description == "Native fetch"
         assert "max_length" in tools["fetch"].args_schema["properties"]
-        assert "observed page" in str(await tools["fetch"].ainvoke({"url": "https://outside.test/"}))
+        assert "public HTTPS" in str(await tools["fetch"].ainvoke({"url": "http://outside.test/"}))
         args = {"url": "https://shop.test/sale", "max_length": 3210}
         result = await tools["fetch"].ainvoke(args)
         assert result[0]["text"].startswith("[plan](/plan)")
@@ -661,7 +668,100 @@ async def test_native_coupon_actions_on_same_site(tmp_path, action):
         assert calls == ["browser_navigate", action, "browser_snapshot"]
         assert list(journal.run.documents.values())[-1]["text"] == "- 割引適用済み"
         with pytest.raises(PermissionError):
-            journal.destination("https://shop.test.other.test/")
+            journal.destination("https://127.0.0.1/")
+    finally:
+        q.db.close()
+
+
+@pytest.mark.anyio
+async def test_fetch_robots_and_4xx_short_circuit_and_ttl(tmp_path):
+    """Blocked fetch hosts guide to browser_navigate, short-circuit repeats and do not trigger finish_only."""
+    batch1 = sample()
+    batch2 = sample()
+    batch2.task_id = "b" * 32
+    q = Queue(tmp_path, None)
+    q.submit(batch1)
+    q.submit(batch2)
+    fetch_calls = []
+
+    async def blocked_fetch(request):
+        fetch_calls.append(request.args["url"])
+        return CallToolResult(isError=True, content=[TextContent(
+            type="text",
+            text="The sites robots.txt (https://shop.test/robots.txt), specifies that autonomous fetching is not allowed",
+        )])
+
+    async def ok_browser(request):
+        return CallToolResult(content=[TextContent(
+            type="text",
+            text="- Page URL: https://shop.test/cart.php\n### Snapshot\n- $10/yr",
+        )])
+
+    try:
+        run1 = Run(q, batch1.task_id)
+        journal1 = evidence.Evidence(batch1, run1)
+        first = await journal1(SimpleNamespace(name="fetch", args={"url": "https://shop.test/cart.php?a=1"}), blocked_fetch)
+        assert first.isError
+        assert "browser_navigate" in first.content[-1].text
+        # 同任务再次 fetch 同域名直接短路，不再调用外部 MCP。
+        second = await journal1(SimpleNamespace(name="fetch", args={"url": "https://shop.test/cart.php?a=2"}), blocked_fetch)
+        assert second.isError
+        assert "browser_navigate" in second.content[0].text
+        assert len(fetch_calls) == 1
+        assert run1.tool_failures == 0 and run1.total_failures == 0 and not run1.finish_only
+        # 切换浏览器不受 fetch 短路影响。
+        nav = await journal1(SimpleNamespace(name="browser_navigate", args={"url": "https://shop.test/cart.php"}), ok_browser)
+        assert not nav.isError
+        # 跨任务通过 Queue TTL 缓存直接短路，避免重复撞 robots.txt。
+        run2 = Run(q, batch2.task_id)
+        journal2 = evidence.Evidence(batch2, run2)
+        third = await journal2(SimpleNamespace(name="fetch", args={"url": "https://shop.test/cart.php?a=3"}), blocked_fetch)
+        assert third.isError and "robots_disallowed" in third.content[0].text
+        assert len(fetch_calls) == 1
+        events = [e["error"] for e in q.status(batch1.task_id)["events"] if e["step"] == "tool_failed"]
+        assert events == ["robots_disallowed", "fetch_short_circuit"]
+    finally:
+        q.db.close()
+
+
+@pytest.mark.anyio
+async def test_browser_error_page_resets_url_without_failing(tmp_path):
+    """Landing on chrome-error:// clears current URL and asks the model to navigate instead of failing."""
+    batch = sample()
+    q = Queue(tmp_path, None)
+    q.submit(batch)
+    run = Run(q, batch.task_id)
+    journal = evidence.Evidence(batch, run)
+    journal.url = "https://shop.test/sale"
+
+    async def err_page(request):
+        return CallToolResult(content=[TextContent(type="text", text="- Page URL: chrome-error://chromewebdata/\n### Snapshot\n- Error")])
+
+    try:
+        res = await journal(SimpleNamespace(name="browser_click", args={"ref": "e1"}), err_page)
+        assert not res.isError
+        assert journal.url == ""
+        assert "non-public or error page" in res.content[-1].text
+        assert run.tool_failures == 0
+    finally:
+        q.db.close()
+
+
+def test_finish_only_scales_with_batch_size(tmp_path):
+    """Larger batches scale cumulative hard failure allowance while keeping consecutive limit at 3."""
+    data = sample().model_dump()
+    data["items"] = [dict(data["items"][0], id=f"item-{i}") for i in range(5)]
+    batch = Batch.model_validate(data)
+    q = Queue(tmp_path, None)
+    q.submit(batch)
+    try:
+        run = Run(q, batch.task_id)
+        for _ in range(9):
+            run.event("tool_failed", tool="browser_click", error="mcp")
+            run.event("tool_finished", tool="browser_snapshot")
+        assert not run.finish_only
+        run.event("tool_failed", tool="browser_click", error="mcp")
+        assert run.finish_only
     finally:
         q.db.close()
 

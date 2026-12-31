@@ -16,6 +16,19 @@ from .tasks import BROWSER_ACTION_BUDGET, CATALOG_BUDGET, PAGE_TOOLS, now
 
 # Use the bundled suffix list, including shared-hosting tenants, without network updates.
 _suffix = tldextract.TLDExtract(suffix_list_urls=(), include_psl_private_domains=True, cache_dir=None)
+_FETCH_HTTP_STATUS = re.compile(r"\b(?:status(?:\s+code)?|http(?:/\d(?:\.\d)?)?)\D{0,10}(401|403|404|409|429|5\d\d)\b", re.I)
+_FETCH_FALLBACK_ERRORS = {"robots_disallowed", "http_401", "http_403", "http_409"}
+
+
+def classify_fetch_error(text):
+    """Classify sanitized fetch MCP error text into a stable category."""
+    lower = text.lower()
+    if "robots.txt" in lower:
+        return "robots_disallowed"
+    match = _FETCH_HTTP_STATUS.search(text)
+    if match:
+        return f"http_{match.group(1)}"
+    return "mcp"
 
 
 def site(url):
@@ -46,26 +59,18 @@ async def public_destination(host):
 
 
 class Evidence:
-    """Track accessible sites, tool usage and snapshots for one graph."""
+    """Track public destinations, tool usage and snapshots for one graph."""
 
     def __init__(self, batch, run, browser_lock=None):
-        """Restore reachable sites from the input and saved pages, not a live browser."""
+        """Initialize task-local evidence tracking without a live browser."""
         self.batch, self.run = batch, run
         self.lock = asyncio.Lock()
         self.browser_lock = browser_lock
         self.using_browser = False
         self.text_only = os.getenv("DEALS_EXTRACT_TEXT_ONLY") == "1"
         self.url = self.snapshot = ""
-        self.roots = set()
-        self.observe("https://" + host for host in batch.hosts)
-        for item in batch.items:
-            self.observe(item.urls)
-            self.observe(o.get("purchase_url", "") for o in item.options)
-            if item.document and not batch.email:
-                self.observe([item.document.url, *item.document.links])
-        for doc in run.documents.values():
-            if site(doc["url"]) in self.roots:
-                self.observe(doc.get("links", []))
+        # 单任务内记住已被 robots/4xx 拒绝 fetch 的主机，避免重复调用。
+        self.fetch_blocked = {}
 
     def release_browser(self):
         """Release the profile after the owning MCP session has closed, even on cancellation."""
@@ -73,25 +78,21 @@ class Evidence:
             self.browser_lock.release()
             self.using_browser = False
 
-    def observe(self, links):
-        """A link grants all paths and subdomains on the same registrable site."""
-        self.roots.update(root for url in links if (root := site(url)))
-
     def destination(self, url):
-        """Keep navigation within the input or a site linked by a real page."""
-        if site(url) not in self.roots:
-            raise PermissionError("Use an entry site or a site linked from an observed page.")
+        """Allow any public HTTPS URL; SSRF protection is enforced by site() and public_destination()."""
+        if not site(url):
+            raise PermissionError("Only public HTTPS URLs are allowed.")
         return url
 
     async def lookup(self, request, handler):
-        """Read only observed merchants. History grants neither navigation nor evidence."""
+        """Read merchant catalog history. History grants neither navigation nor evidence."""
         name = request.name
         domain = request.args.get("domain", "")
         try:
             if not isinstance(domain, str) or any(c in domain for c in "/?#@:"):
                 raise PermissionError
             root = site("https://" + domain)
-            if root not in self.roots or self.batch.type == "review" or self.run.catalog_calls >= CATALOG_BUDGET:
+            if not root or self.batch.type == "review" or self.run.catalog_calls >= CATALOG_BUDGET:
                 raise PermissionError
             self.run.event("tool_started", tool=name, host=root)
             start = time.monotonic()
@@ -106,20 +107,28 @@ class Evidence:
         except Exception as exc:
             self.run.event("tool_failed", tool=name, error=type(exc).__name__)
             return CallToolResult(isError=True, content=[TextContent(
-                type="text", text="Catalog lookup failed. Use an observed merchant domain or retry the item.")])
+                type="text", text="Catalog lookup failed. Use a valid public merchant domain or retry the item.")])
 
     def record(self, name, url, result):
         """Journal page data separately from the model's final interpretation."""
         body = "\n".join(p.text for p in result.content if p.type == "text")
         doc = {}
         if name == "fetch":
-            location = re.match(r"Contents of (https://[^\s]+):\s", body)
+            location = re.match(r"Contents of ([^\s]+):\s", body)
             if location:
                 url = self.destination(location[1])
         else:
             actual = re.search(r"(?m)^- Page URL: (.+)$", body)
             if actual:
-                url = self.destination(actual[1].strip())
+                actual_url = actual[1].strip()
+                # 浏览器跳到 chrome-error:// 或 about:blank 等非公开页时清空当前地址并提示恢复。
+                if not site(actual_url):
+                    self.url = self.snapshot = ""
+                    result.content.append(TextContent(type="text", text=(
+                        "No new evidence. Browser landed on a non-public or error page. "
+                        "Use browser_navigate to open a valid HTTPS URL.")))
+                    return
+                url = actual_url
             if url != self.url:
                 self.snapshot = ""
             self.url = url
@@ -148,7 +157,6 @@ class Evidence:
         links = re.findall(r"""\]\(([^)\s]+)|/url:\s*(\S+)|\bhref=["']([^"']+)""", doc["text"])
         doc["links"] = list(dict.fromkeys(urljoin(url, a or b or c) for a, b, c in links))[:100]
         self.run.snapshot(key, doc)
-        self.observe(doc["links"])
         result.content.append(TextContent(type="text", text=f"evidence_id={key}"))
 
     async def __call__(self, request, handler):
@@ -168,6 +176,16 @@ class Evidence:
                     if not await public_destination(urlsplit(url).hostname):
                         raise PermissionError("Only public destinations are allowed.")
                 host = urlsplit(url).hostname or ""
+                # 已知被 robots/4xx 阻止 fetch 的主机直接短路，引导改用浏览器，不消耗抓取预算。
+                if name == "fetch":
+                    blocked = self.fetch_blocked.get(host) or self.run.queue.is_fetch_blocked(host)
+                    if blocked:
+                        self.run.event("tool_failed", tool=name, host=host, error="fetch_short_circuit")
+                        return CallToolResult(isError=True, content=[TextContent(
+                            type="text",
+                            text=(f"Fetch is blocked on {host} ({blocked}). "
+                                  "Do not call fetch on this host; use browser_navigate instead."),
+                        )])
                 # Acquire on first actual browser use. Fetch and model-only tasks never queue here.
                 if name.startswith("browser_") and self.browser_lock and not self.using_browser:
                     if self.browser_lock.locked():
@@ -182,8 +200,21 @@ class Evidence:
                 if self.text_only:
                     result = result.model_copy(update={"content": [p for p in result.content if p.type == "text"]})
                 if result.isError:
-                    self.run.event("tool_failed", tool=name, host=host, error="mcp")
-                    if name != "fetch":
+                    if name == "fetch":
+                        text = "\n".join(p.text for p in result.content if p.type == "text")
+                        category = classify_fetch_error(text)
+                        self.run.event("tool_failed", tool=name, host=host, error=category)
+                        if category in _FETCH_FALLBACK_ERRORS:
+                            self.fetch_blocked[host] = category
+                            self.run.queue.mark_fetch_blocked(host, category)
+                            hint = TextContent(
+                                type="text",
+                                text=(f"Fetch is blocked on {host} ({category}). "
+                                      "Do not retry fetch on this host; switch to browser_navigate instead."),
+                            )
+                            result = result.model_copy(update={"content": [*result.content, hint]})
+                    else:
+                        self.run.event("tool_failed", tool=name, host=host, error="mcp")
                         self.url = ""
                     return result
                 self.record(name, url, result)

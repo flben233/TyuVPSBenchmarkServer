@@ -57,10 +57,8 @@ func (p *Pipeline) itemEvidence(batch agentBatch, item agentItem, pages []model.
 			continue
 		}
 		root := model.SiteRoot(u.Hostname())
-		parent, seen := roots[root]
-		if !seen {
-			continue
-		}
+		// 保留链接链用于重建下钻路径，但不再因域名未在初始链路中而丢弃实际抓取的公开页面。
+		parent := roots[root]
 		d.Parent = parent
 		if d.URL != parent {
 			roots[root] = d.URL
@@ -102,13 +100,42 @@ func (item agentItem) currentCandidate(c model.Candidate, source string) bool {
 
 // batchApplication 只在一次终态事务内使用，复查和上新共享同一批证据与写入连接。
 type batchApplication struct {
-	db         *store.Store     // SyncTask 的事务连接
-	task       *model.AgentTask // 待提交的本地任务及逐项摘要
-	batch      agentBatch       // 原始授权和输入顺序
-	pages      []model.Document // 通过任务级校验的证据
-	failedTool bool             // 读取失败时不能将漏读视为无优惠
-	now        time.Time        // 本轮提交时间
-	catalog    map[string]uint  // 实际检索过的商家和查询时的活动水位
+	db            *store.Store     // SyncTask 的事务连接
+	task          *model.AgentTask // 待提交的本地任务及逐项摘要
+	batch         agentBatch       // 原始授权和输入顺序
+	pages         []model.Document // 通过任务级校验的证据
+	failedTool    bool             // 存在不可恢复的硬故障时不能将漏读视为无优惠
+	transientTool bool             // 存在瞬时工具故障时复查走短退避
+	now           time.Time        // 本轮提交时间
+	catalog       map[string]uint  // 实际检索过的商家和查询时的活动水位
+}
+
+/*
+isHardToolFailure
+@Description 区分不可恢复的硬故障与可降级到浏览器的软拦截，避免单次 fetch 受限连坐整批跳过项。
+@Param e model.AgentEvent 任务事件
+@Return hard bool 是否为硬故障
+*/
+func isHardToolFailure(e model.AgentEvent) bool {
+	if e.Step != "tool_failed" {
+		return false
+	}
+	switch e.Error {
+	case "robots_disallowed", "http_401", "http_403", "http_409", "fetch_short_circuit":
+		return false
+	default:
+		return true
+	}
+}
+
+/*
+isTransientToolFailure
+@Description 404 等确定性错误不走 15 分钟短退避，避免复查高频空转。
+@Param e model.AgentEvent 任务事件
+@Return transient bool 是否属于瞬时工具故障
+*/
+func isTransientToolFailure(e model.AgentEvent) bool {
+	return isHardToolFailure(e) && e.Error != "http_404"
 }
 
 /*
@@ -134,7 +161,8 @@ func (p *Pipeline) applyBatch(ctx context.Context, db *store.Store, task *model.
 	}
 	a := batchApplication{
 		db: db, task: task, batch: batch, now: now, pages: out.Documents, catalog: out.Catalog,
-		failedTool: slices.ContainsFunc(task.Events, func(e model.AgentEvent) bool { return e.Step == "tool_failed" }),
+		failedTool:    slices.ContainsFunc(task.Events, isHardToolFailure),
+		transientTool: slices.ContainsFunc(task.Events, isTransientToolFailure),
 	}
 	// 每个输入必须恰好匹配一条回答，重复 ID 和漏答均不采信。
 	answers := make(map[string]decision, len(out.Results))
@@ -233,7 +261,7 @@ func (p *Pipeline) applyReview(ctx context.Context, a *batchApplication, n int, 
 	switch {
 	case a.task.Error == "BudgetExceeded":
 		info.Summary = "budget"
-	case a.task.State == "timed_out" || a.task.State == "failed" || (a.failedTool && d.Status != "accepted"):
+	case a.task.State == "timed_out" || a.task.State == "failed" || (a.transientTool && d.Status != "accepted"):
 		info.Summary = "transient"
 	default:
 		info.Summary = "unknown"

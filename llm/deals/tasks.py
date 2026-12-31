@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import sqlite3
+import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,6 +23,9 @@ ACTIVE = {"queued", "running", "cancelling"}
 PAGE_TOOLS = {"fetch", "browser_navigate"}
 BROWSER_ACTION_BUDGET = 48
 CATALOG_BUDGET = 48
+FETCH_BLOCKED_TTL = 12 * 3600
+# 可直接降级到浏览器的 fetch 拦截不计入熔断硬失败。
+SOFT_TOOL_ERRORS = {"robots_disallowed", "http_401", "http_403", "http_409", "fetch_short_circuit"}
 
 
 def now():
@@ -34,7 +38,12 @@ class Run:
     def __init__(self, queue, task_id):
         self.queue, self.id = queue, task_id
         self.checkpoint = queue.path / f"{task_id}.db"
-        self.usage = json.loads(queue.db.execute("SELECT usage FROM jobs WHERE id=?", (task_id,)).fetchone()[0])
+        row = queue.db.execute(
+            "SELECT usage, COALESCE(json_array_length(payload, '$.items'), 1) FROM jobs WHERE id=?",
+            (task_id,),
+        ).fetchone()
+        self.usage = json.loads(row[0])
+        self.item_count = max(1, int(row[1] or 1))
         self.documents = {}
         self.last_evidence = 0
         self.page_calls = self.tool_failures = self.total_failures = 0
@@ -51,13 +60,14 @@ class Run:
     @property
     def finish_only(self):
         """Reserve the next model turn for BatchResult when tools stop making progress."""
-        return (self.tool_failures >= 3 or self.total_failures >= 6 or
+        return (self.tool_failures >= 3 or self.total_failures >= max(6, 2 * self.item_count) or
                 self.usage["model_calls"] - max(self.last_evidence, self.catalog_progress) >= 6)
 
-    def _count(self, step, tool="", catalog_progress=0, **_):
+    def _count(self, step, tool="", error="", catalog_progress=0, **_):
         if step == "tool_failed":
-            self.tool_failures += 1
-            self.total_failures += 1
+            if error not in SOFT_TOOL_ERRORS:
+                self.tool_failures += 1
+                self.total_failures += 1
         elif step == "tool_finished":
             self.tool_failures = 0
             self.catalog_progress = max(self.catalog_progress, catalog_progress)
@@ -208,6 +218,24 @@ class Queue:
         self.browser_lock = asyncio.Lock()
         self.current = {}
         self.prefer_review = False
+        # 运行时动态记录近期被 robots/4xx 拒绝 fetch 的域名，到期自动重探。
+        self.fetch_blocked = {}
+
+    def is_fetch_blocked(self, host):
+        """Return the cached fetch block reason for host if still within TTL."""
+        entry = self.fetch_blocked.get(host)
+        if not entry:
+            return ""
+        expires_at, reason = entry
+        if time.monotonic() >= expires_at:
+            self.fetch_blocked.pop(host, None)
+            return ""
+        return reason
+
+    def mark_fetch_blocked(self, host, reason):
+        """Cache a host-level fetch block for FETCH_BLOCKED_TTL seconds."""
+        if host:
+            self.fetch_blocked[host] = (time.monotonic() + FETCH_BLOCKED_TTL, reason)
 
     def row(self, task_id, columns="*"):
         """Read only the requested internal columns; large payloads are needed solely for execution."""
