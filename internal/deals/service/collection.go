@@ -37,7 +37,9 @@ type Pipeline struct {
 	store                           *store.Store       // 活动和采集状态的持久化入口
 	collector                       collector          // 来源抓取器
 	tasks                           taskClient         // 异步任务客户端
-	update                          time.Duration      // 上新周期及高频来源的图片缓存时长
+	collect                         time.Duration      // 采集定时入口周期
+	publish                         time.Duration      // 候选消费定时入口周期
+	update                          time.Duration      // 上新水位及来源默认轮询周期
 	publishMu, recheckMu, collectMu sync.Mutex         // 各任务独立互斥，防止同类任务重叠
 	enabled                         bool               // 是否启用定时任务
 	configMu                        sync.RWMutex       // 保证同一任务只读取一版配置
@@ -77,9 +79,15 @@ func Open(db *gorm.DB, settings Settings, modelURL, modelToken string, sourceCli
 		collector: collector{client: sourceClient},
 		tasks:     newTaskClient(modelURL, modelToken),
 	}
-	// 采集与上新共用默认周期，复查与隐藏使用 Store 的独立默认值。隐藏必须早于永久停追。
-	pipeline.update = 30 * time.Minute
-	for name, target := range map[string]*time.Duration{"DEALS_UPDATE_INTERVAL": &pipeline.update, "DEALS_RECHECK_INTERVAL": &dealStore.Recheck, "DEALS_HIDE_AFTER": &dealStore.HideAfter} {
+	// 采集、候选消费、上新水位和复查各自使用独立周期。隐藏必须早于永久停追。
+	pipeline.collect, pipeline.publish, pipeline.update = 5*time.Minute, 5*time.Minute, 30*time.Minute
+	for name, target := range map[string]*time.Duration{
+		"DEALS_COLLECT_INTERVAL": &pipeline.collect,
+		"DEALS_PUBLISH_INTERVAL": &pipeline.publish,
+		"DEALS_UPDATE_INTERVAL":  &pipeline.update,
+		"DEALS_RECHECK_INTERVAL": &dealStore.Recheck,
+		"DEALS_HIDE_AFTER":       &dealStore.HideAfter,
+	} {
 		if raw := os.Getenv(name); raw != "" {
 			d, err := time.ParseDuration(raw)
 			if err != nil || d < time.Minute || (name == "DEALS_HIDE_AFTER" && d >= model.TrackingLimit) {
