@@ -594,7 +594,7 @@ async def test_native_tools_follow_observed_links_and_share_one_session(tmp_path
     batch = sample()
     message = initial(batch)
     assert "base64" not in message["messages"][0]["content"][0]["text"]
-    assert list(message["files"])[0].endswith("/SKILL.md")
+    assert "files" not in message
     q = Queue(tmp_path, None)
     q.submit(batch)
     run = Run(q, batch.task_id)
@@ -802,7 +802,6 @@ async def test_deep_agent_resumes_after_skill_without_replaying(tmp_path, monkey
 
     monkeypatch.setattr(mcp_tools.MultiServerMCPClient, "session", session)
     batch = Batch.model_validate(sample().model_dump() | {"reasoning_effort": effort})
-    skill = next(iter(initial(batch)["files"]))
     attempts = []
     second_call = asyncio.Event()
 
@@ -811,20 +810,20 @@ async def test_deep_agent_resumes_after_skill_without_replaying(tmp_path, monkey
         assert data["reasoning_effort"] == effort
         assert data.get("tool_choice") == "required"
         tools = {t["function"]["name"]: t["function"] for t in data["tools"]}
-        assert {"read_file", "BatchResult", "fetch"} <= tools.keys()
+        assert {"BatchResult", "fetch"} <= tools.keys()
+        assert "read_file" not in tools
         assert tools["fetch"]["description"] == "Native fetch"
         assert set(tools["fetch"]["parameters"]["properties"]) == {"url", "max_length"}
         assert not tools.keys() & {"task", "execute", "write_file", "edit_file", "browser", "check_coupon", "ls", "write_todos"}
         assert "cart_context" not in data["messages"][0]["content"]
+        assert "Identify discount" in data["messages"][0]["content"]
         attempts.append(data["messages"][-1]["role"])
         if len(attempts) == 1:
-            name, args = "read_file", {"file_path": skill}
-        elif len(attempts) <= 3:
-            assert "Identify discount" in str(data["messages"][-1])
-            if len(attempts) == 2:
-                second_call.set()
-                await asyncio.Event().wait()
             name, args = "fetch", {"url": "https://shop.test/sale", "max_length": 1234}
+        elif len(attempts) == 2:
+            assert "Current public sale" in str(data["messages"][-1])
+            second_call.set()
+            await asyncio.Event().wait()
         else:
             assert "Current public sale" in str(data["messages"][-1])
             name, args = "BatchResult", {"results": [{"item_id": "two", "status": "skipped"}]}
@@ -847,11 +846,40 @@ async def test_deep_agent_resumes_after_skill_without_replaying(tmp_path, monkey
             await running
         result = await execute(batch, Run(q, batch.task_id))
         assert result.results[0].status == "skipped"
-        assert attempts == ["user", "tool", "tool", "tool"]
+        assert attempts == ["user", "tool", "tool"]
         status = q.status(batch.task_id)
-        assert status["usage"]["input_tokens"] == 30
+        assert status["usage"]["input_tokens"] == 20
         assert status["usage"]["fetch_calls"] == 1
         assert next(iter(Run(q, batch.task_id).documents.values()))["text"] == "Current public sale"
-        assert sum(e["step"] == "read_file" for e in status["events"]) == 1
+    finally:
+        q.db.close()
+
+
+@pytest.mark.anyio
+async def test_parallel_fetch_calls_run_concurrently(tmp_path):
+    """Multiple fetch calls in one turn must run concurrently outside Evidence.lock."""
+    batch = sample()
+    q = Queue(tmp_path, None)
+    q.submit(batch)
+    run = Run(q, batch.task_id)
+    journal = evidence.Evidence(batch, run)
+    entered = 0
+    both_entered = asyncio.Event()
+
+    async def slow_fetch(request):
+        nonlocal entered
+        entered += 1
+        if entered == 2:
+            both_entered.set()
+        await asyncio.wait_for(both_entered.wait(), timeout=2)
+        return CallToolResult(content=[TextContent(type="text", text=f"Contents of {request.args['url']}:\n$10")])
+
+    try:
+        r1, r2 = await asyncio.gather(
+            journal(SimpleNamespace(name="fetch", args={"url": "https://shop.test/a"}), slow_fetch),
+            journal(SimpleNamespace(name="fetch", args={"url": "https://shop.test/b"}), slow_fetch),
+        )
+        assert not r1.isError and not r2.isError
+        assert run.usage["fetch_calls"] == 2 and len(run.documents) == 2
     finally:
         q.db.close()

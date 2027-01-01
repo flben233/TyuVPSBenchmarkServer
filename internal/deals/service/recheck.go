@@ -44,14 +44,15 @@ type reviewOption struct {
 
 /*
 reviewResult
-@Description 活动语义、库存、价格与券码由模型判断；只按本次任务的套餐 ID 映射变更和摘要。
+@Description 活动语义、库存、价格与券码由模型判断；只按本次任务的套餐 ID 映射变更、摘要与经校验的推广链接。
 @Create OpenCode 2026-12-15
 @Param item agentItem 原始复查输入
+@Param m Merchant 当前商家档案，用于校验推广链接
 @Param r store.Review 模型给出的结论
 @Return result store.Review 可提交的变更
 @Return summaries []model.CouponCheck 验券摘要
 */
-func reviewResult(item agentItem, r store.Review) (store.Review, []model.CouponCheck) {
+func reviewResult(item agentItem, m Merchant, r store.Review) (store.Review, []model.CouponCheck) {
 	r.Method = "website"
 	changes := make(map[uint]store.OptionReview)
 	for _, o := range r.Options {
@@ -79,6 +80,18 @@ func reviewResult(item agentItem, r store.Review) (store.Review, []model.CouponC
 		}
 		if found {
 			change.ID = o.ID
+			// 复查生成的推广链接须通过与上新一致的商家域名校验，才写入新版本号。
+			if m.Affiliate != nil && o.PurchaseURL != "" && change.AffiliateURL != "" && change.AffiliateURL != o.PurchaseURL {
+				aff := m.Affiliate
+				base, _ := publicURL(aff.URL)
+				if u, ok := publicURL(change.AffiliateURL); ok && base != nil && (sameSite(m.Hosts, u.Hostname()) || model.SiteRoot(u.Hostname()) == model.SiteRoot(base.Hostname())) {
+					change.AffiliateVersion = hashText(aff.URL, aff.Rule)
+				} else {
+					change.AffiliateURL = ""
+				}
+			} else {
+				change.AffiliateURL = ""
+			}
 			r.Options = append(r.Options, change)
 		}
 	}

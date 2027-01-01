@@ -1062,3 +1062,90 @@ func TestDealsSameBatchCatalogAndObservedHost(t *testing.T) {
 		t.Fatalf("expected 1 enderhost campaign from observed page host, got %d", count)
 	}
 }
+
+/*
+TestDealsReviewUpdatesAffiliateAfterMerchantChange
+@Description 验证商家更新 AFF 规则后，下次复查会收到新规则并刷新活动套餐的推广链接与版本号。
+@Create Antigravity 2027-01-01
+@Param t *testing.T 测试上下文
+*/
+func TestDealsReviewUpdatesAffiliateAfterMerchantChange(t *testing.T) {
+	ctx, db, now := context.Background(), openDealsTestDB(t), time.Now().UTC()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	const product = "https://shop.test/cart.php?pid=9"
+	const newAff = "https://shop.test/aff.php?aff=999&pid=9"
+	var sawAffiliateRule bool
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/internal/deals/tasks":
+			var input struct {
+				Kind       string                         `json:"type"`
+				Affiliates map[string]model.AffiliateRule `json:"affiliates"`
+			}
+			must(json.NewDecoder(r.Body).Decode(&input))
+			if input.Kind == "review" && input.Affiliates["shop.test"].URL == "https://shop.test/aff.php?aff=999" {
+				sawAffiliateRule = true
+			}
+			w.WriteHeader(202)
+		case strings.HasSuffix(r.URL.Path, "/ack"):
+			fmt.Fprint(w, `{}`)
+		case strings.HasSuffix(r.URL.Path, "/result"):
+			fmt.Fprintf(w, `{"documents":[{"url":%q,"text":"$10/yr"}],"results":[{"item_id":"1","status":"accepted","review":{"verdict":"valid","reason":"ok","url":%q,"quote":"$10/yr","options":[{"id":1,"availability":"available","affiliate_url":%q}]}}]}`, product, product, newAff)
+		default:
+			id := strings.TrimPrefix(r.URL.Path, "/internal/deals/tasks/")
+			fmt.Fprintf(w, `{"id":%q,"state":"succeeded","events":[{"seq":1,"step":"succeeded"}],"usage":{"model_calls":1}}`, id)
+		}
+	}))
+	defer api.Close()
+
+	cfg := service.Settings{
+		Merchants: []service.Merchant{{
+			ID: "shop", Name: "Shop", Hosts: []string{"shop.test"},
+			Affiliate: &model.AffiliateRule{URL: "https://shop.test/aff.php?aff=999", Rule: "append &pid=<pid>"},
+		}},
+		Sources: []service.Source{{ID: "sale", Name: "Shop", Kind: "page", Merchant: "shop", URL: "https://shop.test/sale"}},
+	}
+	p, err := service.Open(db, cfg, api.URL, "internal", nil)
+	must(err)
+
+	camp := model.Campaign{Key: "k1", MerchantID: "shop", Merchant: "Shop", Title: "Sale", State: model.Active, Confirmed: now, Changed: now, NextCheck: now}
+	must(db.Create(&camp).Error)
+	months := 12
+	off := model.Offer{
+		CampaignID: camp.ID, MerchantID: "shop", Merchant: "Shop", Key: "o1",
+		Availability: "available",
+		AffiliateURL: "https://shop.test/aff.php?aff=111&pid=9", AffiliateVersion: "old-version",
+		Terms: model.OfferTerms{Plan: "KVM", Price: "10", Currency: "USD", BillingMonths: &months, PurchaseURL: product},
+	}
+	must(db.Create(&off).Error)
+	must(db.Create(&model.SourceEvidence{DealID: off.ID, Key: "e1", Kind: "website", SourceID: "sale", URL: product}).Error)
+
+	// 复查前因规则版本已变，对外列表应先回退直链。
+	before, _, err := p.List(ctx, request.ListDealsRequest{Page: 1, PageSize: 10}, now)
+	must(err)
+	if len(before) != 1 || before[0].PurchaseURL != product || before[0].Affiliate {
+		t.Fatalf("expected direct URL fallback before review, got %+v", before)
+	}
+
+	must(p.Recheck(ctx, now))
+	syncTasks(t, p)
+	if !sawAffiliateRule {
+		t.Fatal("review batch did not receive merchant affiliate rule")
+	}
+
+	after, _, err := p.List(ctx, request.ListDealsRequest{Page: 1, PageSize: 10}, now)
+	must(err)
+	if len(after) != 1 || after[0].PurchaseURL != newAff || !after[0].Affiliate {
+		t.Fatalf("expected refreshed affiliate URL after review, got %+v", after)
+	}
+	var refreshed model.Offer
+	must(db.First(&refreshed, off.ID).Error)
+	if refreshed.Terms.PurchaseURL != product || refreshed.AffiliateURL != newAff {
+		t.Fatalf("direct purchase_url or affiliate_url corrupted: %+v", refreshed)
+	}
+}

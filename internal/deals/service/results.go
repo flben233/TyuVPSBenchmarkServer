@@ -122,7 +122,7 @@ func isHardToolFailure(e model.AgentEvent) bool {
 		return false
 	}
 	switch e.Error {
-	case "robots_disallowed", "http_401", "http_403", "http_409", "fetch_short_circuit":
+	case "robots_disallowed", "http_401", "http_403", "http_404", "http_409", "fetch_short_circuit":
 		return false
 	default:
 		return true
@@ -131,12 +131,12 @@ func isHardToolFailure(e model.AgentEvent) bool {
 
 /*
 isTransientToolFailure
-@Description 404 等确定性错误不走 15 分钟短退避，避免复查高频空转。
+@Description 仅对不可恢复且非确定性的工具故障走 15 分钟短退避，避免复查高频空转。
 @Param e model.AgentEvent 任务事件
 @Return transient bool 是否属于瞬时工具故障
 */
 func isTransientToolFailure(e model.AgentEvent) bool {
-	return isHardToolFailure(e) && e.Error != "http_404"
+	return isHardToolFailure(e)
 }
 
 /*
@@ -252,7 +252,7 @@ func (p *Pipeline) applyReview(ctx context.Context, a *batchApplication, n int, 
 	}
 	// 活动修订未变，直接应用 AI 的结构化结论，不再用页面语言或关键词二次判定。
 	if d.Status == "accepted" {
-		r, summaries := reviewResult(item, d.Review)
+		r, summaries := reviewResult(item, p.merchantByID[a.task.Merchant], d.Review)
 		info.Coupons = summaries
 		if r.Verdict != "unknown" {
 			info.Status, info.Summary = "applied", r.Verdict

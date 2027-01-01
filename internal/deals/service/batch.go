@@ -80,13 +80,11 @@ func (p *Pipeline) enqueue(ctx context.Context, batch agentBatch, merchant, pare
 	}
 	batch.Email = s.Kind == "email"
 	batch.Preview = p.Preview
-	// 社区批次可能涉及多家，仅下发有推广配置的商家；复查始终使用原商品地址。
-	if batch.Kind != "review" {
-		batch.Affiliates = map[string]model.AffiliateRule{}
-		for root, m := range p.byRoot {
-			if m.Affiliate != nil && (merchant == "" || merchant == m.ID) {
-				batch.Affiliates[root] = *m.Affiliate
-			}
+	// 社区批次可能涉及多家，仅下发有推广配置的商家；复查同步下发当前商家的最新推广规则以便刷新旧活动推广链。
+	batch.Affiliates = map[string]model.AffiliateRule{}
+	for root, m := range p.byRoot {
+		if m.Affiliate != nil && (merchant == "" || merchant == m.ID) {
+			batch.Affiliates[root] = *m.Affiliate
 		}
 	}
 	// 未设置时整批共享默认预算。显式较小的单条预算仍随合批累加，但不能超过执行器上限。

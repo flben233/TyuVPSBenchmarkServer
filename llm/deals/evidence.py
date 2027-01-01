@@ -159,7 +159,65 @@ class Evidence:
         self.run.snapshot(key, doc)
         result.content.append(TextContent(type="text", text=f"evidence_id={key}"))
 
+    async def _call_fetch(self, request, handler):
+        """Run fetch network I/O outside self.lock so parallel fetch calls execute concurrently."""
+        name, usage, host = request.name, self.run.usage, ""
+        try:
+            url = self.destination(request.args.get("url", ""))
+            host = urlsplit(url).hostname or ""
+            async with self.lock:
+                # 已知被 robots/4xx 阻止 fetch 的主机直接短路，引导改用浏览器，不消耗抓取预算。
+                blocked = self.fetch_blocked.get(host) or self.run.queue.is_fetch_blocked(host)
+                if blocked:
+                    self.run.event("tool_failed", tool=name, host=host, error="fetch_short_circuit")
+                    return CallToolResult(isError=True, content=[TextContent(
+                        type="text",
+                        text=(f"Fetch is blocked on {host} ({blocked}). "
+                              "Do not call fetch on this host; use browser_navigate instead."),
+                    )])
+                if self.run.page_calls >= self.batch.max_fetch:
+                    raise PermissionError("Page budget reached.")
+            if not await public_destination(host):
+                raise PermissionError("Only public destinations are allowed.")
+            async with self.lock:
+                if self.run.page_calls >= self.batch.max_fetch:
+                    raise PermissionError("Page budget reached.")
+                usage["fetch_calls"] += 1
+                self.run.event("tool_started", tool=name, host=host)
+            start = time.monotonic()
+            async with asyncio.timeout(45):
+                result = await handler(request)
+            async with self.lock:
+                if self.text_only:
+                    result = result.model_copy(update={"content": [p for p in result.content if p.type == "text"]})
+                if result.isError:
+                    text = "\n".join(p.text for p in result.content if p.type == "text")
+                    category = classify_fetch_error(text)
+                    self.run.event("tool_failed", tool=name, host=host, error=category)
+                    if category in _FETCH_FALLBACK_ERRORS:
+                        self.fetch_blocked[host] = category
+                        # 仅对确定性的 robots.txt 拒绝写入跨任务缓存；401/403/409 可能为偶发风控，仅在当前任务内短路。
+                        if category == "robots_disallowed":
+                            self.run.queue.mark_fetch_blocked(host, category)
+                        hint = TextContent(
+                            type="text",
+                            text=(f"Fetch is blocked on {host} ({category}). "
+                                  "Do not retry fetch on this host; switch to browser_navigate instead."),
+                        )
+                        result = result.model_copy(update={"content": [*result.content, hint]})
+                    return result
+                self.record(name, url, result)
+                self.run.event("tool_finished", tool=name, host=host, ms=int(1000 * (time.monotonic() - start)))
+                return result
+        except Exception as exc:
+            async with self.lock:
+                self.run.event("tool_failed", tool=name, host=host, error=type(exc).__name__)
+            message = str(exc) if isinstance(exc, PermissionError) else "No evidence. Tool failed: " + type(exc).__name__
+            return CallToolResult(isError=True, content=[TextContent(type="text", text=message)])
+
     async def __call__(self, request, handler):
+        if request.name == "fetch":
+            return await self._call_fetch(request, handler)
         name, usage = request.name, self.run.usage
         async with self.lock:
             host = ""
@@ -171,28 +229,18 @@ class Evidence:
                 elif usage["fetch_calls"] + usage["browser_calls"] - self.run.page_calls >= BROWSER_ACTION_BUDGET:
                     raise PermissionError("Browser action budget reached.")
                 url = self.url
-                if "url" in request.args or name in ("fetch", "browser_navigate"):
+                if "url" in request.args or name == "browser_navigate":
                     url = self.destination(request.args.get("url", ""))
                     if not await public_destination(urlsplit(url).hostname):
                         raise PermissionError("Only public destinations are allowed.")
                 host = urlsplit(url).hostname or ""
-                # 已知被 robots/4xx 阻止 fetch 的主机直接短路，引导改用浏览器，不消耗抓取预算。
-                if name == "fetch":
-                    blocked = self.fetch_blocked.get(host) or self.run.queue.is_fetch_blocked(host)
-                    if blocked:
-                        self.run.event("tool_failed", tool=name, host=host, error="fetch_short_circuit")
-                        return CallToolResult(isError=True, content=[TextContent(
-                            type="text",
-                            text=(f"Fetch is blocked on {host} ({blocked}). "
-                                  "Do not call fetch on this host; use browser_navigate instead."),
-                        )])
                 # Acquire on first actual browser use. Fetch and model-only tasks never queue here.
                 if name.startswith("browser_") and self.browser_lock and not self.using_browser:
                     if self.browser_lock.locked():
                         self.run.event("waiting_browser", tool=name)
                     await self.browser_lock.acquire()
                     self.using_browser = True
-                usage["fetch_calls" if name == "fetch" else "browser_calls"] += 1
+                usage["browser_calls"] += 1
                 self.run.event("tool_started", tool=name, host=host)
                 start = time.monotonic()
                 async with asyncio.timeout(45):
@@ -200,30 +248,14 @@ class Evidence:
                 if self.text_only:
                     result = result.model_copy(update={"content": [p for p in result.content if p.type == "text"]})
                 if result.isError:
-                    if name == "fetch":
-                        text = "\n".join(p.text for p in result.content if p.type == "text")
-                        category = classify_fetch_error(text)
-                        self.run.event("tool_failed", tool=name, host=host, error=category)
-                        if category in _FETCH_FALLBACK_ERRORS:
-                            self.fetch_blocked[host] = category
-                            # 仅对确定性的 robots.txt 拒绝写入跨任务缓存；401/403/409 可能为偶发风控，仅在当前任务内短路。
-                            if category == "robots_disallowed":
-                                self.run.queue.mark_fetch_blocked(host, category)
-                            hint = TextContent(
-                                type="text",
-                                text=(f"Fetch is blocked on {host} ({category}). "
-                                      "Do not retry fetch on this host; switch to browser_navigate instead."),
-                            )
-                            result = result.model_copy(update={"content": [*result.content, hint]})
-                    else:
-                        self.run.event("tool_failed", tool=name, host=host, error="mcp")
-                        self.url = ""
+                    self.run.event("tool_failed", tool=name, host=host, error="mcp")
+                    self.url = ""
                     return result
                 self.record(name, url, result)
                 self.run.event("tool_finished", tool=name, host=host, ms=int(1000 * (time.monotonic() - start)))
                 return result
             except Exception as exc:
-                if name != "fetch" and not isinstance(exc, PermissionError):
+                if not isinstance(exc, PermissionError):
                     self.url = ""
                 self.run.event("tool_failed", tool=name, host=host, error=type(exc).__name__)
                 message = str(exc) if isinstance(exc, PermissionError) else "No evidence. Tool failed: " + type(exc).__name__

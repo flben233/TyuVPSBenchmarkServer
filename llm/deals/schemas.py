@@ -61,6 +61,7 @@ class OptionReview(BaseModel):
     id: int
     availability: Literal["unknown", "available", "sold_out"] = "unknown"
     price: Price | None = None
+    affiliate_url: URL = ""
     quote: str = Field(default="", max_length=1000)
 
 

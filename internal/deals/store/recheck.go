@@ -207,12 +207,14 @@ type CouponVerification struct {
 
 }
 
-// OptionReview 本轮可更新的单项库存及价格。
+// OptionReview 本轮可更新的单项库存、价格及推广链接。
 type OptionReview struct {
-	ID           uint   `json:"id"`           // 记录标识
-	Availability string `json:"availability"` // 当前库存或失效状态
-	Price        string `json:"price"`        // 首期实付金额
-	Quote        string `json:"quote"`        // 支撑结论的原文摘录
+	ID               uint   `json:"id"`                      // 记录标识
+	Availability     string `json:"availability"`            // 当前库存或失效状态
+	Price            string `json:"price"`                   // 首期实付金额
+	AffiliateURL     string `json:"affiliate_url,omitempty"` // 复查时按最新商家规则生成的推广地址
+	AffiliateVersion string `json:"-"`                       // 生成时的商家推广规则摘要
+	Quote            string `json:"quote"`                   // 支撑结论的原文摘录
 }
 
 /*
@@ -280,6 +282,11 @@ func (s *Store) Reviewed(ctx context.Context, c model.Campaign, r Review, now ti
 					if err := recordPrice(tx, o, r.Method, r.Method); err != nil {
 						return err
 					}
+				}
+				// 商家更新 AFF 后，复查可顺带刷新有效套餐的推广链接，不视为活动价格或库存变动。
+				if change.AffiliateURL != "" && change.AffiliateVersion != "" {
+					o.AffiliateURL = change.AffiliateURL
+					o.AffiliateVersion = change.AffiliateVersion
 				}
 				o.OffersSeenAt = now
 				if err := tx.Save(&o).Error; err != nil {
