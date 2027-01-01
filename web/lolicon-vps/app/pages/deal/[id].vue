@@ -42,7 +42,6 @@ usePageSchema((url, absolute) => {
           :title="deal.state === 'ended' ? '该活动已结束，以下价格与优惠码仅供历史参考。' : '套餐已售罄，正在追踪补货。'" />
         <HomeCampaign :offer="deal" full />
       </el-card>
-      <p v-if="deal.options.some(o => o.affiliate)" class="catalog-note">通过标注为推广的链接购买，本站可能获得佣金。</p>
       <el-card v-if="deal.reports?.length" shadow="never">
         <h2>{{ deal.merchant }} 近期实测</h2>
         <NuxtLink v-for="report in deal.reports" :key="report.id" :to="`/report/${report.id}`" class="plain-link catalog-row">

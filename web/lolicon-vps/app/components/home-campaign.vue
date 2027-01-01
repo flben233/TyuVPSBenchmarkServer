@@ -55,7 +55,7 @@ const archiveLabel = computed(() => ({ ended: "已结束", stock: "售罄 · 追
           <el-tag v-else-if="item.availability === 'sold_out'" type="warning" size="small">售罄 · 追踪补货中</el-tag>
           <el-link v-else-if="item.purchase_url" :href="item.purchase_url" target="_blank" type="primary"
             :rel="item.affiliate ? 'sponsored noopener' : 'noopener'">
-            {{ item.affiliate ? "前往商家（推广链接）" : "前往商家" }}
+            前往商家
           </el-link>
         </div>
         <details v-if="item.history?.length > 1" class="deal-meta">
