@@ -54,7 +54,7 @@ acceptOffer
 @Return offer *model.OfferWithEvidence 已通过证据检查的报价，证据不足返回 nil
 @Modify description 对已配置固定名称的官网专页统一跨来源活动名。
 */
-func (p *Pipeline) acceptOffer(source Source, candidate model.Candidate, document model.Document, path []string, draft extractedOffer, now time.Time) *model.OfferWithEvidence {
+func (p *Pipeline) acceptOffer(source Source, candidate model.Candidate, document model.Document, path, observed []string, draft extractedOffer, now time.Time) *model.OfferWithEvidence {
 	quote := strings.Join(strings.Fields(draft.Quote), " ")
 	// 先锁定本条证据的归属，再生成活动和商品键。
 	merchant, kind := p.offerOwner(source, candidate, document, draft.Merchant)
@@ -66,7 +66,7 @@ func (p *Pipeline) acceptOffer(source Source, candidate model.Candidate, documen
 			draft.Campaign = name
 		}
 	}
-	host, discovered := p.resolveProduct(source, document, path, kind, &draft, &merchant)
+	host, discovered := p.resolveProduct(source, document, path, observed, kind, &draft, &merchant)
 	result := prepareOffer(merchant, kind, source, candidate, document, draft, quote, now)
 	// 推广地址只由本次提取生成，独立于复查、商品身份和历史报价使用的直链。
 	if merchant.Affiliate != nil && draft.PurchaseURL != "" && draft.AffiliateURL != draft.PurchaseURL {
@@ -124,12 +124,13 @@ resolveProduct
 @Return host string 自动登记主机
 @Return discovered string 未确认的附加主机
 */
-func (p *registry) resolveProduct(source Source, document model.Document, path []string, kind string, draft *extractedOffer, owner *Merchant) (string, string) {
+func (p *registry) resolveProduct(source Source, document model.Document, path, observed []string, kind string, draft *extractedOffer, owner *Merchant) (string, string) {
 	merchant := *owner
 	// 先用商家的注册域归并，商品路径和结算参数原样保留。社区可根据实际页面及链接发现未知商家。
 	host, discovered := "", ""
 	if kind == "community" && source.Merchant == "" {
-		sites := []string{}
+		// 纳入本任务实际抓取到的公开页面主机，避免论坛页链接截断导致已抓取的商家域名无法归属。
+		sites := append([]string{}, observed...)
 		for _, raw := range slices.Concat([]string{document.URL}, document.Links, path) {
 			if u, ok := publicURL(raw); ok {
 				sites = append(sites, u.Hostname())

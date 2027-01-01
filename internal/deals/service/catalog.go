@@ -122,6 +122,9 @@ func (p *Pipeline) catalogCurrent(ctx context.Context, a *batchApplication, offe
 	if a.catalog == nil {
 		return true, nil
 	}
+	if a.initialLatest == nil {
+		a.initialLatest = map[string]uint{}
+	}
 	checked := map[string]bool{}
 	for _, item := range offers {
 		id := item.Record.MerchantID
@@ -129,9 +132,15 @@ func (p *Pipeline) catalogCurrent(ctx context.Context, a *batchApplication, offe
 			continue
 		}
 		hosts := slices.Concat(p.merchantByID[id].Hosts, []string{item.Host})
-		latest, err := a.db.LatestCampaign(ctx, id)
-		if err != nil {
-			return false, err
+		// 同批事务内首条写入会推进数据库最大 ID；缓存本批写入前的初始水位，避免同批后续同商家条目被误判为并发新增。
+		latest, cached := a.initialLatest[id]
+		if !cached {
+			var err error
+			latest, err = a.db.LatestCampaign(ctx, id)
+			if err != nil {
+				return false, err
+			}
+			a.initialLatest[id] = latest
 		}
 		if !slices.ContainsFunc(hosts, func(host string) bool {
 			version, ok := a.catalog[model.SiteRoot(host)]

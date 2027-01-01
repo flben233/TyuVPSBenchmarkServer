@@ -975,3 +975,90 @@ func TestDealsSoftToolFailureAllowsSkippedAnd404NoTransient(t *testing.T) {
 		t.Fatalf("http_404 review should not use short transient backoff: next_check=%v", camp.NextCheck)
 	}
 }
+
+/*
+TestDealsSameBatchCatalogAndObservedHost
+@Description 验证同批多条同商家候选共享入库前目录水位、社区引文可借助实抓页面归属商家以及拒因摘要记录。
+@Create Antigravity 2027-01-01
+@Param t *testing.T 测试上下文
+*/
+func TestDealsSameBatchCatalogAndObservedHost(t *testing.T) {
+	ctx, db, now := context.Background(), openDealsTestDB(t), time.Now().UTC()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/internal/deals/tasks":
+			w.WriteHeader(202)
+		case strings.HasSuffix(r.URL.Path, "/ack"):
+			fmt.Fprint(w, `{}`)
+		case strings.HasSuffix(r.URL.Path, "/result"):
+			fmt.Fprint(w, `{
+				"catalog": {"nocser.test": 0, "enderhost.test": 0},
+				"documents": [
+					{"url": "https://www.nocser.test/dedi", "text": "Dedi $50/mo"},
+					{"url": "https://www.nocser.test/vps", "text": "VPS $13/mo"},
+					{"url": "https://billing.enderhost.test/cart", "text": "NY KVM $29.38/yr"}
+				],
+				"results": [
+					{"item_id": "nocser-1", "status": "accepted", "offers": [{"merchant": "Nocser", "campaign": "Dedi Sale", "plan": "Dedi 1", "price": "50", "currency": "USD", "billing_months": 1, "official_url": "https://www.nocser.test/", "purchase_url": "https://www.nocser.test/dedi", "evidence_url": "https://www.nocser.test/dedi", "quote": "Dedi $50/mo"}]},
+					{"item_id": "nocser-2", "status": "accepted", "offers": [{"merchant": "Nocser", "campaign": "VPS Sale", "plan": "VPS 2C", "price": "13", "currency": "USD", "billing_months": 1, "official_url": "https://www.nocser.test/", "purchase_url": "https://www.nocser.test/vps", "evidence_url": "https://www.nocser.test/vps", "quote": "VPS $13/mo"}]},
+					{"item_id": "ender-1", "status": "accepted", "offers": [{"merchant": "EnderHost", "campaign": "Christmas Sale", "plan": "NY KVM 4GB", "price": "29.38", "currency": "USD", "billing_months": 12, "official_url": "https://enderhost.test/", "purchase_url": "https://billing.enderhost.test/cart", "evidence_url": "https://forum.test/ender", "quote": "NY KVM $29.38/yr"}]},
+					{"item_id": "bad-ev", "status": "accepted", "offers": [{"merchant": "Ghost", "campaign": "Ghost", "plan": "VPS", "price": "5", "currency": "USD", "billing_months": 1, "evidence_url": "https://missing.test/404", "quote": "VPS $5"}]}
+				]
+			}`)
+		default:
+			id := strings.TrimPrefix(r.URL.Path, "/internal/deals/tasks/")
+			fmt.Fprintf(w, `{"id":%q,"state":"succeeded","events":[{"seq":1,"step":"succeeded"}],"usage":{"model_calls":2}}`, id)
+		}
+	}))
+	defer api.Close()
+	cfg := service.Settings{Sources: []service.Source{{ID: "forum", Name: "Forum", Kind: "rss", URL: "https://forum.test/feed"}}}
+	p, err := service.Open(db, cfg, api.URL, "internal", nil)
+	must(err)
+
+	// ender-1 的论坛原帖 Links 刻意不包含 enderhost.test，模拟论坛页链接截断场景。
+	for _, row := range []struct {
+		key, url, text string
+	}{
+		{"nocser-1", "https://forum.test/nocser1", "Dedi $50/mo"},
+		{"nocser-2", "https://forum.test/nocser2", "VPS $13/mo"},
+		{"ender-1", "https://forum.test/ender", "NY KVM $29.38/yr"},
+		{"bad-ev", "https://forum.test/bad", "Ghost $5"},
+	} {
+		must(db.Create(&model.Candidate{
+			Key: row.key, SourceID: "forum", Hash: row.key, CollectedAt: now,
+			Document: model.Document{URL: row.url, Text: row.text, Links: []string{row.url}},
+		}).Error)
+	}
+	must(p.Publish(ctx, now))
+	syncTasks(t, p)
+
+	var task model.AgentTask
+	must(db.First(&task).Error)
+	byID := map[string]model.TaskItem{}
+	for _, it := range task.Items {
+		byID[it.ID] = it
+	}
+	for _, okID := range []string{"nocser-1", "nocser-2", "ender-1"} {
+		if byID[okID].Status != "applied" {
+			t.Fatalf("%s expected applied, got %+v", okID, byID[okID])
+		}
+	}
+	if byID["bad-ev"].Status != "retry" || byID["bad-ev"].Summary != "evidence_mismatch" {
+		t.Fatalf("bad-ev expected retry with evidence_mismatch, got %+v", byID["bad-ev"])
+	}
+	var count int64
+	must(db.Model(&model.Campaign{}).Where("merchant_id = ?", "auto:nocser.test").Count(&count).Error)
+	if count != 2 {
+		t.Fatalf("expected 2 nocser campaigns in same batch, got %d", count)
+	}
+	must(db.Model(&model.Campaign{}).Where("merchant_id = ?", "auto:enderhost.test").Count(&count).Error)
+	if count != 1 {
+		t.Fatalf("expected 1 enderhost campaign from observed page host, got %d", count)
+	}
+}

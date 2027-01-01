@@ -34,6 +34,7 @@ type remoteStatus struct {
 type decision struct {
 	ID     string           `json:"item_id"` // 输入条目标识
 	Status string           // 处理状态
+	Reason string           // 模型给出的简短原因
 	Offers []extractedOffer // 提取报价
 	Review store.Review     // 复查结论
 }

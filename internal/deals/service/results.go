@@ -108,6 +108,7 @@ type batchApplication struct {
 	transientTool bool             // 存在瞬时工具故障时复查走短退避
 	now           time.Time        // 本轮提交时间
 	catalog       map[string]uint  // 实际检索过的商家和查询时的活动水位
+	initialLatest map[string]uint  // 本批写入前各商家的初始活动水位，避免同批前一条写入误杀后一条
 }
 
 /*
@@ -163,6 +164,7 @@ func (p *Pipeline) applyBatch(ctx context.Context, db *store.Store, task *model.
 		db: db, task: task, batch: batch, now: now, pages: out.Documents, catalog: out.Catalog,
 		failedTool:    slices.ContainsFunc(task.Events, isHardToolFailure),
 		transientTool: slices.ContainsFunc(task.Events, isTransientToolFailure),
+		initialLatest: map[string]uint{},
 	}
 	// 每个输入必须恰好匹配一条回答，重复 ID 和漏答均不采信。
 	answers := make(map[string]decision, len(out.Results))
@@ -299,6 +301,11 @@ func (p *Pipeline) applyCandidate(ctx context.Context, a *batchApplication, n in
 			info.Status = "skipped"
 			return a.db.Publish(ctx, c, nil)
 		}
+		if len(docs) == 0 {
+			info.Summary = "no_evidence"
+		} else {
+			info.Summary = "tool_failed"
+		}
 	case "accepted":
 		docs := p.itemEvidence(a.batch, item, a.pages)
 		// 先校验整个候选的快照，同一活动有多条明细时不能逐条比较递增的修订号。
@@ -307,27 +314,33 @@ func (p *Pipeline) applyCandidate(ctx context.Context, a *batchApplication, n in
 			return err
 		}
 		if !ok {
+			info.Summary = "ref_mismatch"
 			break
 		}
 		offers := p.batchOffers(p.sourceByID[a.batch.Source], c, docs, d.Offers, a.batch.AsOf)
+		if len(offers) == 0 {
+			info.Summary = "evidence_mismatch"
+			break
+		}
 		if ok, err := p.catalogCurrent(ctx, a, offers); err != nil {
 			return err
 		} else if !ok {
+			info.Summary = "catalog_stale"
 			break
 		}
-		if len(offers) > 0 {
-			info.Status, info.Count, info.Summary = "applied", 0, offers[0].Title
-			for _, offer := range offers {
-				if !offer.Unchanged {
-					info.Count++
-				}
-				a.recordEvidence(info, offer.Evidence.URL)
+		info.Status, info.Count, info.Summary = "applied", 0, offers[0].Title
+		for _, offer := range offers {
+			if !offer.Unchanged {
+				info.Count++
 			}
-			if info.Count == 0 {
-				info.Status, info.Summary = "skipped", "已有活动，仅更新来源证据"
-			}
-			return a.db.Publish(ctx, c, offers)
+			a.recordEvidence(info, offer.Evidence.URL)
 		}
+		if info.Count == 0 {
+			info.Status, info.Summary = "skipped", "已有活动，仅更新来源证据"
+		}
+		return a.db.Publish(ctx, c, offers)
+	default:
+		info.Summary = firstText(limitText(d.Reason, 160), d.Status, "missing_decision")
 	}
 	c.RetryMode = a.retryMode(info)
 	return a.db.ScheduleRetry(ctx, c, a.now)
@@ -364,6 +377,13 @@ batchOffers
 @Return offers []model.OfferWithEvidence 可提交的报价
 */
 func (p *Pipeline) batchOffers(s Source, c model.Candidate, docs []model.Document, drafts []extractedOffer, at time.Time) []model.OfferWithEvidence {
+	// 收集本批实际抓取到的公开页面主机，供社区来源归属商家时使用。
+	observed := make([]string, 0, len(docs))
+	for _, doc := range docs {
+		if u, ok := publicURL(doc.URL); ok {
+			observed = append(observed, u.Hostname())
+		}
+	}
 	// 同一 URL 可能对应多个分页片段或截图。每份报价必须由其中一份文档独立支持。
 	var offers []model.OfferWithEvidence
 	for _, draft := range drafts {
@@ -381,7 +401,7 @@ func (p *Pipeline) batchOffers(s Source, c model.Candidate, docs []model.Documen
 				}
 			}
 			slices.Reverse(path)
-			o := p.acceptOffer(s, c, d, path, draft, at)
+			o := p.acceptOffer(s, c, d, path, observed, draft, at)
 			if o == nil {
 				continue
 			}
