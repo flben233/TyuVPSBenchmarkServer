@@ -206,7 +206,9 @@ class Evidence:
                         self.run.event("tool_failed", tool=name, host=host, error=category)
                         if category in _FETCH_FALLBACK_ERRORS:
                             self.fetch_blocked[host] = category
-                            self.run.queue.mark_fetch_blocked(host, category)
+                            # 仅对确定性的 robots.txt 拒绝写入跨任务缓存；401/403/409 可能为偶发风控，仅在当前任务内短路。
+                            if category == "robots_disallowed":
+                                self.run.queue.mark_fetch_blocked(host, category)
                             hint = TextContent(
                                 type="text",
                                 text=(f"Fetch is blocked on {host} ({category}). "

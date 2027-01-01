@@ -606,7 +606,8 @@ async def test_native_tools_follow_observed_links_and_share_one_session(tmp_path
             if name == "fetch":
                 return native_tools("fetch")
             return native_tools("browser_navigate", "browser_snapshot", "browser_select_option",
-                                "browser_take_screenshot", "browser_run_code_unsafe", "browser_tabs", "browser_type")
+                                "browser_take_screenshot", "browser_run_code_unsafe", "browser_tabs",
+                                "browser_close", "browser_type")
 
         async def call_tool(tool, args, **kwargs):
             calls.append((tool, args))
@@ -718,8 +719,19 @@ async def test_fetch_robots_and_4xx_short_circuit_and_ttl(tmp_path):
         third = await journal2(SimpleNamespace(name="fetch", args={"url": "https://shop.test/cart.php?a=3"}), blocked_fetch)
         assert third.isError and "robots_disallowed" in third.content[0].text
         assert len(fetch_calls) == 1
+        # http_403 仅在当前任务内短路，不写入跨任务缓存，避免偶发风控误伤后续任务。
+        async def transient_403(request):
+            fetch_calls.append(request.args["url"])
+            return CallToolResult(isError=True, content=[TextContent(type="text", text="Failed to fetch: status code 403")])
+
+        r403_first = await journal1(SimpleNamespace(name="fetch", args={"url": "https://forum.test/1"}), transient_403)
+        assert r403_first.isError and "browser_navigate" in r403_first.content[-1].text
+        r403_same_task = await journal1(SimpleNamespace(name="fetch", args={"url": "https://forum.test/2"}), transient_403)
+        assert r403_same_task.isError and "http_403" in r403_same_task.content[0].text
+        assert len(fetch_calls) == 2
+        assert not q.is_fetch_blocked("forum.test")
         events = [e["error"] for e in q.status(batch1.task_id)["events"] if e["step"] == "tool_failed"]
-        assert events == ["robots_disallowed", "fetch_short_circuit"]
+        assert events == ["robots_disallowed", "fetch_short_circuit", "http_403", "fetch_short_circuit"]
     finally:
         q.db.close()
 
