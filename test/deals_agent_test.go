@@ -260,7 +260,7 @@ func TestDealsAgentCrossSource(t *testing.T) {
 
 /*
 TestDealsUnlistedLinks
-@Description 社区可从实际链接发现商家并访问其子域和任意路径，同批其他帖子不能借用无关站点。
+@Description 社区可从实际链接发现商家并访问其子域和任意路径，且非公开地址仍被拒绝。
 @Create OpenCode 2026-12-13
 @Param t *testing.T 测试上下文
 */
@@ -272,19 +272,20 @@ func TestDealsUnlistedLinks(t *testing.T) {
 		if len(b.Hosts) != 0 {
 			t.Error("community batch was granted merchant permissions")
 		}
-		var docs []model.Document
-		if item.ID == "first" {
-			docs = []model.Document{
-				{URL: entry, Links: []string{sale}},
-				{URL: sale, Text: "VPS $10/year", Official: true, Links: []string{product}},
-				{URL: product, Links: []string{product + "/4"}},
-				{URL: product + "/4", Links: []string{product + "/5"}},
-				{URL: product + "/5", Text: "VPS $10/year"},
-				{URL: product + "/fake", Parent: sale, Text: "VPS $10/year"},
-			}
+		if item.ID != "first" {
+			return nil, nil
+		}
+		docs := []model.Document{
+			{URL: entry, Links: []string{sale}},
+			{URL: sale, Text: "VPS $10/year", Official: true, Links: []string{product}},
+			{URL: product, Links: []string{product + "/4"}},
+			{URL: product + "/4", Links: []string{product + "/5"}},
+			{URL: product + "/5", Text: "VPS $10/year"},
+			{URL: product + "/fake", Parent: sale, Text: "VPS $10/year"},
+			{URL: "http://127.0.0.1/private", Text: "VPS $10/year"},
 		}
 		var offers []map[string]any
-		for _, url := range []string{sale, product + "/5", product + "/fake"} {
+		for _, url := range []string{sale, product + "/5", product + "/fake", "http://127.0.0.1/private"} {
 			offers = append(offers, map[string]any{"merchant": "New", "plan": "VPS", "campaign": item.ID + url, "price": "10", "currency": "USD", "billing_months": 12, "purchase_url": product, "quote": "VPS $10/year", "evidence_url": url})
 		}
 		return offers, docs
@@ -890,5 +891,87 @@ func TestDealsReviewScheduling(t *testing.T) {
 	must(db.First(&c, c.ID).Error)
 	if c.ReviewFailures != 0 || !c.NextCheck.Equal(now.Add(6*time.Hour)) {
 		t.Fatalf("backoff not reset: %+v", c)
+	}
+}
+
+/*
+TestDealsSoftToolFailureAllowsSkippedAnd404NoTransient
+@Description 验证可降级的 fetch 拦截不会连坐同批跳过项，且复查 404 不触发 15 分钟短退避。
+@Create Antigravity 2026-12-31
+@Param t *testing.T 测试上下文
+*/
+func TestDealsSoftToolFailureAllowsSkippedAnd404NoTransient(t *testing.T) {
+	ctx, db, now := context.Background(), openDealsTestDB(t), time.Now().UTC()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	var phase string
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/internal/deals/tasks":
+			w.WriteHeader(202)
+		case strings.HasSuffix(r.URL.Path, "/ack"):
+			fmt.Fprint(w, `{}`)
+		case strings.HasSuffix(r.URL.Path, "/result"):
+			if phase == "review" {
+				fmt.Fprint(w, `{"documents":[],"results":[{"item_id":"1","status":"retry"}]}`)
+			} else {
+				fmt.Fprint(w, `{"documents":[],"results":[{"item_id":"skip-me","status":"skipped"}]}`)
+			}
+		default:
+			id := strings.TrimPrefix(r.URL.Path, "/internal/deals/tasks/")
+			errCode := "robots_disallowed"
+			if phase == "hard" {
+				errCode = "TimeoutError"
+			} else if phase == "review" {
+				errCode = "http_404"
+			}
+			fmt.Fprintf(w, `{"id":%q,"state":"succeeded","events":[{"seq":1,"step":"tool_failed","tool":"fetch","error":%q},{"seq":2,"step":"succeeded"}],"usage":{"model_calls":1}}`, id, errCode)
+		}
+	}))
+	defer api.Close()
+	cfg := service.Settings{Sources: []service.Source{{ID: "forum", Name: "Forum", Kind: "rss", URL: "https://forum.test/feed"}}}
+	p, err := service.Open(db, cfg, api.URL, "internal", nil)
+	must(err)
+
+	// 1. 软拦截（robots_disallowed）不应阻止同批 skipped 条目正常消费。
+	phase = "soft"
+	must(db.Create(&model.Candidate{
+		Key: "skip-me", SourceID: "forum", Hash: "h1", CollectedAt: now,
+		Document: model.Document{URL: "https://forum.test/1", Text: "discussion only"},
+	}).Error)
+	must(p.Publish(ctx, now))
+	syncTasks(t, p)
+	var c1 model.Candidate
+	must(db.Where("key = ?", "skip-me").First(&c1).Error)
+	if c1.ProcessedHash != "h1" {
+		t.Fatalf("soft tool failure wrongly blocked skipped candidate: %+v", c1)
+	}
+
+	// 2. 硬故障（TimeoutError）仍应阻止 skipped 条目被消费。
+	phase = "hard"
+	must(db.Model(&model.Candidate{}).Where("key = ?", "skip-me").Updates(map[string]any{"hash": "h2", "processed_hash": "", "retry_after": time.Time{}}).Error)
+	must(p.Publish(ctx, now))
+	syncTasks(t, p)
+	must(db.Where("key = ?", "skip-me").First(&c1).Error)
+	if c1.ProcessedHash != "" || !c1.RetryAfter.After(now) {
+		t.Fatalf("hard tool failure should schedule retry instead of skipping: %+v", c1)
+	}
+
+	// 3. 复查遇到 http_404 不应归类为 transient（15 分钟短退避），应走正常复查周期。
+	phase = "review"
+	camp := model.Campaign{Key: "c404", MerchantID: "auto:shop.test", State: model.Active, Confirmed: now, Title: "404 Sale"}
+	must(db.Create(&camp).Error)
+	off := model.Offer{CampaignID: camp.ID, Key: "o404", Terms: model.OfferTerms{PurchaseURL: "https://shop.test/gone"}}
+	must(db.Create(&off).Error)
+	must(db.Create(&model.SourceEvidence{DealID: off.ID, Key: "e404", Kind: "community", SourceID: "forum"}).Error)
+	must(p.Recheck(ctx, now))
+	syncTasks(t, p)
+	must(db.First(&camp, camp.ID).Error)
+	if camp.NextCheck.Before(now.Add(6 * time.Hour)) {
+		t.Fatalf("http_404 review should not use short transient backoff: next_check=%v", camp.NextCheck)
 	}
 }

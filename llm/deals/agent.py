@@ -25,7 +25,9 @@ missing, a required tool failed, login is needed or eligibility is uncertain. No
 Do not repeat a denied or failed call. Use another allowed method if available, otherwise return
 retry for the affected items and finish the batch using evidence already collected.
 Use the actual MCP tool schemas even if a Skill suggests obsolete arguments. Prefer fetch with
-max_length=16000 and continue truncated pages with start_index. A CSS selector is only a hint.
+max_length=16000 and continue truncated pages with start_index. If fetch is blocked by robots.txt
+or HTTP 401/403/409, switch to browser_navigate immediately and do not retry fetch on that host.
+A CSS selector is only a hint.
 For dynamic pages use browser_navigate then browser_snapshot with no filename for inline text.
 Work on one browser page at a time. A snapshot file link alone is not page evidence.
 Use snapshot references for dropdowns, tabs and radio options. Take a fresh snapshot after changes.
@@ -33,8 +35,8 @@ Cite supplied source documents or captured tool evidence. Copy each evidence_id 
 and URL from the same tool result. Do not invent IDs for browser actions without one.
 You may test public coupons in the anonymous cart when appropriate. Use the actual product and term.
 Never request file output. Only report a SKU explicitly present in a document or product URL.
-Use public HTTPS paths and subdomains under the entry or observed sites. Follow real links
-to new sites. Use as_of for current time. Never log in, submit personal data, place an order or pay.
+Use public HTTPS URLs and prefer links from the entry or observed pages. Use as_of for current time.
+Never log in, submit personal data, place an order or pay.
 Never publish private, personalized or one-use codes, personal links, names or account details.
 Give concise reasons and descriptions in Simplified Chinese. Do not delegate."""
 

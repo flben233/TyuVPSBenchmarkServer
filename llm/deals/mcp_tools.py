@@ -108,9 +108,10 @@ async def task_tools(batch, run):
                     session = await stack.enter_async_context(client.session(name))
                     interceptor = evidence.lookup if name == "deals" else evidence
                     native = await load_mcp_tools(session, server_name=name, tool_interceptors=[interceptor])
-                # Browser interaction uses the native schemas; host-side code execution isn't a page action.
+                # Browser interaction uses the native schemas; host-side code execution and multi-tab switching are excluded.
                 tools.extend(t for t in native if (t.name in CATALOG_TOOLS) == (name == "deals")
                              and not t.name.startswith("browser_run_code")
+                             and t.name != "browser_tabs"
                              and not (evidence.text_only and t.name == "browser_take_screenshot"))
             except Exception as exc:
                 run.event("tool_failed", tool=name, error=type(exc).__name__)

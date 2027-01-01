@@ -87,13 +87,15 @@ Go 提供只读 Streamable HTTP MCP：`POST /internal/deals/mcp`。Python 使用
 
 | 后端变量 | 默认 | 用途 |
 | --- | --- | --- |
-| `DEALS_UPDATE_INTERVAL` | `30m` | 增量上新 |
+| `DEALS_UPDATE_INTERVAL` | `30m` | 增量上新水位；官网与商家 RSS 默认轮询 |
+| `DEALS_COLLECT_INTERVAL` | `5m` | 来源采集调度周期 |
+| `DEALS_PUBLISH_INTERVAL` | `5m` | 候选消费（Publish）调度周期 |
 | `DEALS_RECHECK_INTERVAL` | `6h` | 复查活动与库存 |
 | `DEALS_HIDE_AFTER` | `168h` | 暂时隐藏阈值，小于 `720h` |
 | `DEALS_DAILY_TOKENS` | `0` | 每 UTC 日按模型返回的 usage 计量；0 不限制 |
 | `DEALS_NOTIFY_URL` | 空 | Apprise 接收地址，配合 `config.json` 的 `appriseUrl` |
 
-三个时长使用 Go 时长格式，最小 `1m`。个人中心管理员「优惠管理」Tab 使用以下管理员 Bearer 接口：
+表中时长使用 Go 时长格式，最小 `1m`。`DEALS_COLLECT_INTERVAL` 和 `DEALS_PUBLISH_INTERVAL` 分别控制采集与 Publish 两个独立定时入口；来源仍按各自 `NextPoll` 到期轮询，Publish 可消费水位仍由 `DEALS_UPDATE_INTERVAL` 决定。个人中心管理员「优惠管理」Tab 使用以下管理员 Bearer 接口：
 
 - `GET /api/admin/deals`：来源健康、全局商家追踪数 `Tracking` 和库存追踪数 `Stock`、设置与近期操作。统计不受列表筛选影响。`POST` 仍处理管理操作。
 - `GET /api/admin/deals/campaigns`：所有状态的活动摘要。`q` 按商家或标题做字面量包含匹配，`state` 按活动状态、`source` 按任一套餐的证据类别筛选。`page` 从 1 开始，`page_size` 默认 10、最大 50，按最近变化时间和 ID 倒序，响应包含 `data`、`total`、`page`、`page_size`。
