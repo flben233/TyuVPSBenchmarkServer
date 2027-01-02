@@ -10,9 +10,27 @@ const path = `/merchant/${merchant.host}`;
 const pageUrl = n => listPath(path, n);
 if (route.params.host !== merchant.host) await navigateTo(pageUrl(page), { redirectCode: 301, replace: true });
 
-const title = `${merchant.name} VPS 优惠与实测${page > 1 ? ` · 第 ${page} 页` : ""} - Lolicon VPS`;
-const description = `${merchant.name}（${merchant.host}）收录 ${total} 场优惠活动、${reports.length} 篇实测。查看套餐报价、优惠码、续费条件与历史记录。`;
-useSeoMeta({ title, description, ogTitle: title, ogDescription: description, ogType: "website" });
+const activeCount = deals.filter(d => d.state === "active").length;
+const stockCount = deals.filter(d => d.state === "stock").length;
+const isThinEndedMerchant = page === 1 && activeCount === 0 && stockCount === 0 && reports.length === 0;
+const title = `${merchant.name} (${merchant.host}) VPS 优惠码、历史价格与三网实测${page > 1 ? ` · 第 ${page} 页` : ""} - Lolicon VPS`;
+const highlightDeal = deals[0]?.title || deals[0]?.plan || "";
+const highlightReport = reports[0]?.title || "";
+const merchantOverview = [
+  `${merchant.name}（${merchant.host}）共收录 ${total} 场 VPS 优惠活动（当前在售 ${activeCount} 场${stockCount ? `、追踪补货 ${stockCount} 场` : ""}）与 ${reports.length} 篇服务器实测报告`,
+  highlightDeal && `近期活动包含「${highlightDeal}」`,
+  highlightReport && `最新实测「${highlightReport}」`,
+  "提供套餐配置、公开优惠码、首期与续费价格、历史低价走势及三网回程评测参考。",
+].filter(Boolean).join("，");
+const description = merchantOverview.slice(0, 160);
+useSeoMeta({
+  title,
+  description,
+  ogTitle: title,
+  ogDescription: description,
+  ogType: "website",
+  ...(isThinEndedMerchant ? { robots: "noindex, follow" } : {}),
+});
 usePageSchema((url, absolute) => [
   { "@type": "CollectionPage", url, name: title, description,
     about: { "@type": "Organization", name: merchant.name, url: `https://${merchant.host}/` },
@@ -43,6 +61,7 @@ onMounted(() => {
         <span>收录 {{ total }} 场活动</span>
         <a v-if="reports.length" href="#reports" class="content-link">{{ reports.length }} 篇实测</a>
       </div>
+      <p class="catalog-note">{{ merchantOverview }}</p>
       <el-card v-for="group in groups" :key="group.name" shadow="never">
         <h2>{{ group.name }}</h2>
         <HomeCampaign v-for="offer in group.rows" :key="offer.id" :offer="offer" eager />
@@ -55,7 +74,7 @@ onMounted(() => {
           <span>{{ report.title }}</span><time>{{ report.time.slice(0, 10) }}</time>
         </NuxtLink>
       </el-card>
-      <p class="catalog-note">实测结果仅代表测试时的对应配置。标注为推广的链接可能为本站带来佣金。</p>
+      <p class="catalog-note">实测结果仅代表测试时的对应配置，优惠价格与库存状态以商家官网实时页面为准。</p>
     </div>
   </main>
 </template>

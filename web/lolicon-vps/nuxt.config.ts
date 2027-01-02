@@ -16,14 +16,14 @@ export default defineNuxtConfig({
   app: {
     head: {
       htmlAttrs: { lang: "zh-CN" },
-      title: "Lolicon VPS - 云服务器评测", // 网站标题
+      title: "Lolicon VPS - 全球 VPS 优惠码、历史低价与云服务器三网回程实测", // 网站标题
       meta: [
         { charset: "utf-8" },
         { name: "viewport", content: "width=device-width, initial-scale=1" },
         {
           name: "description",
           content:
-            "VPS云服务器性能评测平台，提供VPS测速、服务器监控、IP查询、路由追踪、WHOIS查询等工具，支持三网回程线路测试与流媒体解锁检测",
+            "Lolicon VPS 云服务器性能评测与全球 VPS 优惠追踪平台，提供融合怪性能实测、电信/联通/移动三网回程路由追踪、流媒体解锁检测、Looking Glass 节点汇总以及 IP/WHOIS 在线诊断工具。",
         },
         {
           name: "keywords",

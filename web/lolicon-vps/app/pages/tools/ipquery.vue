@@ -1,14 +1,29 @@
 <script setup>
 useHead({
-  title: 'IP查询 - Lolicon VPS',
+  title: '在线 IP 地址归属地、ASN 与代理/机房检测查询工具 - Lolicon VPS',
   meta: [
-    { name: 'description', content: 'IP地址查询工具，查询IP地理位置、ISP信息、ASN信息、数据中心检测、代理VPN检测等详细信息，支持多种数据源' },
-    { name: 'keywords', content: 'IP查询,IP地址查询,IP归属地,IP地理位置,ISP查询,ASN查询,IP代理检测,VPN检测,数据中心检测,IP地址定位' },
-    { property: 'og:title', content: 'IP查询 - Lolicon VPS' },
-    { property: 'og:description', content: 'IP地址查询工具，查询IP地理位置、ISP等详细信息' },
+    { name: 'description', content: '免费在线 IPv4/IPv6 地址查询工具，支持多数据源快速查询 IP 地理位置、ISP 运营商、ASN 自治系统编号、数据中心/机房属性、原生与广播 IP 识别及代理 VPN 风险检测，适合 VPS 选购与网络排查。' },
+    { name: 'keywords', content: 'IP查询,IP地址查询,IP归属地,IP地理位置,ISP查询,ASN查询,IP代理检测,VPN检测,数据中心检测,原生IP检测' },
+    { property: 'og:title', content: '在线 IP 地址归属地、ASN 与代理/机房检测查询工具 - Lolicon VPS' },
+    { property: 'og:description', content: '支持多数据源在线查询 IP 归属地、ISP、ASN、数据中心属性及代理/VPN 风险检测。' },
     { property: 'og:type', content: 'website' }
   ]
 });
+
+const ipFaqs = [
+  {
+    q: '为什么不同数据源查出的 IP 归属地或机房信息不一样？',
+    a: '各家 IP 地理库更新周期和判定策略不同，特别是跨国广播 IP（Anycast/BGP 广播段）在注册地与实际使用地之间存在差异。切换多个数据源交叉核对可以更准确地判断 IP 的真实属性。',
+  },
+  {
+    q: 'ASN、ISP 和数据中心（Datacenter）标签对 VPS 有什么意义？',
+    a: 'ASN（自治系统号）标识 IP 所属的网络运营主体，数据中心标签用于区分商业机房 IP 与住宅宽带（ISP/Residential）IP。通常家宽/双 ISP 属性在流媒体解锁和风控网站访问上通过率更高。',
+  },
+  {
+    q: '支持查询 IPv6 或留空查询本机 IP 吗？',
+    a: '支持直接输入公网 IPv4、IPv6 地址或域名进行查询；留空点击查询则会自动检测当前请求出口的公网 IP 详情。',
+  },
+];
 
 const { ipQuery, dataSourceOptions } = useTool();
 
@@ -339,6 +354,11 @@ const spanMethod = ({ row, column, rowIndex, columnIndex }) => {
             </el-collapse>
           </el-card>
         </div>
+        <ToolGuide
+          title="IP 地址查询说明与常见指标解读"
+          intro="输入任意公网 IPv4/IPv6 地址即可查询所属国家/地区、城市、ISP 运营商、ASN 自治系统编号以及数据中心与代理风险属性，帮助快速评估 VPS 的 IP 质量、原生归属与风控情况。"
+          :faqs="ipFaqs"
+        />
       </el-col>
 
       <el-col :span="6" :xs="0" :offset="1">

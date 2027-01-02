@@ -13,13 +13,20 @@ const summary = reportSummary(report.value);
 const reportTitle = computed(
   () => report.value?.title || `测试报告 #${reportId}`,
 );
+const fullReportTitle = computed(() =>
+  reportTitle.value.length < 22
+    ? `${reportTitle.value} - VPS 性能与三网回程实测报告 - Lolicon VPS`
+    : `${reportTitle.value} - Lolicon VPS`,
+);
 const reportDescription = computed(() => {
-  if (summary) return summary;
-  return `${report.value.title || `测试报告 #${reportId}`} - 查看详细的VPS性能测试数据，包括CPU、内存、磁盘、网络速度、回程路由、流媒体解锁等信息`;
+  const base = summary
+    ? `${reportTitle.value}：${summary} 完整查看 CPU 跑分、内存与磁盘读写、电信联通移动三网去程/回程路由及流媒体解锁实测数据。`
+    : `${reportTitle.value} - 查看详细的 VPS 云服务器性能实测报告，完整涵盖 CPU 性能、内存与磁盘 I/O 读写速度、全国三网 Ping 延迟、去程与回程路由追踪以及流媒体解锁检测结果。`;
+  return base.slice(0, 160);
 });
 
 useHead({
-  title: () => `${reportTitle.value} - Lolicon VPS`,
+  title: () => fullReportTitle.value,
   meta: [
     { name: "description", content: () => reportDescription.value },
     {
@@ -29,7 +36,7 @@ useHead({
     },
     {
       property: "og:title",
-      content: () => `${reportTitle.value} - Lolicon VPS`,
+      content: () => fullReportTitle.value,
     },
     { property: "og:description", content: () => reportDescription.value },
     { property: "og:type", content: "article" },

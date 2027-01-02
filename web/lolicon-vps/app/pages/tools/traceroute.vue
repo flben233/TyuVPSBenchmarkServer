@@ -1,14 +1,29 @@
 <script setup>
 useHead({
-  title: '路由追踪 - Lolicon VPS',
+  title: '在线路由追踪 (Traceroute) 与网络路径延迟诊断工具 - Lolicon VPS',
   meta: [
-    { name: 'description', content: '路由追踪工具，支持ICMP和TCP模式，追踪到目标服务器的网络路径，显示每一跳的延迟和地理位置信息' },
-    { name: 'keywords', content: '路由追踪,traceroute,网络诊断,ping,网络延迟,路由跟踪,NextTrace,ICMP,TCP,网络路径' },
-    { property: 'og:title', content: '路由追踪 - Lolicon VPS' },
-    { property: 'og:description', content: '路由追踪工具，追踪到目标服务器的网络路径' },
+    { name: 'description', content: '免费在线 Traceroute 路由追踪工具，基于 NextTrace 支持 ICMP 与 TCP 模式，实时探测目标服务器每一跳的 IP、ASN、地理位置、延迟（RTT）及可视化路径地图，轻松识别 CN2 GIA、9929、CMIN2 等网络线路。' },
+    { name: 'keywords', content: '路由追踪,traceroute,网络诊断,ping,网络延迟,路由跟踪,NextTrace,ICMP,TCP,三网回程,CN2 GIA' },
+    { property: 'og:title', content: '在线路由追踪 (Traceroute) 与网络路径延迟诊断工具 - Lolicon VPS' },
+    { property: 'og:description', content: '基于 NextTrace 的在线 ICMP/TCP 路由追踪工具，可视化展示每一跳延迟、ASN 与地理位置。' },
     { property: 'og:type', content: 'website' }
   ]
 });
+
+const traceFaqs = [
+  {
+    q: 'ICMP 模式和 TCP 模式路由追踪有什么区别？',
+    a: 'ICMP 模式使用常规 Ping 报文探测，适合大多数网络；当目标主机或中间防火墙禁 Ping（大量出现 * 号超时）时，可以切换到 TCP 模式并指定 80 或 443 端口进行探测。',
+  },
+  {
+    q: '如何从路由追踪结果识别电信 CN2、联通 9929 和移动 CMIN2？',
+    a: '观察跨国出口和核心骨干跳的 IP 与 ASN：电信 59.43.*（AS4809）代表 CN2 GT/GIA，202.97.*（AS4134）为普通 163；联通 219.158.*（AS4837）为 169 骨干，AS9929/AS10099 为联通精品网；移动 AS58807 为 CMIN2 优化链路，AS58453 为普通 CMI。',
+  },
+  {
+    q: '中间某几跳显示 * 号超时一定代表网络丢包吗？',
+    a: '不一定。许多骨干网路由器会限速或屏蔽 ICMP TTL 超时响应；只要后续节点以及最终目标跳能够正常响应且延迟稳定，中间单跳显示 * 属于正常现象。',
+  },
+];
 
 const { traceroute } = useTool();
 
@@ -154,6 +169,11 @@ const handleReset = () => {
             ></iframe>
           </div>
         </div>
+        <ToolGuide
+          title="在线路由追踪使用说明与线路识别指南"
+          intro="输入目标服务器的域名或 IP 地址，选择 ICMP 或 TCP 协议即可发起实时路由追踪，逐跳查看网络路径、延迟变化、ASN 运营商与地理节点，辅助排查跨网绕路、高延迟与丢包问题。"
+          :faqs="traceFaqs"
+        />
       </el-col>
 
       <el-col :span="6" :xs="0" :offset="1">

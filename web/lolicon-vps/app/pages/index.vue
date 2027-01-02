@@ -42,11 +42,13 @@ onUnmounted(() => clearInterval(intervalId));
 
 const title = computed(() => {
   const page = pages[currentTab.value];
-  return `Lolicon VPS - ${currentTab.value === "reports" ? "VPS 测试记录与三网回程实测" : "VPS 优惠与云服务器评测"}${page > 1 ? ` · 第 ${page} 页` : ""}`;
+  return `Lolicon VPS - ${currentTab.value === "reports"
+    ? "VPS 性能实测记录、三网回程线路与流媒体解锁评测"
+    : "全球 VPS 优惠码、历史低价与云服务器三网回程实测"}${page > 1 ? ` · 第 ${page} 页` : ""}`;
 });
 const description = computed(() => currentTab.value === "reports"
-  ? "浏览 VPS 性能实测记录，查看 CPU、磁盘、网络速度、三网回程和流媒体解锁结果。"
-  : "按商家浏览最新 VPS 优惠活动、优惠码、实付价格与续费条件，查看历史价格和云服务器评测。");
+  ? "浏览 Lolicon VPS 收录的云服务器性能实测记录，完整覆盖 CPU 跑分、内存与磁盘 I/O 读写速度、电信/联通/移动三网去程与回程路由追踪以及流媒体解锁检测结果。"
+  : "按商家聚合追踪全球最新 VPS 优惠活动、公开优惠码、首期实付价格、续费条件与库存补货动态，同步提供同条件历史低价对比与云服务器三网回程性能实测报告。");
 useSeoMeta({
   title,
   description,
@@ -58,7 +60,7 @@ useSeoMeta({
 
 <template>
   <div id="index-root">
-    <h1 id="home-title">主页</h1>
+    <h1 id="home-title">{{ currentTab === "reports" ? "VPS 性能实测与三网回程记录" : "VPS 优惠活动与云服务器实测" }}</h1>
     <el-segmented v-model="activeTab" :options="tabs" class="home-switcher" aria-label="主页内容">
       <template #default="{ item }">
         <NuxtLink class="plain-link" replace :to="listPath('/', pages[item.value], item.value)">{{ item.label }}</NuxtLink>

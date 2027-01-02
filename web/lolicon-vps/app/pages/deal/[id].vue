@@ -8,9 +8,25 @@ const merchantPath = deal.merchant_host && `/merchant/${deal.merchant_host}`;
 const name = deal.title || deal.plan;
 const heading = name.toLowerCase().includes(deal.merchant.toLowerCase()) ? name : `${deal.merchant} · ${name}`;
 const status = { stock: "已售罄", ended: "已结束" }[deal.state];
-const title = [heading, status || dealPrice(deal) || deal.coupon, "Lolicon VPS"].filter(Boolean).join(" - ");
-const description = [heading, status || dealPrice(deal), deal.coupon && `优惠码 ${deal.coupon}`,
-  `${deal.options.length} 款套餐`, deal.conditions, "查看首期和续费条款、同条件历史价格及活动来源。"].filter(Boolean).join("，").slice(0, 165);
+const priceText = dealPrice(deal);
+const titleParts = [heading, status || priceText || deal.coupon];
+if (heading.length < 24) titleParts.push("VPS 优惠与历史价格");
+titleParts.push("Lolicon VPS");
+const title = titleParts.filter(Boolean).join(" - ");
+const sampleOption = deal.options[0];
+const sampleSpec = sampleOption
+  ? [sampleOption.plan !== heading && sampleOption.plan, sampleOption.region, sampleOption.configuration].filter(Boolean).join(" / ")
+  : "";
+const dealOverview = [
+  `${deal.merchant} ${heading}`,
+  status ? `当前状态：${status}` : (priceText ? `实付起步价 ${priceText}` : ""),
+  deal.coupon && `公开优惠码 ${deal.coupon}`,
+  `共收录 ${deal.options.length} 款套餐`,
+  sampleSpec && `代表配置包含 ${sampleSpec}`,
+  deal.conditions,
+  "支持查看首期与续费条款、同条件历史最低价走势、库存补货状态及商家实测报告。",
+].filter(Boolean).join("，");
+const description = dealOverview.slice(0, 160);
 useSeoMeta({ title, description, ogTitle: title, ogDescription: description, ogType: "website" });
 usePageSchema((url, absolute) => {
   const parents = merchantPath ? [[deal.merchant, merchantPath]] : [];
@@ -37,6 +53,7 @@ usePageSchema((url, absolute) => {
           {{ deal.merchant }} 实测（{{ deal.report_count }}）
         </NuxtLink>
       </div>
+      <p class="catalog-note">{{ dealOverview }}</p>
       <el-card shadow="never">
         <el-alert v-if="status" type="warning" :closable="false"
           :title="deal.state === 'ended' ? '该活动已结束，以下价格与优惠码仅供历史参考。' : '套餐已售罄，正在追踪补货。'" />

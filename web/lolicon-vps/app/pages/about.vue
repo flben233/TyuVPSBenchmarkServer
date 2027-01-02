@@ -1,8 +1,9 @@
 <script setup>
-const description = "了解 Lolicon VPS 的作者、VPS 实测与优惠信息服务。";
+const title = "关于 Lolicon VPS - 云服务器性能评测、三网回程与 VPS 优惠追踪平台";
+const description = "了解 Lolicon VPS（lolicon.llc）的作者、开源项目架构与核心服务。本站提供云服务器融合怪性能实测、三网回程路由诊断、Looking Glass 节点汇总、IP/WHOIS 在线查询与全球 VPS 优惠历史低价追踪。";
 useSeoMeta({
-  title: "关于 - Lolicon VPS", description,
-  ogTitle: "关于 - Lolicon VPS", ogDescription: description, ogType: "website",
+  title, description,
+  ogTitle: title, ogDescription: description, ogType: "website",
 });
 </script>
 
