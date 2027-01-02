@@ -276,9 +276,10 @@ func (p *Pipeline) syncOne(ctx context.Context, old model.AgentTask) error {
 		return p.store.SyncTask(ctx, old, &t, nil)
 	}
 	// 先取配置读锁再开 SQLite 事务，和热导入保持一致的加锁顺序。
+	var hashIDs []uint
+	var hashKeys []string
 	p.configMu.RLock()
-	defer p.configMu.RUnlock()
-	return p.store.SyncTask(ctx, old, &t, func(db *store.Store) error {
+	err = p.store.SyncTask(ctx, old, &t, func(db *store.Store) error {
 		allowed, err := p.taskAllowed(ctx, db, t)
 		if err != nil {
 			return err
@@ -299,8 +300,16 @@ func (p *Pipeline) syncOne(ctx context.Context, old model.AgentTask) error {
 			}
 			t.Payload = full.Payload
 		}
-		return p.applyBatch(ctx, db, &t, out, *t.Finished)
+		hashIDs, hashKeys, err = p.applyBatch(ctx, db, &t, out, *t.Finished)
+		return err
 	})
+	p.configMu.RUnlock()
+	if err != nil {
+		return err
+	}
+	// 事务外计算并回填监控链接的基准内容指纹，不阻塞事务提交。
+	p.refreshCheckHashes(ctx, hashIDs, hashKeys)
+	return nil
 }
 
 /*

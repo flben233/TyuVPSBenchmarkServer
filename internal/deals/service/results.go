@@ -109,6 +109,8 @@ type batchApplication struct {
 	now           time.Time        // 本轮提交时间
 	catalog       map[string]uint  // 实际检索过的商家和查询时的活动水位
 	initialLatest map[string]uint  // 本批写入前各商家的初始活动水位，避免同批前一条写入误杀后一条
+	hashIDs       []uint           // 事务提交后需刷新基准指纹的活动 ID
+	hashKeys      []string         // 事务提交后需刷新基准指纹的活动业务键
 }
 
 /*
@@ -131,7 +133,7 @@ func isHardToolFailure(e model.AgentEvent) bool {
 
 /*
 isTransientToolFailure
-@Description 仅对不可恢复且非确定性的工具故障走 15 分钟短退避，避免复查高频空转。
+@Description 仅对不可恢复且非确定性的工具故障走短退避，避免复查高频空转。
 @Param e model.AgentEvent 任务事件
 @Return transient bool 是否属于瞬时工具故障
 */
@@ -148,17 +150,19 @@ applyBatch
 @Param task *model.AgentTask 待更新的任务
 @Param out batchOutput 返回数据
 @Param now time.Time 本地提交时间
+@Return hashIDs []uint 需刷新基准指纹的活动 ID
+@Return hashKeys []string 需刷新基准指纹的活动业务键
 @Return err error 业务写入错误
 */
-func (p *Pipeline) applyBatch(ctx context.Context, db *store.Store, task *model.AgentTask, out batchOutput, now time.Time) error {
+func (p *Pipeline) applyBatch(ctx context.Context, db *store.Store, task *model.AgentTask, out batchOutput, now time.Time) ([]uint, []string, error) {
 	// 以持久化的输入为准遍历，不能按模型返回的顺序、条数或自报版本更新业务数据。
 	// db 属于 SyncTask 的事务。业务错误返回给外层回滚；证据不足只让对应条目重试。
 	var batch agentBatch
 	if err := json.Unmarshal(task.Payload, &batch); err != nil {
-		return err
+		return nil, nil, err
 	}
 	if len(task.Items) != len(batch.Items) || batch.ID != task.ID || batch.Source != task.Source || batch.Kind != task.Kind {
-		return errors.New("mismatched batch")
+		return nil, nil, errors.New("mismatched batch")
 	}
 	a := batchApplication{
 		db: db, task: task, batch: batch, now: now, pages: out.Documents, catalog: out.Catalog,
@@ -187,7 +191,7 @@ func (p *Pipeline) applyBatch(ctx context.Context, db *store.Store, task *model.
 			err = p.applyCandidate(ctx, &a, n, answers[item.ID])
 		}
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		// 即使执行器返回 succeeded，Go 仍可能因证据不完整将本地状态降为 partial。
 		if info.Status == "retry" || info.Status == model.RetryBlocked {
@@ -203,11 +207,11 @@ func (p *Pipeline) applyBatch(ctx context.Context, db *store.Store, task *model.
 		batch.Items = retry
 		payload, err := json.Marshal(batch)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		task.Payload = payload
 	}
-	return nil
+	return a.hashIDs, a.hashKeys, nil
 }
 
 /*
@@ -252,11 +256,14 @@ func (p *Pipeline) applyReview(ctx context.Context, a *batchApplication, n int, 
 	}
 	// 活动修订未变，直接应用 AI 的结构化结论，不再用页面语言或关键词二次判定。
 	if d.Status == "accepted" {
-		r, summaries := reviewResult(item, p.merchantByID[a.task.Merchant], d.Review)
+		r, summaries := reviewResult(item, p.merchantByID[a.task.Merchant], p.communityHosts(), d.Review)
 		info.Coupons = summaries
 		if r.Verdict != "unknown" {
 			info.Status, info.Summary = "applied", r.Verdict
 			a.recordEvidence(info, r.URL)
+			if r.Verdict != "invalid" && (len(r.CheckURLs) > 0 || len(c.CheckURLs) > 0) {
+				a.hashIDs = append(a.hashIDs, c.ID)
+			}
 			return a.db.Reviewed(ctx, c, r, a.now)
 		}
 	}
@@ -332,6 +339,9 @@ func (p *Pipeline) applyCandidate(ctx context.Context, a *batchApplication, n in
 		for _, offer := range offers {
 			if !offer.Unchanged {
 				info.Count++
+			}
+			if len(offer.CheckURLs) > 0 && !slices.Contains(a.hashKeys, offer.CampaignKey) {
+				a.hashKeys = append(a.hashKeys, offer.CampaignKey)
 			}
 			a.recordEvidence(info, offer.Evidence.URL)
 		}

@@ -78,6 +78,7 @@ func (p *Pipeline) acceptOffer(source Source, candidate model.Candidate, documen
 		}
 	}
 	result.Host, result.Discovered = host, discovered
+	result.CheckURLs = sanitizeCheckURLs(draft.CheckURLs, p.communityHosts())
 	if draft.Image > 0 {
 		result.Evidence.View = "image:" + strconv.Itoa(draft.Image)
 	}

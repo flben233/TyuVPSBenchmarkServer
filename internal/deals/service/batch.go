@@ -279,6 +279,10 @@ func (p *Pipeline) batchReviews(ctx context.Context, rows []model.Campaign, now 
 		}
 		// 复查以活动为占用单位，套餐 ID 只用于精确关联价格、库存和验券结论。
 		i := agentItem{ID: strconv.Itoa(int(c.ID)), Version: strconv.Itoa(int(c.Revision)), Title: c.Title, FirstSeen: &c.FirstSeen, Single: c.RetryMode == model.RetrySingle}
+		// 优先将已保存的监控链接排入复查入口，供 Python 并发预抓取和模型直接核验。
+		for _, checkURL := range c.CheckURLs {
+			i.addReviewURL(checkURL)
+		}
 		src := i.reviewSource(enabled, pages[c.MerchantID], input.Evidence)
 		if src.ID == "" || !i.reviewOptions(input.Options, m) {
 			// 没有入口时不占用队列，也不刷新确认时间。
@@ -286,6 +290,15 @@ func (p *Pipeline) batchReviews(ctx context.Context, rows []model.Campaign, now 
 				return err
 			}
 			continue
+		}
+		// 若活动已建立 CheckURLs 基准指纹且未超 AI 兜底周期，页面可见正文无变化时直接由代码续期，跳过 LLM。
+		if canFingerprintBypass(c, input.Options, now) {
+			if hash, ok := p.fetchFingerprint(ctx, c.CheckURLs); ok && hash == c.ReviewHash {
+				if err := p.store.FingerprintRenewed(ctx, c, now); err != nil {
+					return err
+				}
+				continue
+			}
 		}
 		// 同一论坛可包含多个商家，复查还要按商家隔离授权域名。
 		key := [2]string{src.ID, c.MerchantID}

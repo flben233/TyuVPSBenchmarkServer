@@ -60,7 +60,10 @@ type Campaign struct {
 	ExpiresAt      *time.Time // 明确的截止时间
 	Revision       uint       // 拒绝过期复查结果的乐观锁版本
 	TrackStock     bool       // 是否仍需追踪补货
-	MergedInto     uint       `json:"-"` // 仅管理员归并后的空活动保留目标 ID
+	MergedInto     uint       `json:"-"`                                  // 仅管理员归并后的空活动保留目标 ID
+	CheckURLs      []string   `gorm:"serializer:json;type:text" json:"-"` // 复查指纹监控链接，仅公开 HTTPS 商家页面
+	ReviewHash     string     `gorm:"not null;default:''" json:"-"`       // CheckURLs 最近一次核验时的内容指纹
+	LastAIReview   *time.Time `json:"-"`                                  // 最近一次由 AI 完成核验的时间
 }
 
 /*

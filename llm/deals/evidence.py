@@ -8,6 +8,8 @@ import socket
 import time
 from urllib.parse import urljoin, urlsplit
 
+from bs4 import BeautifulSoup
+import httpx
 import tldextract
 from mcp.types import CallToolResult, TextContent
 
@@ -18,6 +20,11 @@ from .tasks import BROWSER_ACTION_BUDGET, CATALOG_BUDGET, PAGE_TOOLS, now
 _suffix = tldextract.TLDExtract(suffix_list_urls=(), include_psl_private_domains=True, cache_dir=None)
 _FETCH_HTTP_STATUS = re.compile(r"\b(?:status(?:\s+code)?|http(?:/\d(?:\.\d)?)?)\D{0,10}(401|403|404|409|429|5\d\d)\b", re.I)
 _FETCH_FALLBACK_ERRORS = {"robots_disallowed", "http_401", "http_403", "http_409"}
+_PREFETCH_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36"
+_PREFETCH_MAX_BYTES = 2 * 1024 * 1024
+_PREFETCH_MAX_URLS = 12
+_PREFETCH_ITEM_CHARS = 6000
+_PREFETCH_TOTAL_CHARS = 40000
 
 
 def classify_fetch_error(text):
@@ -56,6 +63,136 @@ async def public_destination(host):
                 ip.version == 6 and (ip.ipv4_mapped or ip.sixtofour or ip.teredo)):
             return False
     return bool(addresses)
+
+
+def clean_html_text(html_bytes: bytes) -> tuple[str, list[str]]:
+    """
+    Extract normalized visible text and links from HTML using generic W3C structure rules.
+
+    :param html_bytes: raw HTTP response bytes
+    :returns: tuple of (cleaned text up to 16000 chars, up to 100 extracted href links);
+        returns ("", []) when the visible text is too short to be reliable evidence
+    """
+    soup = BeautifulSoup(html_bytes, "html.parser")
+    # 移除非可见与脚本噪声节点，避免混淆正文。
+    for tag in soup.find_all(["script", "style", "noscript", "svg", "iframe", "template"]):
+        tag.decompose()
+    links = [a.get("href", "").strip() for a in soup.find_all("a", href=True) if a.get("href", "").strip()]
+    text = ""
+    # 优先提取语义主区域，避开页头/侧栏干扰。
+    for selector in ("main", "article"):
+        node = soup.find(selector)
+        if node is not None:
+            candidate = " ".join(node.get_text(" ", strip=True).split())
+            if len(candidate) >= 100:
+                text = candidate
+                break
+    if not text:
+        root = soup.body if soup.body is not None else soup
+        text = " ".join(root.get_text(" ", strip=True).split())
+    # 正文过短多为反爬挑战或空壳页，不注入预抓取快照，交给浏览器处理。
+    if len(text) < 80:
+        return "", []
+    return text[:16000], list(dict.fromkeys(links))[:100]
+
+
+async def _fetch_public_html(client: httpx.AsyncClient, url: str) -> tuple[str, bytes] | None:
+    """
+    Fetch a public HTTPS URL with per-hop SSRF validation and size/content-type bounds.
+
+    :param client: shared httpx AsyncClient
+    :param url: target public HTTPS URL
+    :returns: (final_url, body_bytes) on HTTP 200 HTML/text response, or None on failure
+    """
+    current = url
+    for _ in range(5):
+        if not site(current):
+            return None
+        host = urlsplit(current).hostname or ""
+        if not await public_destination(host):
+            return None
+        resp = await client.get(current, follow_redirects=False)
+        if resp.status_code in (301, 302, 303, 307, 308):
+            location = resp.headers.get("location", "").strip()
+            if not location:
+                return None
+            current = urljoin(current, location)
+            continue
+        if resp.status_code != 200:
+            return None
+        ctype = resp.headers.get("content-type", "").lower()
+        if ctype and not ("text/" in ctype or "xhtml" in ctype or "xml" in ctype):
+            return None
+        if len(resp.content) > _PREFETCH_MAX_BYTES:
+            return None
+        return current, resp.content
+    return None
+
+
+async def prefetch_review(batch, run) -> list[dict]:
+    """
+    Concurrently prefetch review entry URLs before round 1 and journal valid pages as evidence.
+
+    :param batch: validated review Batch
+    :param run: active Run state for snapshotting documents
+    :returns: list of prefetched evidence summaries to attach to the initial prompt
+    """
+    candidates = []
+    seen = set()
+    for item in batch.items:
+        for url in item.urls:
+            if url in seen or not site(url):
+                continue
+            host = urlsplit(url).hostname or ""
+            if run.queue.is_fetch_blocked(host):
+                continue
+            seen.add(url)
+            candidates.append(url)
+            if len(candidates) >= _PREFETCH_MAX_URLS:
+                break
+        if len(candidates) >= _PREFETCH_MAX_URLS:
+            break
+    if not candidates:
+        return []
+
+    sem = asyncio.Semaphore(6)
+
+    async def _one(target: str):
+        async with sem:
+            try:
+                async with asyncio.timeout(12):
+                    return target, await _fetch_public_html(client, target)
+            except Exception:
+                return target, None
+
+    async with httpx.AsyncClient(timeout=12.0, headers={"User-Agent": _PREFETCH_UA}) as client:
+        results = await asyncio.gather(*(_one(u) for u in candidates))
+
+    prefetched = []
+    total_chars = 0
+    for _, fetched in results:
+        if not fetched:
+            continue
+        final_url, body = fetched
+        text, raw_links = clean_html_text(body)
+        if not text:
+            continue
+        key = f"evidence-{len(run.documents) + 1}"
+        doc = {
+            "id": key,
+            "task_id": batch.task_id,
+            "captured_at": now(),
+            "tool": "prefetch",
+            "url": final_url,
+            "text": text,
+            "links": [urljoin(final_url, link) for link in raw_links][:100],
+        }
+        run.snapshot(key, doc)
+        excerpt = text[:_PREFETCH_ITEM_CHARS]
+        if total_chars + len(excerpt) <= _PREFETCH_TOTAL_CHARS:
+            prefetched.append({"evidence_id": key, "url": final_url, "text": excerpt})
+            total_chars += len(excerpt)
+    return prefetched
 
 
 class Evidence:

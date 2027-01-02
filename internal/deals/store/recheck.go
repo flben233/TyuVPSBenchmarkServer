@@ -193,6 +193,7 @@ type Review struct {
 	Quote      string               `json:"quote"`                 // 支撑结论的原文摘录
 	Method     string               `json:"-"`                     // 核验方式
 	Options    []OptionReview       `json:"options"`               // 活动下的套餐明细
+	CheckURLs  []string             `json:"check_urls,omitempty"`  // 复查指纹监控链接
 }
 
 // CouponVerification 记录模型判定的券码状态及整期金额。
@@ -237,10 +238,16 @@ func (s *Store) Reviewed(ctx context.Context, c model.Campaign, r Review, now ti
 		// Checked 记录本次检查，Confirmed 只在活动仍有效或仅售罄时续期。
 		c.Revision++
 		c.Checked = &now
+		c.LastAIReview = &now
 		c.ReviewFailures = 0
 		c.RetryMode = ""
 		c.NextCheck = now.Add(s.Recheck)
 		c.Reason = r.Reason
+		// 模型返回有效监控链接时覆盖并清空旧指纹，待事务外按新链接重算基准指纹。
+		if len(r.CheckURLs) > 0 {
+			c.CheckURLs = r.CheckURLs
+			c.ReviewHash = ""
+		}
 		switch r.Verdict {
 		case "invalid":
 			c.State = model.Ended
@@ -307,4 +314,68 @@ func (s *Store) Reviewed(ctx context.Context, c model.Campaign, r Review, now ti
 		}
 		return nil
 	})
+}
+
+/*
+FingerprintRenewed
+@Description 当 CheckURLs 内容指纹与基准一致时，无需调用模型，直接续期确认时间与下次复查时间。
+@Create Antigravity 2027-01-02
+@Param ctx context.Context 请求上下文
+@Param c model.Campaign 当前活动
+@Param now time.Time 本轮复查时间
+@Return err error 数据库错误
+*/
+func (s *Store) FingerprintRenewed(ctx context.Context, c model.Campaign, now time.Time) error {
+	return s.db.WithContext(ctx).Model(&model.Campaign{}).
+		Where("id = ? AND revision = ?", c.ID, c.Revision).
+		Updates(map[string]any{
+			"checked":         &now,
+			"confirmed":       now,
+			"next_check":      now.Add(s.Recheck),
+			"review_failures": 0,
+			"retry_mode":      "",
+		}).Error
+}
+
+/*
+CampaignsForHash
+@Description 按活动 ID 或业务键批量读取需要计算基准指纹的活跃活动。
+@Create Antigravity 2027-01-02
+@Param ctx context.Context 查询上下文
+@Param ids []uint 活动 ID 列表
+@Param keys []string 活动业务键列表
+@Return rows []model.Campaign 匹配的活动列表
+@Return err error 数据库错误
+*/
+func (s *Store) CampaignsForHash(ctx context.Context, ids []uint, keys []string) ([]model.Campaign, error) {
+	q := s.db.WithContext(ctx).Where("state IN ?", []string{model.Active, model.Stock})
+	switch {
+	case len(ids) > 0 && len(keys) > 0:
+		q = q.Where("id IN ? OR key IN ?", ids, keys)
+	case len(ids) > 0:
+		q = q.Where("id IN ?", ids)
+	case len(keys) > 0:
+		q = q.Where("key IN ?", keys)
+	default:
+		return nil, nil
+	}
+	var rows []model.Campaign
+	err := q.Find(&rows).Error
+	return rows, err
+}
+
+/*
+SetReviewHash
+@Description 在事务外按修订号乐观锁写入基准指纹，不递增修订号。
+@Create Antigravity 2027-01-02
+@Param ctx context.Context 写入上下文
+@Param id uint 活动 ID
+@Param revision uint 写入前的修订号
+@Param hash string 监控链接内容的 SHA-256 指纹
+@Return err error 数据库错误
+*/
+func (s *Store) SetReviewHash(ctx context.Context, id, revision uint, hash string) error {
+	return s.db.WithContext(ctx).Model(&model.Campaign{}).
+		Where("id = ? AND revision = ?", id, revision).
+		Update("review_hash", hash).Error
 }

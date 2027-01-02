@@ -26,9 +26,10 @@ type extractedOffer struct {
 	Merchant         string          `json:"merchant"`      // 商家名称
 	ExpiresAt        string          `json:"expires_at"`    // 明确的截止时间
 	Availability     string          `json:"availability"`  // 当前库存或失效状态
-	EvidenceURL      string          `json:"evidence_url"`  // 引用的证据地址
-	EvidenceID       string          `json:"evidence_id"`   // 同一地址下精确引用的快照
-	Quote            string          `json:"quote"`         // 支撑结论的原文摘录
+	EvidenceURL      string          `json:"evidence_url"`         // 引用的证据地址
+	EvidenceID       string          `json:"evidence_id"`          // 同一地址下精确引用的快照
+	Quote            string          `json:"quote"`                // 支撑结论的原文摘录
+	CheckURLs        []string        `json:"check_urls,omitempty"` // 复查指纹监控链接
 }
 
 // taskClient 只访问指定内网服务的客户端。

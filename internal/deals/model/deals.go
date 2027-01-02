@@ -168,6 +168,7 @@ type OfferWithEvidence struct {
 	Discovered  string           // 仅在原文出现的商品主机
 	Previous    []OfferKeys      // 合并商家前的活动及套餐键
 	Additional  []SourceEvidence // 补充证据列表
+	CheckURLs   []string         // 模型建议用于复查指纹监控的商家页面链接
 }
 
 // OfferKeys 保留商家合并前的去重依据，不要求重写历史记录的主键。

@@ -144,6 +144,51 @@ func (c collector) fetch(ctx context.Context, rawURL string, hosts []string) ([]
 }
 
 /*
+fetchPublic
+@Description 访问任意公开 HTTPS 地址并校验每跳重定向，专用于活动监控链接的指纹复查。
+@Create Antigravity 2027-01-02
+@Param ctx context.Context 请求上下文和取消信号
+@Param rawURL string 目标地址
+@Return data []byte 响应正文
+@Return target *url.URL 校验后的最终地址
+@Return err error 失败原因，成功为 nil
+*/
+func (c collector) fetchPublic(ctx context.Context, rawURL string) ([]byte, *url.URL, error) {
+	initial, valid := publicURL(rawURL)
+	if !valid {
+		return nil, nil, errors.New("non-public URL")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, initial.String(), nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	req.Header.Set("User-Agent", browserUA)
+	client := *c.client
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if _, ok := publicURL(req.URL.String()); len(via) >= 4 || !ok {
+			return errors.New("redirect to non-public URL")
+		}
+		return nil
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxSourceBytes+1))
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(data) > maxSourceBytes {
+		return nil, nil, errors.New("source exceeds size limit")
+	}
+	return data, resp.Request.URL, nil
+}
+
+/*
 items
 @Description 官网抓取整页快照，订阅统一读 RSS/Atom，频道按 Telegram 游标读取。
 @Create ShirakawaTyu 2026-12-09 23:51:40

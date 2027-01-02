@@ -1,6 +1,7 @@
 package test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -880,7 +881,7 @@ func TestDealsReviewScheduling(t *testing.T) {
 	for _, step := range []struct {
 		reason string
 		delay  time.Duration
-	}{{"transient", 30 * time.Minute}, {"budget", 24 * time.Hour}} {
+	}{{"transient", 4 * time.Hour}, {"budget", 24 * time.Hour}} {
 		must(s.DelayReview(ctx, c, now, step.reason))
 		must(db.First(&c, c.ID).Error)
 		if !c.NextCheck.Equal(now.Add(step.delay)) {
@@ -1147,5 +1148,142 @@ func TestDealsReviewUpdatesAffiliateAfterMerchantChange(t *testing.T) {
 	must(db.First(&refreshed, off.ID).Error)
 	if refreshed.Terms.PurchaseURL != product || refreshed.AffiliateURL != newAff {
 		t.Fatalf("direct purchase_url or affiliate_url corrupted: %+v", refreshed)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+/*
+TestDealsFingerprintReviewBypassAndFallback
+@Description 验证通用 HTML 清洗忽略脚本与隐藏表单、指纹无变化跳过 LLM、内容变化/403/优惠码超 48h 兜底回退 LLM 及过滤社区域名。
+@Create Antigravity 2027-01-02
+@Param t *testing.T 测试上下文
+*/
+func TestDealsFingerprintReviewBypassAndFallback(t *testing.T) {
+	ctx, db, now := context.Background(), openDealsTestDB(t), time.Now().UTC()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. 通用 HTML 清洗：忽略 script、hidden token、属性变化和空白抖动，过滤过短的挑战页。
+	htmlA := []byte(`<html><body><input type="hidden" name="token" value="aaa111"><script>var nonce="123";</script><main><h1>KVM-2G VPS Deal</h1><p>2 vCPU, 2GB RAM, 40GB NVMe SSD, 2TB Bandwidth, Los Angeles DC, $12.99/year, In Stock, instant deployment available now.</p></main></body></html>`)
+	htmlB := []byte(`<html><body><input type="hidden" name="token" value="zzz999"><script>var nonce="999";</script><main>  <h1>KVM-2G   VPS Deal</h1>   <p>2 vCPU, 2GB RAM, 40GB NVMe SSD, 2TB Bandwidth, Los Angeles DC, $12.99/year, In Stock, instant deployment available now.</p></main></body></html>`)
+	cleanA, okA := service.CleanHTMLForFingerprint(htmlA)
+	cleanB, okB := service.CleanHTMLForFingerprint(htmlB)
+	if !okA || !okB || cleanA != cleanB {
+		t.Fatalf("expected identical normalized text, got ok=(%v,%v) A=%q B=%q", okA, okB, cleanA, cleanB)
+	}
+	if _, okShort := service.CleanHTMLForFingerprint([]byte(`<html><body>Just a moment...</body></html>`)); okShort {
+		t.Fatal("expected short anti-bot shell to be rejected")
+	}
+
+	// 2. 端到端流程：review 返回 check_urls（混入论坛域名）-> 过滤论坛域并算基准指纹 -> 无变化跳过 LLM -> 变化或超 48h 回退 LLM。
+	const product = "https://shop.test/cart.php?pid=7"
+	const forumPost = "https://forum.test/t/123"
+	currentHTML := htmlA
+	currentStatus := http.StatusOK
+	reviewTasks := 0
+
+	httpClient := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.String() == product {
+			return &http.Response{
+				StatusCode: currentStatus,
+				Header:     http.Header{"Content-Type": []string{"text/html"}},
+				Body:       io.NopCloser(bytes.NewReader(currentHTML)),
+				Request:    req,
+			}, nil
+		}
+		return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader("")), Request: req}, nil
+	})}
+
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/internal/deals/tasks":
+			reviewTasks++
+			w.WriteHeader(202)
+		case strings.HasSuffix(r.URL.Path, "/ack"):
+			fmt.Fprint(w, `{}`)
+		case strings.HasSuffix(r.URL.Path, "/result"):
+			fmt.Fprintf(w, `{"documents":[{"url":%q,"text":"$12.99/yr"}],"results":[{"item_id":"1","status":"accepted","review":{"verdict":"valid","reason":"ok","url":%q,"quote":"$12.99/yr","check_urls":[%q,%q]}}]}`, product, product, product, forumPost)
+		default:
+			id := strings.TrimPrefix(r.URL.Path, "/internal/deals/tasks/")
+			fmt.Fprintf(w, `{"id":%q,"state":"succeeded","events":[{"seq":1,"step":"succeeded"}],"usage":{"model_calls":1}}`, id)
+		}
+	}))
+	defer api.Close()
+
+	cfg := service.Settings{
+		Merchants: []service.Merchant{{ID: "shop", Name: "Shop", Hosts: []string{"shop.test"}}},
+		Sources: []service.Source{
+			{ID: "sale", Name: "Shop", Kind: "page", Merchant: "shop", URL: "https://shop.test/sale"},
+			{ID: "forum", Name: "Forum", Kind: "rss", URL: "https://forum.test/feed"},
+		},
+	}
+	p, err := service.Open(db, cfg, api.URL, "internal", httpClient)
+	must(err)
+
+	camp := model.Campaign{Key: "k1", MerchantID: "shop", Merchant: "Shop", Title: "Sale", State: model.Active, Confirmed: now, Changed: now, NextCheck: now}
+	must(db.Create(&camp).Error)
+	months := 12
+	off := model.Offer{
+		CampaignID: camp.ID, MerchantID: "shop", Merchant: "Shop", Key: "o1",
+		Availability: "available",
+		Terms:        model.OfferTerms{Plan: "KVM-2G", Price: "12.99", Currency: "USD", BillingMonths: &months, Coupon: "SAVE10", PurchaseURL: product},
+	}
+	must(db.Create(&off).Error)
+	must(db.Create(&model.SourceEvidence{DealID: off.ID, Key: "e1", Kind: "website", SourceID: "sale", URL: product}).Error)
+
+	// 首次复查：无 CheckURLs -> 走 LLM，返回 check_urls（自动剔除 forum.test）并生成 ReviewHash。
+	must(p.Recheck(ctx, now))
+	syncTasks(t, p)
+	if reviewTasks != 1 {
+		t.Fatalf("expected 1 LLM review task on initial run, got %d", reviewTasks)
+	}
+	var c model.Campaign
+	must(db.First(&c, camp.ID).Error)
+	if len(c.CheckURLs) != 1 || c.CheckURLs[0] != product || c.ReviewHash == "" || c.LastAIReview == nil {
+		t.Fatalf("expected sanitized CheckURLs and ReviewHash, got %+v", c)
+	}
+
+	// 6 小时后：仅隐藏 token/script 变化，可见正文不变 -> 指纹命中，0 LLM 任务，直接续期。
+	currentHTML = htmlB
+	t6h := c.NextCheck.Add(time.Second)
+	must(p.Recheck(ctx, t6h))
+	if reviewTasks != 1 {
+		t.Fatalf("expected fingerprint bypass (0 new LLM tasks), got %d", reviewTasks)
+	}
+	must(db.First(&c, camp.ID).Error)
+	if !c.Confirmed.Equal(t6h) || !c.NextCheck.Equal(t6h.Add(6*time.Hour)) {
+		t.Fatalf("expected fingerprint renewal at +6h, got %+v", c)
+	}
+
+	// 12 小时后：目标站返回 403 -> 回退 LLM 复查。
+	currentStatus = http.StatusForbidden
+	t12h := c.NextCheck.Add(time.Second)
+	must(p.Recheck(ctx, t12h))
+	syncTasks(t, p)
+	if reviewTasks != 2 {
+		t.Fatalf("expected fallback to LLM on HTTP 403, got %d", reviewTasks)
+	}
+
+	// 恢复 200 并更新基准指纹，模拟含优惠码活动超过 48h 未经 AI 复查 -> 强制回退 LLM。
+	currentStatus = http.StatusOK
+	currentHTML = htmlB
+	t18h := t12h.Add(6 * time.Hour)
+	must(db.Model(&model.Campaign{}).Where("id = ?", camp.ID).Updates(map[string]any{
+		"last_ai_review": t18h.Add(-49 * time.Hour),
+		"next_check":     t18h,
+	}).Error)
+	must(p.Recheck(ctx, t18h))
+	syncTasks(t, p)
+	if reviewTasks != 3 {
+		t.Fatalf("expected coupon campaign >48h fallback to LLM, got %d", reviewTasks)
 	}
 }

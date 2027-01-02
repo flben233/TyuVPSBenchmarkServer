@@ -172,7 +172,7 @@ func (s *Store) offerCampaign(tx *gorm.DB, item *model.OfferWithEvidence) (*mode
 			return nil, nil
 		}
 		// 首次发现即启动隐藏和停追计时。是否真正核验过由 Verified 单独表示。
-		c = model.Campaign{Key: item.CampaignKey, Title: item.Title, Edition: item.Edition, Merchant: o.Merchant, MerchantID: o.MerchantID, FirstSeen: now, Confirmed: now, Changed: now, State: model.Active, NextCheck: now.Add(s.Recheck)}
+		c = model.Campaign{Key: item.CampaignKey, Title: item.Title, Edition: item.Edition, Merchant: o.Merchant, MerchantID: o.MerchantID, FirstSeen: now, Confirmed: now, Changed: now, State: model.Active, NextCheck: now.Add(s.Recheck), CheckURLs: item.CheckURLs, LastAIReview: &now}
 		return &c, tx.Create(&c).Error
 	}
 	// 旧帖重发不能复活终态，也不能用早于最近核验的消息或未经核验的补货传言覆盖复查。
@@ -180,6 +180,15 @@ func (s *Store) offerCampaign(tx *gorm.DB, item *model.OfferWithEvidence) (*mode
 	unverifiedRestock := c.State == model.Stock && o.VerifiedAt == nil && !model.IsInactive(o.Availability)
 	if c.Terminal() || older || unverifiedRestock {
 		return nil, nil
+	}
+	// 已有活动收到新的监控链接时更新列表并重置指纹，由事务外重新计算基准值。
+	if len(item.CheckURLs) > 0 && !slices.Equal(c.CheckURLs, item.CheckURLs) {
+		c.CheckURLs = item.CheckURLs
+		c.ReviewHash = ""
+		c.LastAIReview = &now
+		if err := tx.Model(&c).Select("CheckURLs", "ReviewHash", "LastAIReview").Updates(&c).Error; err != nil {
+			return nil, err
+		}
 	}
 	return &c, nil
 }

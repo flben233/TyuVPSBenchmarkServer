@@ -883,3 +883,63 @@ async def test_parallel_fetch_calls_run_concurrently(tmp_path):
         assert run.usage["fetch_calls"] == 2 and len(run.documents) == 2
     finally:
         q.db.close()
+
+
+@pytest.mark.anyio
+async def test_review_prefetch_injects_evidence_and_skips_short_shell(tmp_path, monkeypatch):
+    """Review prefetch fetches URLs concurrently, cleans HTML, skips short/403 pages and logs no tool failures."""
+    data = sample().model_dump()
+    data["type"] = "review"
+    data["items"][0]["urls"] = [
+        "https://shop.test/good",
+        "https://shop.test/shell",
+        "https://shop.test/forbidden",
+    ]
+    batch = Batch.model_validate(data)
+    q = Queue(tmp_path, None)
+    q.submit(batch)
+    run = Run(q, batch.task_id)
+
+    async def fake_public(host):
+        return host == "shop.test"
+
+    good_html = (
+        "<html><body><script>var secret='x';</script><main><h1>KVM-4G Promo</h1>"
+        "<p>4 vCPU, 4GB RAM, 80GB NVMe, Tokyo DC, $19.99/year, In Stock and ready for instant activation.</p>"
+        "<a href='/cart?pid=4'>Order</a></main></body></html>"
+    )
+
+    async def fake_send(self, request, **kwargs):
+        url = str(request.url)
+        if url.endswith("/good"):
+            return httpx.Response(200, request=request, headers={"content-type": "text/html"}, text=good_html)
+        if url.endswith("/shell"):
+            return httpx.Response(200, request=request, headers={"content-type": "text/html"}, text="<html><body>Just a moment...</body></html>")
+        return httpx.Response(403, request=request, headers={"content-type": "text/html"}, text="Forbidden")
+
+    monkeypatch.setattr(evidence, "public_destination", fake_public)
+    monkeypatch.setattr(httpx.AsyncClient, "send", fake_send)
+    try:
+        prefetched = await evidence.prefetch_review(batch, run)
+        assert len(prefetched) == 1
+        assert prefetched[0]["evidence_id"] == "evidence-1"
+        assert prefetched[0]["url"] == "https://shop.test/good"
+        assert "KVM-4G Promo" in prefetched[0]["text"] and "secret" not in prefetched[0]["text"]
+        assert "evidence-1" in run.documents
+        assert run.documents["evidence-1"]["links"] == ["https://shop.test/cart?pid=4"]
+        assert run.tool_failures == 0 and run.total_failures == 0
+    finally:
+        q.db.close()
+
+
+def test_check_urls_schema_validation():
+    """Offer and Review accept up to 5 check_urls and reject more than 5."""
+    from deals.schemas import Offer, Review
+    from pydantic import ValidationError
+
+    urls = [f"https://shop.test/p/{i}" for i in range(5)]
+    offer = Offer(merchant="Shop", plan="KVM", evidence_url="https://shop.test/sale", check_urls=urls)
+    review = Review(verdict="valid", reason="ok", check_urls=urls)
+    assert len(offer.check_urls) == 5 and len(review.check_urls) == 5
+    with pytest.raises(ValidationError):
+        Review(verdict="valid", reason="ok", check_urls=[*urls, "https://shop.test/p/6"])

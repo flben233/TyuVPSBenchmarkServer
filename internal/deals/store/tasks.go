@@ -118,7 +118,7 @@ func (s *Store) DelayReview(ctx context.Context, c model.Campaign, now time.Time
 		limit := max(24*time.Hour, s.Recheck)
 		switch reason {
 		case "transient":
-			delay = min(delay, 15*time.Minute)
+			delay = min(delay, 2*time.Hour)
 		case "budget":
 			delay = max(delay+min(delay, limit-delay), 30*time.Minute)
 		}

@@ -11,6 +11,7 @@ from langchain_core.callbacks import AsyncCallbackHandler
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 from .config import ModelSettings
+from .evidence import prefetch_review
 from .mcp_tools import task_tools
 from .schemas import BatchResult
 from .tasks import BROWSER_ACTION_BUDGET, CATALOG_BUDGET, error_category
@@ -69,7 +70,10 @@ the 1-based image number. Use published_at for relative dates and ISO timestamps
 In this same response, for each purchase_url look up affiliates by merchant registrable domain.
 Keep the original product link in purchase_url. Apply only that merchant's natural-language rule
 and original AFF URL, returning the final deep link separately in affiliate_url. Preserve product,
-region, term and coupon. Leave affiliate_url empty when no rule applies or the result is uncertain."""
+region, term and coupon. Leave affiliate_url empty when no rule applies or the result is uncertain.
+For each offer, also provide check_urls (up to 5 public merchant/product/cart HTTPS URLs whose
+content determines whether this deal is still active or in stock; never include forum, RSS or
+Telegram repost URLs)."""
 
 CATALOG = """Before submitting any offer, call search_campaigns for its observed merchant domain
 (for email use the supplied merchant domain). History is for identity only, NEVER new evidence.
@@ -99,7 +103,13 @@ Return accepted with your final verdict; use unknown if inconclusive.
 When affiliates includes a rule for this merchant's registrable domain, also return affiliate_url
 on each option in review.options by applying that rule to the option's purchase_url (preserving
 product, region, term and coupon). Leave affiliate_url empty when no rule applies or the result
-is uncertain."""
+is uncertain.
+When prefetched_evidence is supplied in the input, inspect it first: if it already proves the
+verdict and stock/price status (and no coupon verification is needed), cite its evidence_id and
+URL directly without calling fetch or browser tools.
+Also return review.check_urls (up to 5 public merchant/product/cart HTTPS URLs whose content
+determines whether this deal is still active or in stock; never include forum, RSS or Telegram
+repost URLs), especially when the deal does not yet have stable check URLs."""
 
 
 class Limits(AgentMiddleware):
@@ -154,10 +164,12 @@ class Metrics(AsyncCallbackHandler):
         self.run.event("model_failed", error=error_category(error), ms=self.elapsed(run_id))
 
 
-def initial(batch):
+def initial(batch, prefetched=None):
     data = batch.model_dump(mode="json", exclude={"workflow", "hosts", "task_id", "reasoning_effort", "browser", "cart"}, exclude_none=True)
     if batch.email:
         data["merchant_domains"] = batch.hosts
+    if prefetched:
+        data["prefetched_evidence"] = prefetched
     images = []
     for item in data["items"]:
         for n, image in enumerate(item.get("document", {}).pop("images", []), 1):
@@ -218,5 +230,8 @@ async def run_graph(batch, run):
         state = await agent.aget_state(config)
         if state.values.get("structured_response"):
             return BatchResult.model_validate(state.values["structured_response"])
-        result = await agent.ainvoke(None if state.next else initial(batch), config=config, durability="sync")
+        prefetched = None
+        if batch.type == "review" and not state.next and not run.documents:
+            prefetched = await prefetch_review(batch, run)
+        result = await agent.ainvoke(None if state.next else initial(batch, prefetched), config=config, durability="sync")
         return BatchResult.model_validate(result["structured_response"])

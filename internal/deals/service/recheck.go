@@ -44,15 +44,16 @@ type reviewOption struct {
 
 /*
 reviewResult
-@Description 活动语义、库存、价格与券码由模型判断；只按本次任务的套餐 ID 映射变更、摘要与经校验的推广链接。
+@Description 活动语义、库存、价格与券码由模型判断；只按本次任务的套餐 ID 映射变更、摘要、经校验的推广链接与复查监控链接。
 @Create OpenCode 2026-12-15
 @Param item agentItem 原始复查输入
 @Param m Merchant 当前商家档案，用于校验推广链接
+@Param communityHosts []string 社区来源域名，禁止进入监控链接
 @Param r store.Review 模型给出的结论
 @Return result store.Review 可提交的变更
 @Return summaries []model.CouponCheck 验券摘要
 */
-func reviewResult(item agentItem, m Merchant, r store.Review) (store.Review, []model.CouponCheck) {
+func reviewResult(item agentItem, m Merchant, communityHosts []string, r store.Review) (store.Review, []model.CouponCheck) {
 	r.Method = "website"
 	changes := make(map[uint]store.OptionReview)
 	for _, o := range r.Options {
@@ -104,6 +105,7 @@ func reviewResult(item agentItem, m Merchant, r store.Review) (store.Review, []m
 	default:
 		r.Verdict = "unknown"
 	}
+	r.CheckURLs = sanitizeCheckURLs(r.CheckURLs, communityHosts)
 	r.Reason = limitText(strings.Trim(r.Reason+" · "+r.Quote, " ·"), 600)
 	return r, summaries
 }

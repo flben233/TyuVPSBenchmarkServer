@@ -55,6 +55,7 @@ class Offer(BaseModel):
     purchase_url: URL = ""
     evidence_url: URL
     quote: str = Field(default="", max_length=1000, description="Concise source excerpt without personal information.")
+    check_urls: list[URL] = Field(default_factory=list, max_length=5)
 
 
 class OptionReview(BaseModel):
@@ -85,6 +86,7 @@ class Review(BaseModel):
     url: URL = ""
     quote: str = Field(default="", max_length=1000)
     options: list[OptionReview] = Field(default_factory=list)
+    check_urls: list[URL] = Field(default_factory=list, max_length=5)
 
 
 class AffiliateInstruction(BaseModel):
